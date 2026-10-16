@@ -2,12 +2,12 @@ const express = require('express');
 const session = require('express-session');
 const helmet = require('helmet');
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
-const bcrypt = require('bcryptjs');
 const Database = require('better-sqlite3');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const Scheduler = require('./public/scheduler.js');
+const { hashPassword, verifyPassword, needsRehash, passwordProblem, DUMMY_HASH } = require('./lib/passwords.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
@@ -42,7 +42,6 @@ const ENC_KEY = Buffer.from(DATA_KEY_HEX, 'hex');
 // Upper bounds on everything users can store, so nobody can fill the disk.
 const LIMITS = {
   username:      32,
-  password:      256,
   deckName:      100,
   deckDesc:      1000,
   cardSide:      10000,
@@ -495,9 +494,8 @@ function idList(ids) {
 }
 
 function checkNewPassword(password) {
-  if (typeof password !== 'string' || !password) fail(400, 'Password required');
-  if (password.length < 10)              fail(400, 'Password must be at least 10 characters');
-  if (password.length > LIMITS.password) fail(400, `Password must be at most ${LIMITS.password} characters`);
+  const problem = passwordProblem(password);
+  if (problem) fail(400, problem);
 }
 
 // ── Mappers ───────────────────────────────────────────────────────────────────
@@ -590,37 +588,6 @@ function signupOpen() {
   return !db.prepare('SELECT 1 FROM users LIMIT 1').get();
 }
 
-// scrypt runs on libuv's thread pool, so hashing never stalls other requests (pure-JS
-// bcrypt did). Older bcrypt hashes still verify and are upgraded at the next sign-in.
-const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
-const SCRYPT_PREFIX = `scrypt$${SCRYPT.N}$${SCRYPT.r}$${SCRYPT.p}$`;
-
-function scrypt(password, salt, keylen, params = SCRYPT) {
-  return new Promise((resolve, reject) =>
-    crypto.scrypt(password, salt, keylen, { ...params, maxmem: SCRYPT.maxmem }, (err, key) => err ? reject(err) : resolve(key)));
-}
-async function hashPassword(password) {
-  const salt = crypto.randomBytes(16);
-  const key = await scrypt(password, salt, 64);
-  return SCRYPT_PREFIX + salt.toString('base64') + '$' + key.toString('base64');
-}
-async function verifyPassword(password, stored) {
-  if (stored.startsWith('$2')) return bcrypt.compare(password, stored);
-  const [scheme, N, r, p, salt, hash] = stored.split('$');
-  if (scheme !== 'scrypt' || !salt || !hash) return false;
-  const expected = Buffer.from(hash, 'base64');
-  const key = await scrypt(password, Buffer.from(salt, 'base64'), expected.length, { N: +N, r: +r, p: +p });
-  return crypto.timingSafeEqual(key, expected);
-}
-
-// Checked against when a username doesn't exist, so response time doesn't
-// reveal which accounts exist.
-const DUMMY_HASH = (() => {
-  const salt = crypto.randomBytes(16);
-  const key = crypto.scryptSync(crypto.randomBytes(16), salt, 64, SCRYPT);
-  return SCRYPT_PREFIX + salt.toString('base64') + '$' + key.toString('base64');
-})();
-
 // A fresh session id on every sign-in, so an id planted before login is useless after it.
 function startSession(req, userId, username) {
   return new Promise((resolve, reject) => {
@@ -678,7 +645,7 @@ app.post('/api/auth/login', loginIpLimiter, loginAccountLimiter, async (req, res
     .get(username, username);
   const ok = await verifyPassword(password, user ? user.password_hash : DUMMY_HASH);
   if (!user || !ok) fail(401, 'Invalid username or password');
-  if (!user.password_hash.startsWith(SCRYPT_PREFIX)) {
+  if (needsRehash(user.password_hash)) {
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(password), user.id);
   }
   await startSession(req, user.id, user.username);

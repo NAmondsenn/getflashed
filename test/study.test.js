@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const Database = require('better-sqlite3');
 const bcrypt = require('bcryptjs');
 const S = require('../public/scheduler.js');
@@ -239,6 +240,22 @@ describe('account', () => {
     assert.equal((await a('POST', '/api/account/sign-out-others')).json.signedOut, 1);
     assert.equal((await other('GET', '/api/auth/me')).status, 401);
     assert.equal((await a('GET', '/api/auth/me')).status, 200);
+  });
+
+  test('`npm run reset-password` sets a new password and signs out existing sessions', async () => {
+    const a = await signedIn(srv.base, visitor());
+    const run = (args, input) => spawnSync(process.execPath, ['scripts/reset-password.js', ...args], {
+      cwd: path.join(__dirname, '..'), input, encoding: 'utf8', env: { ...process.env, DATA_DIR: srv.dataDir },
+    });
+    assert.match(run([]).stdout, new RegExp(a.creds.username));
+    assert.equal(run([a.creds.username], 'short\n').status, 1);
+    assert.equal(run(['nobody-here'], 'long-enough-password\n').status, 1);
+    const newPassword = rnd() + rnd();
+    const ok = run([a.creds.username.toUpperCase()], newPassword + '\n');
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal((await a('GET', '/api/auth/me')).status, 401);
+    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', a.creds)).status, 401);
+    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', { ...a.creds, password: newPassword })).status, 200);
   });
 
   test('deleting the account removes it and everything in it', async () => {

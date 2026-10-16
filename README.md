@@ -24,6 +24,17 @@ npm start          # http://127.0.0.1:3000
 
 Your existing password still works and is upgraded to a stronger hash the first time you sign in.
 
+### Forgot your password?
+
+On the machine running the server:
+
+```bash
+npm run reset-password                 # lists the accounts
+npm run reset-password -- <username>   # asks for a new password (twice, not shown)
+```
+
+It edits the database directly, so it works whether or not the server is running. It also signs out any sessions that were still signed in.
+
 ## How studying works
 
 - **New cards** are introduced up to a daily limit per deck (20 by default; change it in Settings). They're never counted as "due".
