@@ -196,9 +196,9 @@ const reviewSync = {
     this.busy = true;
     clearTimeout(this.timer);
     while (this.queue.length && this.userId) {
-      const { cardId, rating, practice, clientId } = this.queue[0];
+      const { cardId, rating, practice, clientId, durationMs = null } = this.queue[0];
       try {
-        await api.post(`/api/cards/${cardId}/review`, { rating, practice, clientId });
+        await api.post(`/api/cards/${cardId}/review`, { rating, practice, clientId, durationMs });
       } catch (e) {
         if (e.status === 401) {
           // Signed out elsewhere (or the session expired): keep the answers for the next sign-in.
@@ -646,6 +646,45 @@ const A = {
       return true;
     } catch (e) { toast(e.message, { type: 'error' }); return false; }
   },
+  async saveRetention(desiredRetention) {
+    try {
+      state.settings = await api.put('/api/settings', { desiredRetention });
+      toast(`Target recall set to ${Math.round(desiredRetention * 100)}%. It applies from your next answer.`, { type: 'success' });
+    } catch (e) { toast(e.message, { type: 'error' }); }
+  },
+  // Fits FSRS to the learner's history on the server, then reports how it went.
+  async optimize() {
+    const modal = state.modal;
+    try {
+      await api.post('/api/settings/optimize');
+      if (modal) { modal.optimizing = true; render(); }
+      let job;
+      do {
+        await new Promise(r => setTimeout(r, 1000));
+        job = await api.get('/api/settings/optimize');
+      } while (job.status === 'running');
+      state.settings = await api.get('/api/settings');
+      if (job.status === 'failed') toast(job.error, { type: 'error' });
+      else if (job.result.accepted) {
+        const better = Math.round(100 * (1 - job.result.lossAfter / job.result.lossBefore));
+        toast(`Done. Fitted to ${job.result.reviews} reviews; predictions are ${Math.max(better, 1)}% more accurate than before.`, { type: 'success', duration: 8000 });
+      } else if (job.result.reason === 'not-enough-reviews') {
+        toast(`Not enough history yet (${job.result.reviews} usable reviews).`, { type: 'error' });
+      } else {
+        toast('Your current settings already fit your history best, so nothing changed.');
+      }
+    } catch (e) { toast(e.message, { type: 'error' }); }
+    if (modal) { modal.optimizing = false; }
+    if (state.modal === modal) render();
+  },
+  async resetOptimization() {
+    const ok = await ui.confirm({ title: 'Go back to the standard settings?', message: 'Your fitted parameters are discarded. You can optimise again any time.', confirmLabel: 'Use standard settings' });
+    if (!ok) return;
+    try {
+      state.settings = await api.del('/api/settings/optimize');
+      render();
+    } catch (e) { toast(e.message, { type: 'error' }); }
+  },
   async changePassword(currentPassword, newPassword) {
     await api.post('/api/account/password', { currentPassword, newPassword });
   },
@@ -919,14 +958,15 @@ const A = {
       if (rating === 1) { s.queue.splice(Math.min(s.queue.length, 2 + Math.floor(Math.random() * 4)), 0, card); comesBack = true; }
     } else {
       // Same scheduler as the server, so learning cards come back at the right time even offline.
-      const { kind, ...next } = Scheduler.schedule(card, rating, answeredAt, { tz: TZ });
+      const { kind, ...next } = Scheduler.schedule(card, rating, answeredAt, scheduleOptions(card));
       Object.assign(card, next, { lastReview: answeredAt });
       if (Scheduler.isLearning(card)) { s.queue.push(card); comesBack = true; }
     }
     if (!comesBack) s.done++;
-    reviewSync.enqueue({ cardId: card.id, rating, practice: s.practice, clientId });
+    reviewSync.enqueue({ cardId: card.id, rating, practice: s.practice, clientId, durationMs: Math.max(0, answeredAt - s.shownAt) });
 
     s.current = pickNext(s, card);
+    s.shownAt = Date.now();
     s.isFlipped = false;
     if (s.current) render();
     else finishSession();
@@ -953,6 +993,7 @@ const A = {
     Object.assign(last.card, last.before);
     Object.assign(s, { queue: last.queue, done: last.done, answers: last.answers, ratings: last.ratings, missed: last.missed });
     s.current = last.card;
+    s.shownAt = Date.now();
     s.isFlipped = true;
     if (s.finished) { s.finished = false; s.saved = undefined; }
     state.view = 'study';
@@ -986,6 +1027,25 @@ function signedOut() {
 // ── Study sessions ─────────────────────────────────────────────────────────
 const LEARN_AHEAD = Scheduler.CONFIG.learnAheadMinutes * 60000;
 
+// The exam a deck is studying for, if it's still ahead.
+function upcomingExamFor(deckId) {
+  const deck = state.decks.find(d => d.id === deckId);
+  const exam = deck?.examId ? state.exams.find(e => e.id === deck.examId) : null;
+  return exam && exam.examAt > Date.now() ? exam : null;
+}
+
+// Same options the server schedules with: the learner's FSRS parameters and target recall,
+// and no review later than the day before the deck's exam.
+function scheduleOptions(card) {
+  const exam = upcomingExamFor(card.deckId);
+  return {
+    tz: TZ,
+    params: state.settings?.fsrsParams || null,
+    retention: state.settings?.desiredRetention ?? Scheduler.CONFIG.defaultRetention,
+    dueBy: exam ? Scheduler.addStudyDays(exam.examAt, -1, TZ) : null,
+  };
+}
+
 function beginSession({ deckId, cards, practice, reverse = false, truncated = false }) {
   state.study = {
     deckId, practice, reverse, truncated,
@@ -1002,6 +1062,7 @@ function beginSession({ deckId, cards, practice, reverse = false, truncated = fa
     finished:  false,
   };
   state.study.current = pickNext(state.study);
+  state.study.shownAt = Date.now();
   state.view = 'study';
   const path = paths.study(deckId);
   if (location.hash === '#' + path) render();
@@ -1427,8 +1488,14 @@ const newCardView = () => ({ q: '', status: 'all', sort: 'added', limit: CARD_PA
 // Plain-language status for the card list.
 function cardStatus(c) {
   const t = now();
-  const detail = c.state === 'new' ? 'Not studied yet'
-    : `Next ${c.due <= t ? 'due now' : fmtUntil(c.due)} · interval ${plural(c.interval, 'day')} · ease ${(c.ease ?? 2.5).toFixed(2)} · ${plural(c.reviews, 'review')} · ${plural(c.lapses, 'lapse')}`;
+  const recall = Scheduler.retrievability(c, t);
+  const detail = c.state === 'new' ? 'Not studied yet' : [
+    `Next ${c.due <= t ? 'due now' : fmtUntil(c.due)}`,
+    recall != null ? `${Math.round(recall * 100)}% chance you'd remember it now` : null,
+    c.stability != null ? `memory lasts ~${plural(Math.round(c.stability), 'day')}` : null,
+    c.difficulty != null ? `difficulty ${c.difficulty.toFixed(1)}/10` : null,
+    `${plural(c.reviews, 'review')}, ${plural(c.lapses, 'lapse')}`,
+  ].filter(Boolean).join(' · ');
   if (c.state === 'new')        return { label: 'New', cls: 'chip-new', detail };
   if (c.lapses >= 6)            return { label: 'Leech', cls: 'chip-leech', detail: `Forgotten ${c.lapses} times; consider rewriting or splitting it. ${detail}` };
   if (Scheduler.isLearning(c))  return { label: 'Learning', cls: 'chip-learning', detail };
@@ -1677,7 +1744,7 @@ function viewStudy() {
   // In practice mode nothing is rescheduled, so there's no interval to show.
   const nextLabel = n => s.practice
     ? (n === 1 ? 'see again soon' : 'practice')
-    : Scheduler.formatInterval(Scheduler.preview(card, n, answeredAt, TZ), answeredAt);
+    : Scheduler.formatInterval(Scheduler.preview(card, n, answeredAt, TZ, scheduleOptions(card)), answeredAt);
   const ratingBtn = (n, label) => h('button', {
     cls: `rating-btn rating-${n}`, 'aria-label': `${label}: next ${nextLabel(n)} (${n})`, tabindex: s.isFlipped ? null : '-1',
     onclick: () => A.rateCard(n),
@@ -2012,6 +2079,31 @@ function viewModal() {
       h('label', { cls: 'form-label', for: perDayIn.id }, 'New cards per day, per deck'),
       h('div', { cls: 'inline-field' }, perDayIn, h('button', { cls: 'btn btn-ghost', onclick: savePerDay }, 'Save')),
       h('div', { cls: 'form-hint', id: perDayIn.id + '-hint' }, 'How many unseen cards each deck introduces per day. Reviews are never limited.'),
+    ));
+
+    // Target recall and personal FSRS parameters
+    const retentionIn = h('select', { cls: 'form-input', style: 'max-width: 260px;', 'data-key': 'settings-retention' },
+      ...[0.8, 0.85, 0.88, 0.9, 0.92, 0.95].map(r => h('option', { value: String(r) },
+        `${Math.round(r * 100)}%${r === 0.9 ? ' (recommended)' : r < 0.9 ? ': fewer reviews' : ': more reviews'}`)));
+    retentionIn.value = String(s.desiredRetention ?? 0.9);
+    retentionIn.addEventListener('change', () => A.saveRetention(Number(retentionIn.value)));
+    box.appendChild(field('Target recall', retentionIn,
+      'How likely you should be to remember a card when it comes back. Higher means shorter gaps and more reviews.'));
+
+    const enough = s.optimizableReviews >= s.minOptimizeReviews;
+    const optimizing = modal.optimizing;
+    box.appendChild(h('div', { cls: 'form-group' },
+      h('div', { cls: 'form-label' }, 'Personal scheduling'),
+      h('p', { cls: 'form-hint', style: 'margin: 0 0 8px;' }, s.fsrsParams
+        ? `Fitted to your own answers ${fmtDate(s.fsrsOptimizedAt)}. Re-run it every month or two as your history grows.`
+        : enough
+          ? 'Using the standard FSRS settings. You have enough history to fit them to how you remember.'
+          : `Using the standard FSRS settings. After ${s.minOptimizeReviews} reviews it can fit them to how you remember (${s.optimizableReviews} so far).`),
+      h('div', { cls: 'inline-field' },
+        h('button', { cls: 'btn btn-ghost', disabled: !enough || optimizing, onclick: () => A.optimize() },
+          optimizing ? 'Optimising…' : 'Optimise for me'),
+        s.fsrsParams ? h('button', { cls: 'btn btn-ghost', disabled: optimizing, onclick: () => A.resetOptimization() }, 'Back to standard') : null,
+      ),
     ));
 
     // AI card generation

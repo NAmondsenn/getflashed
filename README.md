@@ -38,8 +38,9 @@ It edits the database directly, so it works whether or not the server is running
 ## How studying works
 
 - **New cards** are introduced up to a daily limit per deck (20 by default; change it in Settings). They're never counted as "due".
-- **Learning:** a new card comes back after 1 and 10 minutes before it graduates to a 1-day interval. Easy skips straight to 4 days.
-- **Reviews** follow SM-2: intervals grow with each good answer, Hard grows them less and Easy more, and a forgotten card relearns for 10 minutes and restarts at 1 day.
+- **Learning:** a new card comes back after 1 and 10 minutes before it graduates.
+- **Reviews** are scheduled with [FSRS](https://github.com/open-spaced-repetition/fsrs4anki/wiki/The-Algorithm), the algorithm Anki uses. It tracks how stable each memory is and brings a card back when your chance of remembering it falls to your **target recall** (90% by default; change it in Settings). A forgotten card relearns for 10 minutes, then starts again with a shorter interval.
+- **Personal scheduling:** after 400 reviews, Settings → *Optimise for me* fits FSRS to your own answers. It runs in the background and only keeps the result if it predicts your recall better.
 - A **study day** starts at 04:00 in your own time zone, so late-night sessions count towards the right day and your streak.
 - **Practice** (Practice all, Reverse, Retry missed) lets you go over cards without changing when they're due.
 - Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.

@@ -6,8 +6,10 @@ const Database = require('better-sqlite3');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { Worker } = require('worker_threads');
 const Scheduler = require('./public/scheduler.js');
 const { hashPassword, verifyPassword, needsRehash, passwordProblem, DUMMY_HASH } = require('./lib/passwords.js');
+const { MIN_REVIEWS: MIN_OPTIMIZE_REVIEWS } = require('./lib/fsrs-optimizer.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
@@ -233,6 +235,31 @@ const MIGRATIONS = [
       CREATE INDEX idx_auth_sessions_user    ON auth_sessions(user_id);
       CREATE INDEX idx_auth_sessions_expires ON auth_sessions(expires);
     `);
+  },
+
+  // 3: FSRS memory state per card, each learner's target recall and fitted parameters,
+  //    and how long each answer took.
+  () => {
+    db.exec(`
+      ALTER TABLE cards   ADD COLUMN stability  REAL;
+      ALTER TABLE cards   ADD COLUMN difficulty REAL;
+      ALTER TABLE users   ADD COLUMN desired_retention REAL NOT NULL DEFAULT 0.9;
+      ALTER TABLE users   ADD COLUMN fsrs_params TEXT;
+      ALTER TABLE users   ADD COLUMN fsrs_optimized_at INTEGER;
+      ALTER TABLE reviews ADD COLUMN duration_ms INTEGER;
+    `);
+    // Cards studied under the old scheduler: replay their answers, or estimate the memory
+    // state from interval and ease when there's no history.
+    const history = db.prepare("SELECT rating, ts FROM reviews WHERE card_id = ? AND kind != 'practice' ORDER BY ts");
+    const update  = db.prepare('UPDATE cards SET stability = ?, difficulty = ? WHERE id = ?');
+    for (const c of db.prepare("SELECT id, interval, ease FROM cards WHERE state != 'new'").all()) {
+      const answers = history.all(c.id);
+      const memory = answers.length ? Scheduler.replay(answers, SERVER_TZ) : {
+        stability:  Math.max(c.interval, 0.5),
+        difficulty: Math.min(10, Math.max(1, 11 - (c.ease - 1.3) / 2.2 * 9)),
+      };
+      if (memory) update.run(memory.stability, memory.difficulty, c.id);
+    }
   },
 ];
 
@@ -501,6 +528,26 @@ function checkNewPassword(password) {
 // ── Mappers ───────────────────────────────────────────────────────────────────
 const newPerDay = userId => db.prepare('SELECT new_per_day FROM users WHERE id = ?').get(userId)?.new_per_day ?? 20;
 
+// The exam a deck is studying for, if it's still ahead.
+function upcomingExam(deckId, now = Date.now()) {
+  const exam = db.prepare('SELECT e.* FROM decks d JOIN exams e ON e.id = d.exam_id WHERE d.id = ?').get(deckId);
+  return exam && exam.exam_at > now ? exam : null;
+}
+// Reviews in a deck linked to an upcoming exam are brought forward so they land no later
+// than the day before it. Returns the start of that day, or null.
+function examDueBy(deckId, tz) {
+  const exam = upcomingExam(deckId);
+  return exam ? Scheduler.addStudyDays(exam.exam_at, -1, tz) : null;
+}
+
+// The learner's scheduling preferences: FSRS parameters (null = defaults) and target recall.
+function schedulingPrefs(userId) {
+  const u = db.prepare('SELECT fsrs_params, desired_retention FROM users WHERE id = ?').get(userId);
+  let params = null;
+  try { params = u?.fsrs_params ? JSON.parse(u.fsrs_params) : null; } catch {}
+  return { params, retention: u?.desired_retention ?? Scheduler.CONFIG.defaultRetention };
+}
+
 // d is a decks row, optionally with the counts that deckSummaries() selects.
 const mapDeck = (d, newLimit = 0) => {
   const newCount = Math.max(0, Math.min(d.new_total ?? 0, newLimit - (d.new_today ?? 0)));
@@ -566,6 +613,8 @@ const mapCard = c => ({
   state:      c.state ?? 'new',
   step:       c.step ?? 0,
   ease:       c.ease ?? 2.5,
+  stability:  c.stability ?? null,
+  difficulty: c.difficulty ?? null,
   interval:   c.interval ?? 0,
   due:        c.due ?? 0,
   reviews:    c.reviews ?? 0,
@@ -816,7 +865,8 @@ app.post('/api/cards/move', requireAuth, (req, res) => {
 app.post('/api/cards/reset', requireAuth, (req, res) => {
   const ids = idList(req.body?.ids);
   const r = db.prepare(`
-    UPDATE cards SET state = 'new', step = 0, ease = 2.5, interval = 0, due = 0, reviews = 0, lapses = 0, last_review = NULL
+    UPDATE cards SET state = 'new', step = 0, ease = 2.5, interval = 0, due = 0, reviews = 0, lapses = 0, last_review = NULL,
+      stability = NULL, difficulty = NULL
     WHERE ${OWN_CARDS}
   `).run({ ids, userId: req.session.userId });
   res.json({ reset: r.changes });
@@ -864,10 +914,13 @@ app.get('/api/decks/:id/study', requireAuth, (req, res) => {
 // Record an answer. `practice` answers (cram, reverse, retry) are logged but leave the
 // schedule alone. `clientId` makes retries safe: the same answer is never applied twice.
 app.post('/api/cards/:id/review', requireAuth, (req, res) => {
-  const { rating, practice = false, clientId = null } = req.body ?? {};
+  const { rating, practice = false, clientId = null, durationMs = null } = req.body ?? {};
   if (![1, 2, 3, 4].includes(rating)) return res.status(400).json({ error: 'Invalid rating (1-4)' });
   if (typeof practice !== 'boolean') fail(400, 'Invalid practice flag');
   if (clientId !== null && !(typeof clientId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(clientId))) fail(400, 'Invalid client id');
+  if (durationMs !== null && !(Number.isInteger(durationMs) && durationMs >= 0)) fail(400, 'Invalid duration');
+  // Time spent on one answer counts for at most a minute, so walking away doesn't skew stats.
+  const duration = durationMs === null ? null : Math.min(durationMs, 60 * 1000);
   const userId = req.session.userId;
   if (clientId && db.prepare('SELECT 1 FROM reviews WHERE user_id = ? AND client_id = ?').get(userId, clientId)) {
     const card = ownedCard(req.params.id, userId);
@@ -878,17 +931,20 @@ app.post('/api/cards/:id/review', requireAuth, (req, res) => {
   const now = Date.now();
   db.transaction(() => {
     if (practice) {
-      db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, client_id)
-        VALUES (?, ?, ?, 'practice', ?, ?, ?, ?)`).run(card.id, userId, rating, card.interval, card.interval, now, clientId);
+      db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, client_id, duration_ms)
+        VALUES (?, ?, ?, 'practice', ?, ?, ?, ?, ?)`).run(card.id, userId, rating, card.interval, card.interval, now, clientId, duration);
     } else {
-      const next = Scheduler.schedule(mapCard(card), rating, now, { tz: req.tz });
+      const { params, retention } = schedulingPrefs(userId);
+      const next = Scheduler.schedule(mapCard(card), rating, now, { tz: req.tz, params, retention, dueBy: examDueBy(card.deck_id, req.tz) });
       const before = { state: card.state, step: card.step, ease: card.ease, interval: card.interval, due: card.due,
-        reviews: card.reviews, lapses: card.lapses, last_review: card.last_review };
-      db.prepare(`UPDATE cards SET state = ?, step = ?, ease = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?
-        WHERE id = ?`).run(next.state, next.step, next.ease, next.interval, next.due, next.reviews, next.lapses, now, card.id);
-      db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, client_id, prev_card)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(card.id, userId, rating, next.kind, card.interval, next.interval, now, clientId, JSON.stringify(before));
+        reviews: card.reviews, lapses: card.lapses, last_review: card.last_review,
+        stability: card.stability, difficulty: card.difficulty };
+      db.prepare(`UPDATE cards SET state = ?, step = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?,
+        stability = ?, difficulty = ? WHERE id = ?`)
+        .run(next.state, next.step, next.interval, next.due, next.reviews, next.lapses, now, next.stability, next.difficulty, card.id);
+      db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, client_id, prev_card, duration_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(card.id, userId, rating, next.kind, card.interval, next.interval, now, clientId, JSON.stringify(before), duration);
     }
     db.prepare('UPDATE decks SET last_studied = ? WHERE id = ?').run(now, card.deck_id);
   })();
@@ -907,8 +963,10 @@ app.post('/api/reviews/:clientId/undo', requireAuth, (req, res) => {
   db.transaction(() => {
     if (review.card_id && review.prev_card) {
       const p = JSON.parse(review.prev_card);
-      db.prepare(`UPDATE cards SET state = ?, step = ?, ease = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?
-        WHERE id = ?`).run(p.state, p.step, p.ease, p.interval, p.due, p.reviews, p.lapses, p.last_review, review.card_id);
+      db.prepare(`UPDATE cards SET state = ?, step = ?, ease = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?,
+        stability = ?, difficulty = ? WHERE id = ?`)
+        .run(p.state, p.step, p.ease, p.interval, p.due, p.reviews, p.lapses, p.last_review,
+          p.stability ?? null, p.difficulty ?? null, review.card_id);
     }
     db.prepare('DELETE FROM reviews WHERE id = ?').run(review.id);
   })();
@@ -1022,16 +1080,117 @@ app.delete('/api/exams/:id', requireAuth, (req, res) => {
 });
 
 // ── Settings ──────────────────────────────────────────────────────────────────
+function settingsFor(userId) {
+  const u = db.prepare('SELECT api_key_enc, api_provider, new_per_day, desired_retention, fsrs_params, fsrs_optimized_at FROM users WHERE id = ?').get(userId);
+  const { params } = schedulingPrefs(userId);
+  return {
+    hasKey:           !!u?.api_key_enc,
+    provider:         u?.api_provider || 'anthropic',
+    newPerDay:        u?.new_per_day ?? 20,
+    desiredRetention: u?.desired_retention ?? Scheduler.CONFIG.defaultRetention,
+    fsrsParams:       params,                         // null = FSRS defaults
+    fsrsOptimizedAt:  u?.fsrs_optimized_at ?? null,
+    optimizableReviews: db.prepare(`SELECT COUNT(*) AS n FROM reviews WHERE user_id = ? AND kind IN ('review', 'relearning')`).get(userId).n,
+    minOptimizeReviews: MIN_OPTIMIZE_REVIEWS,
+  };
+}
+
 app.get('/api/settings', requireAuth, (req, res) => {
-  const u = db.prepare('SELECT api_key_enc, api_provider, new_per_day FROM users WHERE id = ?').get(req.session.userId);
-  res.json({ hasKey: !!u?.api_key_enc, provider: u?.api_provider || 'anthropic', newPerDay: u?.new_per_day ?? 20 });
+  res.json(settingsFor(req.session.userId));
 });
 
+// Any of: newPerDay, desiredRetention.
 app.put('/api/settings', requireAuth, (req, res) => {
-  const n = req.body?.newPerDay;
-  if (!Number.isInteger(n) || n < 0 || n > LIMITS.newPerDay) fail(400, `New cards per day must be a whole number from 0 to ${LIMITS.newPerDay}`);
-  db.prepare('UPDATE users SET new_per_day = ? WHERE id = ?').run(n, req.session.userId);
-  res.json({ newPerDay: n });
+  const { newPerDay, desiredRetention } = req.body ?? {};
+  const userId = req.session.userId;
+  if (newPerDay === undefined && desiredRetention === undefined) fail(400, 'Nothing to change');
+  if (newPerDay !== undefined && (!Number.isInteger(newPerDay) || newPerDay < 0 || newPerDay > LIMITS.newPerDay)) {
+    fail(400, `New cards per day must be a whole number from 0 to ${LIMITS.newPerDay}`);
+  }
+  const { minRetention, maxRetention } = Scheduler.CONFIG;
+  if (desiredRetention !== undefined && !(typeof desiredRetention === 'number' && desiredRetention >= minRetention && desiredRetention <= maxRetention)) {
+    fail(400, `Target recall must be between ${minRetention * 100}% and ${maxRetention * 100}%`);
+  }
+  db.transaction(() => {
+    if (newPerDay !== undefined)        db.prepare('UPDATE users SET new_per_day = ? WHERE id = ?').run(newPerDay, userId);
+    if (desiredRetention !== undefined) db.prepare('UPDATE users SET desired_retention = ? WHERE id = ?').run(desiredRetention, userId);
+  })();
+  res.json(settingsFor(userId));
+});
+
+// ── Personal FSRS parameters ──────────────────────────────────────────────────
+// Fitting runs in a worker thread and can take a while on a long history, so it's a
+// background job: POST starts it, GET reports progress and the result.
+const optimizeJobs = new Map();   // userId → { status: 'running' | 'done' | 'failed', result?, error? }
+const optimizeLimiter = limiter(60 * 60 * 1000, 6, 'You can optimise a few times an hour at most.', {
+  keyGenerator: req => 'user:' + req.session.userId,
+});
+
+// Each card's answers as { rating, days since the previous answer } (practice left out).
+function answerHistories(userId, tz) {
+  const rows = db.prepare(`SELECT card_id, rating, ts FROM reviews
+    WHERE user_id = ? AND card_id IS NOT NULL AND kind != 'practice' ORDER BY card_id, ts`).all(userId);
+  const byCard = new Map();
+  for (const r of rows) {
+    if (!byCard.has(r.card_id)) byCard.set(r.card_id, []);
+    byCard.get(r.card_id).push(r);
+  }
+  return [...byCard.values()].map(answers => answers.map((a, i) => ({
+    rating: a.rating,
+    days: i ? Scheduler.studyDaysBetween(answers[i - 1].ts, a.ts, tz) : 0,
+  })));
+}
+
+// Recomputes every card's memory state from its history with the learner's current parameters.
+function recomputeMemory(userId, tz) {
+  const { params } = schedulingPrefs(userId);
+  const history = db.prepare("SELECT rating, ts FROM reviews WHERE card_id = ? AND kind != 'practice' ORDER BY ts");
+  const update  = db.prepare('UPDATE cards SET stability = ?, difficulty = ? WHERE id = ?');
+  const cards = db.prepare(`SELECT c.id FROM cards c JOIN decks d ON d.id = c.deck_id WHERE d.user_id = ? AND c.state != 'new'`).all(userId);
+  db.transaction(() => {
+    for (const { id } of cards) {
+      const answers = history.all(id);
+      const memory = answers.length ? Scheduler.replay(answers, tz, params || undefined) : null;
+      if (memory) update.run(memory.stability, memory.difficulty, id);
+    }
+  })();
+}
+
+app.post('/api/settings/optimize', requireAuth, optimizeLimiter, (req, res) => {
+  const userId = req.session.userId;
+  if (optimizeJobs.get(userId)?.status === 'running') return res.status(202).json({ status: 'running' });
+  const histories = answerHistories(userId, req.tz);
+  const worker = new Worker(path.join(__dirname, 'lib', 'fsrs-worker.js'), {
+    workerData: { histories, options: { iterations: histories.length > 20000 ? 200 : 400 } },
+  });
+  const tz = req.tz;
+  optimizeJobs.set(userId, { status: 'running', startedAt: Date.now() });
+  worker.once('message', result => {
+    if (result.accepted) {
+      db.prepare('UPDATE users SET fsrs_params = ?, fsrs_optimized_at = ? WHERE id = ?').run(JSON.stringify(result.params), Date.now(), userId);
+      recomputeMemory(userId, tz);
+    }
+    optimizeJobs.set(userId, { status: 'done', result: { accepted: result.accepted, reviews: result.reviews, reason: result.reason ?? null,
+      lossBefore: result.lossBefore ?? null, lossAfter: result.lossAfter ?? null } });
+  });
+  worker.once('error', e => {
+    console.error('FSRS optimisation failed:', e);
+    optimizeJobs.set(userId, { status: 'failed', error: 'Optimisation failed. Try again later.' });
+  });
+  res.status(202).json({ status: 'running' });
+});
+
+app.get('/api/settings/optimize', requireAuth, (req, res) => {
+  res.json(optimizeJobs.get(req.session.userId) ?? { status: 'idle' });
+});
+
+// Back to the FSRS defaults.
+app.delete('/api/settings/optimize', requireAuth, (req, res) => {
+  const userId = req.session.userId;
+  db.prepare('UPDATE users SET fsrs_params = NULL, fsrs_optimized_at = NULL WHERE id = ?').run(userId);
+  recomputeMemory(userId, req.tz);
+  optimizeJobs.delete(userId);
+  res.json(settingsFor(userId));
 });
 
 // Ask the provider whether a key works before saving it. 'unknown' when it can't be reached.

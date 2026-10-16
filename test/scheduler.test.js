@@ -1,4 +1,4 @@
-// Unit tests for the shared spaced-repetition scheduler.
+// Unit tests for the shared spaced-repetition scheduler (FSRS-5 with learning steps).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const S = require('../public/scheduler.js');
@@ -7,6 +7,10 @@ const tz = 'Europe/London';
 const now = Date.UTC(2026, 9, 16, 11, 0);          // Fri 16 Oct 2026, 12:00 London (BST)
 const fixed = { tz, rng: () => 0.5 };               // no fuzz
 const local = (ts, zone = tz) => new Date(ts).toLocaleString('sv-SE', { timeZone: zone });
+const reviewCard = (stability, daysSince, extra = {}) => ({
+  state: 'review', stability, difficulty: 5, interval: Math.round(stability),
+  lastReview: now - daysSince * S.DAY, due: S.studyDayStart(now, tz), ...extra,
+});
 
 test('a study day runs from 04:00 to 04:00 local time', () => {
   assert.equal(S.dayKey(Date.UTC(2026, 9, 16, 2, 59), tz), '2026-10-15');   // 03:59 BST
@@ -30,68 +34,105 @@ test('day arithmetic survives daylight-saving changes', () => {
 });
 
 test('new cards: each button does something different', () => {
-  const card = { state: 'new' };
-  const labels = [1, 2, 3, 4].map(r => S.formatInterval(S.preview(card, r, now, tz), now));
-  assert.deepEqual(labels, ['1m', '6m', '10m', '4d']);
+  const labels = [1, 2, 3, 4].map(r => S.formatInterval(S.preview({ state: 'new' }, r, now, tz), now));
+  assert.deepEqual(labels, ['1m', '6m', '10m', '16d']);
+});
+
+test('the first answer sets the memory state from the FSRS defaults', () => {
+  const w = S.DEFAULT_PARAMS;
+  for (const g of [1, 2, 3, 4]) {
+    const c = S.schedule({ state: 'new' }, g, now, fixed);
+    assert.equal(c.stability, w[g - 1]);
+    assert.ok(c.difficulty >= 1 && c.difficulty <= 10);
+    assert.equal(c.kind, 'new');
+  }
+  // Harder first answers mean higher difficulty.
+  const d = g => S.schedule({ state: 'new' }, g, now, fixed).difficulty;
+  assert.ok(d(1) > d(2) && d(2) > d(3) && d(3) > d(4));
 });
 
 test('learning steps lead to graduation, due at the start of a later study day', () => {
   let c = S.schedule({ state: 'new' }, 3, now, fixed);
   assert.equal(c.state, 'learning');
   assert.equal(c.step, 1);
-  assert.equal(c.kind, 'new');
-  c = S.schedule(c, 3, c.due, fixed);
+  c = S.schedule({ ...c, lastReview: now }, 3, c.due, fixed);
   assert.equal(c.state, 'review');
-  assert.equal(c.interval, 1);
-  assert.equal(local(c.due), '2026-10-17 04:00:00');
+  assert.ok(c.interval >= 1);
+  assert.equal(new Date(c.due).toLocaleTimeString('en-GB', { timeZone: tz }), '04:00:00');
 });
 
-test('Again on a learning card restarts the steps', () => {
-  const c = S.schedule({ state: 'learning', step: 1 }, 1, now, fixed);
-  assert.equal(c.step, 0);
-  assert.equal(c.due - now, 60 * 1000);
+test('recall is 90% when a card falls due, and intervals hit the target recall', () => {
+  const card = reviewCard(10, 10);
+  assert.ok(Math.abs(S.retrievability(card, now) - 0.9) < 1e-9);
+  assert.equal(S.intervalFor(10), 10);
+  assert.ok(S.intervalFor(10, 0.8) > 10);
+  assert.ok(S.intervalFor(10, 0.95) < 10);
 });
 
 test('review intervals grow, and Hard < Good < Easy', () => {
-  const card = { state: 'review', interval: 10, ease: 2.5, due: S.studyDayStart(now, tz) };
+  const card = reviewCard(10, 10);
   const [hard, good, easy] = [2, 3, 4].map(r => S.schedule(card, r, now, fixed).interval);
-  assert.ok(hard > 10 && hard < good && good < easy, `${hard} ${good} ${easy}`);
-  assert.equal(good, 25);
+  assert.ok(hard < good && good < easy, `${hard} ${good} ${easy}`);
+  assert.ok(good > 10);
+  const stable = S.schedule(card, 3, now, fixed).stability;
+  assert.ok(stable > 10);
 });
 
-test('forgetting a review card: lapse, ease drops, relearn, restart at one day', () => {
-  const card = { state: 'review', interval: 30, ease: 2.5, lapses: 0, due: S.studyDayStart(now, tz) };
+test('forgetting a review card: lapse, stability drops, relearn, back to review', () => {
+  const card = reviewCard(30, 30, { lapses: 0 });
   const lapsed = S.schedule(card, 1, now, fixed);
   assert.equal(lapsed.state, 'relearning');
   assert.equal(lapsed.lapses, 1);
-  assert.equal(lapsed.ease, 2.3);
+  assert.ok(lapsed.stability < 30);
+  assert.ok(lapsed.difficulty > 5);
   assert.equal(lapsed.kind, 'review');
-  const relearned = S.schedule(lapsed, 3, lapsed.due, fixed);
+  const relearned = S.schedule({ ...lapsed, lastReview: now }, 3, lapsed.due, fixed);
   assert.equal(relearned.state, 'review');
-  assert.equal(relearned.interval, 1);
+  assert.ok(relearned.interval >= 1 && relearned.interval < 30);
 });
 
-test('ease never drops below the minimum', () => {
-  let c = { state: 'review', interval: 5, ease: 1.35, due: S.studyDayStart(now, tz) };
-  c = S.schedule(c, 2, now, fixed);
-  assert.equal(c.ease, S.CONFIG.minEase);
+test('answering late, when recall had dropped, grows stability more', () => {
+  const onTime = S.schedule(reviewCard(10, 10), 3, now, fixed).stability;
+  const late   = S.schedule(reviewCard(10, 30), 3, now, fixed).stability;
+  assert.ok(late > onTime, `${late} vs ${onTime}`);
 });
 
-test('late answers earn some of the extra time', () => {
-  const onTime = { state: 'review', interval: 10, ease: 2.5, due: S.studyDayStart(now, tz) };
-  const late = { ...onTime, due: S.addStudyDays(now, -10, tz) };
-  assert.ok(S.schedule(late, 3, now, fixed).interval > S.schedule(onTime, 3, now, fixed).interval);
+test('same-day answers only nudge stability', () => {
+  const card = reviewCard(5, 0, { lastReview: now - 60 * 60 * 1000 });
+  const good = S.schedule(card, 3, now, fixed).stability;
+  assert.ok(Math.abs(good - 5) / 5 < 0.5);
 });
 
-test('fuzz stays within about 5% and only applies to longer intervals', () => {
-  const card = { state: 'review', interval: 40, ease: 2.5, due: S.studyDayStart(now, tz) };
+test('a target recall and an exam date change the interval', () => {
+  const card = reviewCard(10, 10);
+  const at = retention => S.schedule(card, 3, now, { ...fixed, retention }).interval;
+  assert.ok(at(0.8) > at(0.9) && at(0.9) > at(0.95));
+  const dueBy = S.addStudyDays(now, 3, tz);
+  const capped = S.schedule(card, 3, now, { ...fixed, dueBy });
+  assert.equal(capped.interval, 3);
+  assert.equal(capped.due, dueBy);
+  // An exam tomorrow doesn't force a review today.
+  const tomorrow = S.schedule(card, 3, now, { ...fixed, dueBy: S.studyDayStart(now, tz) });
+  assert.ok(tomorrow.interval > 1);
+});
+
+test('fuzz stays within Anki\'s ranges', () => {
+  const card = reviewCard(40, 40);
   const base = S.schedule(card, 3, now, fixed).interval;
   for (const r of [0, 0.25, 0.75, 0.999]) {
     const ivl = S.schedule(card, 3, now, { tz, rng: () => r }).interval;
-    assert.ok(Math.abs(ivl - base) <= Math.round(base * 0.05), `${ivl} vs ${base}`);
+    assert.ok(Math.abs(ivl - base) <= Math.ceil(base * 0.08), `${ivl} vs ${base}`);
   }
-  const young = { state: 'review', interval: 1, ease: 2.5, due: S.studyDayStart(now, tz) };
-  assert.equal(S.schedule(young, 2, now, { tz, rng: () => 0 }).interval, 2);
+});
+
+test('replaying a history gives the same memory state as answering step by step', () => {
+  const answers = [{ rating: 3, ts: now }, { rating: 3, ts: now + 600e3 }, { rating: 2, ts: now + 4 * S.DAY }, { rating: 3, ts: now + 12 * S.DAY }];
+  let card = { state: 'new' };
+  for (const { rating, ts } of answers) card = { ...S.schedule(card, rating, ts, fixed), lastReview: ts };
+  const replayed = S.replay(answers, tz);
+  assert.ok(Math.abs(replayed.stability - card.stability) < 1e-9);
+  assert.ok(Math.abs(replayed.difficulty - card.difficulty) < 1e-9);
+  assert.equal(S.replay([], tz), null);
 });
 
 test('interval labels', () => {

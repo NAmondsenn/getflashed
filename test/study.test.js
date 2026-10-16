@@ -57,7 +57,8 @@ describe('studying', () => {
     assert.equal(first.state, 'learning');
     const second = (await answer(c, card.id, 3)).json.card;
     assert.equal(second.state, 'review');
-    assert.equal(second.interval, 1);
+    assert.ok(second.interval >= 1);
+    assert.ok(second.stability > 0 && second.difficulty >= 1);
     assert.equal(new Date(second.due).toLocaleTimeString('en-GB', { timeZone: TZ }), '04:00:00');
   });
 
@@ -135,6 +136,99 @@ describe('studying', () => {
     const cards = (await c('GET', '/api/study')).json.cards;
     for (const [i, rating] of [1, 2, 3, 4].entries()) await answer(c, cards[i].id, rating);
     assert.equal((await c('GET', '/api/stats')).json.accuracy, 75);
+  });
+});
+
+describe('personal scheduling (FSRS)', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  const waitForJob = async c => {
+    for (let i = 0; i < 300; i++) {
+      const job = (await c('GET', '/api/settings/optimize')).json;
+      if (job.status !== 'running') return job;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    throw new Error('optimisation did not finish');
+  };
+
+  test('target recall can be set within limits', async () => {
+    const c = await signedIn(srv.base, visitor());
+    assert.equal((await c('GET', '/api/settings')).json.desiredRetention, 0.9);
+    assert.equal((await c('PUT', '/api/settings', { desiredRetention: 0.85 })).json.desiredRetention, 0.85);
+    assert.equal((await c('PUT', '/api/settings', { desiredRetention: 0.5 })).status, 400);
+    assert.equal((await c('PUT', '/api/settings', { desiredRetention: '0.9' })).status, 400);
+  });
+
+  test('answer time is recorded, capped at a minute', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await deckWithCards(c, 2);
+    const cards = (await c('GET', '/api/study')).json.cards;
+    await answer(c, cards[0].id, 3, { durationMs: 5000 });
+    await answer(c, cards[1].id, 3, { durationMs: 10 * 60 * 1000 });
+    assert.equal((await answer(c, cards[1].id, 3, { durationMs: -1 })).status, 400);
+    const db = new Database(path.join(srv.dataDir, 'data.db'), { readonly: true });
+    const durations = db.prepare('SELECT duration_ms FROM reviews WHERE card_id IN (?, ?) ORDER BY id').all(cards[0].id, cards[1].id).map(r => r.duration_ms);
+    db.close();
+    assert.deepEqual(durations, [5000, 60000]);
+  });
+
+  test('optimising needs enough history', async () => {
+    const c = await signedIn(srv.base, visitor());
+    assert.equal((await c('POST', '/api/settings/optimize')).status, 202);
+    const job = await waitForJob(c);
+    assert.equal(job.status, 'done');
+    assert.equal(job.result.accepted, false);
+    assert.equal(job.result.reason, 'not-enough-reviews');
+  });
+
+  test('optimising fits parameters to a long history, and can be reset', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = await deckWithCards(c, 150);
+    const me = (await c('GET', '/api/auth/me')).json;
+    const ids = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
+    // A synthetic learner who remembers rather better than the FSRS defaults expect.
+    let seed = 7;
+    const rand = () => ((seed = Math.imul(seed ^ (seed >>> 15), 2246822507) + 0x9e3779b9 | 0) >>> 0) / 2 ** 32;
+    const truth = S.DEFAULT_PARAMS.slice(); truth[2] = 6; truth[8] = 1.2;
+    const db = new Database(path.join(srv.dataDir, 'data.db'));
+    const insert = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts) VALUES (?, ?, ?, ?, 0, 0, ?)`);
+    const start = Date.now() - 400 * S.DAY;
+    db.transaction(() => {
+      for (const id of ids) {
+        let ts = start + Math.floor(rand() * 30) * S.DAY, s = null, d = null;
+        for (let k = 0; k < 6; k++) {
+          let rating;
+          if (s === null) { rating = 3; s = S.model.initStability(truth, 3); d = S.model.initDifficulty(truth, 3); }
+          else {
+            const r = S.model.retrievability((ts - prev) / S.DAY, s);
+            rating = rand() < r ? 3 : 1;
+            s = rating === 1 ? S.model.forgetStability(truth, d, s, r) : S.model.recallStability(truth, d, s, r, rating);
+            d = S.model.nextDifficulty(truth, d, rating);
+          }
+          insert.run(id, me.id, rating, k ? 'review' : 'new', ts);
+          var prev = ts;
+          ts += Math.max(1, Math.round(s * (0.7 + rand() * 0.6))) * S.DAY;
+        }
+      }
+    })();
+    db.close();
+
+    const settings = (await c('GET', '/api/settings')).json;
+    assert.ok(settings.optimizableReviews >= settings.minOptimizeReviews);
+    assert.equal(settings.fsrsParams, null);
+    await c('POST', '/api/settings/optimize');
+    const job = await waitForJob(c);
+    assert.equal(job.status, 'done');
+    assert.ok(job.result.reviews >= 400);
+    assert.equal(job.result.accepted, true, JSON.stringify(job.result));
+    assert.ok(job.result.lossAfter < job.result.lossBefore);
+    const fitted = (await c('GET', '/api/settings')).json;
+    assert.equal(fitted.fsrsParams.length, 19);
+    assert.ok(fitted.fsrsOptimizedAt);
+    const reset = (await c('DELETE', '/api/settings/optimize')).json;
+    assert.equal(reset.fsrsParams, null);
   });
 });
 
@@ -360,9 +454,16 @@ describe('upgrading an old database', () => {
     } finally { await srv.stop(); }
 
     const db = new Database(path.join(dir, 'data.db'), { readonly: true });
-    assert.equal(db.pragma('user_version', { simple: true }), 2);
+    assert.ok(db.pragma('user_version', { simple: true }) >= 3);
     const states = Object.fromEntries(db.prepare('SELECT id, state, interval FROM cards').all().map(r => [r.id, [r.state, r.interval]]));
     assert.deepEqual(states, { new1: ['new', 0], rev1: ['review', 6], lap1: ['relearning', 1] });
+    // Reviewed cards get an FSRS memory state (from their history); new ones don't.
+    const memory = Object.fromEntries(db.prepare('SELECT id, stability, difficulty FROM cards').all().map(r => [r.id, r]));
+    assert.equal(memory.new1.stability, null);
+    for (const id of ['rev1', 'lap1']) {
+      assert.ok(memory[id].stability > 0, id);
+      assert.ok(memory[id].difficulty >= 1 && memory[id].difficulty <= 10, id);
+    }
     assert.deepEqual(db.prepare('SELECT kind FROM reviews ORDER BY id').all().map(r => r.kind), ['learning', 'review']);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n, 0);
     assert.equal(db.prepare('SELECT api_key_enc FROM users').get().api_key_enc, null);
