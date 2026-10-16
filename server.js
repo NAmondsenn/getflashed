@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { Worker } = require('worker_threads');
 const Scheduler = require('./public/scheduler.js');
+const Notes = require('./public/notes.js');
 const { hashPassword, verifyPassword, needsRehash, passwordProblem, DUMMY_HASH } = require('./lib/passwords.js');
 const { MIN_REVIEWS: MIN_OPTIMIZE_REVIEWS } = require('./lib/fsrs-optimizer.js');
 
@@ -47,6 +48,7 @@ const LIMITS = {
   deckName:      100,
   deckDesc:      1000,
   cardSide:      10000,
+  clozes:        50,      // cards from one cloze note
   bulkCards:     2000,
   importCards:   10000,
   cardIds:       5000,
@@ -260,6 +262,22 @@ const MIGRATIONS = [
       };
       if (memory) update.run(memory.stability, memory.difficulty, c.id);
     }
+  },
+
+  // 4: notes and card types. Cards sharing a note_id are siblings made from one note (its
+  //    text and tags are copied to each); template and ord say which side each one asks.
+  //    Plus suspending (left out of studying until unsuspended) and burying (until a time).
+  () => {
+    db.exec(`
+      ALTER TABLE cards ADD COLUMN note_id      TEXT;
+      ALTER TABLE cards ADD COLUMN template     TEXT    NOT NULL DEFAULT 'basic' CHECK (template IN ('basic', 'reverse', 'cloze'));
+      ALTER TABLE cards ADD COLUMN ord          INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE cards ADD COLUMN tags         TEXT    NOT NULL DEFAULT '';
+      ALTER TABLE cards ADD COLUMN suspended    INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE cards ADD COLUMN buried_until INTEGER NOT NULL DEFAULT 0;
+      UPDATE cards SET note_id = id;
+      CREATE UNIQUE INDEX idx_cards_note ON cards(note_id, ord);
+    `);
   },
 ];
 
@@ -498,18 +516,39 @@ function textField(value, label, { max, required = true }) {
   return s;
 }
 
-// [{front, back}] → validated list; cards with an empty side are skipped (the client
-// reports "added n of m"), wrong types are rejected.
-function cardList(cards, max) {
-  if (!Array.isArray(cards)) fail(400, 'Cards must be a list');
-  if (cards.length > max) fail(400, `Too many cards in one request (max ${max.toLocaleString('en')})`);
-  return cards.map((c, i) => {
-    if (!c || typeof c !== 'object') fail(400, `Card ${i + 1} is invalid`);
-    return {
-      front: textField(c.front, `Card ${i + 1} front`, { max: LIMITS.cardSide, required: false }),
-      back:  textField(c.back,  `Card ${i + 1} back`,  { max: LIMITS.cardSide, required: false }),
-    };
-  }).filter(c => c.front && c.back);
+// A list of tags as text ("a b c") or an array; wrong types are rejected.
+function tagsField(value, label) {
+  if (value == null || value === '') return [];
+  if (typeof value === 'string' ? value.length > 2000 : !(Array.isArray(value) && value.length <= 200 && value.every(t => typeof t === 'string'))) {
+    fail(400, `${label} tags are invalid`);
+  }
+  return Notes.parseTags(value);
+}
+
+// { template, front, back, tags } from a request, with `problem` saying why it can't be
+// saved (an empty side, a cloze note without clozes), or null.
+function noteInput(body, label = 'Card') {
+  if (!body || typeof body !== 'object') fail(400, `${label} is invalid`);
+  const template = body.template ?? 'basic';
+  if (!Notes.TEMPLATES.includes(template)) fail(400, `${label}: unknown card type`);
+  const note = {
+    template,
+    front: textField(body.front, `${label} front`, { max: LIMITS.cardSide, required: false }),
+    back:  textField(body.back,  `${label} back`,  { max: LIMITS.cardSide, required: false }),
+    tags:  tagsField(body.tags, label),
+  };
+  note.problem = Notes.problem(template, note.front, note.back);
+  if (!note.problem && Notes.ordsFor(template, note.front).length > LIMITS.clozes) fail(400, `${label}: too many clozes (max ${LIMITS.clozes})`);
+  return note;
+}
+const requireValidNote = note => { if (note.problem) fail(400, note.problem); return note; };
+
+// [{front, back, template?, tags?}] → validated notes; ones with an empty side are skipped
+// (the client reports "added n of m"), wrong types are rejected.
+function noteList(items, max) {
+  if (!Array.isArray(items)) fail(400, 'Cards must be a list');
+  if (items.length > max) fail(400, `Too many cards in one request (max ${max.toLocaleString('en')})`);
+  return items.map((c, i) => noteInput(c, `Card ${i + 1}`)).filter(n => !n.problem);
 }
 
 // A list of card ids for bulk actions.
@@ -563,7 +602,7 @@ function examPace(d, now, tz) {
 const mapDeck = (d, limit = 0, now = null, tz = null) => {
   const pace = now == null ? null : examPace(d, now, tz);
   const newLimit = Math.max(limit, pace?.perDay ?? 0);
-  const newCount = Math.max(0, Math.min(d.new_total ?? 0, newLimit - (d.new_today ?? 0)));
+  const newCount = Math.max(0, Math.min(d.new_ready ?? 0, newLimit - (d.new_today ?? 0)));
   return {
     id:            d.id,
     name:          d.name,
@@ -572,6 +611,7 @@ const mapDeck = (d, limit = 0, now = null, tz = null) => {
     lastStudied:   d.last_studied ?? null,
     examId:        d.exam_id ?? null,
     cardCount:     d.card_count ?? 0,
+    suspendedCount: d.suspended_count ?? 0,
     newCount,                                  // new cards available to learn today
     newLimit,                                  // today's new-card limit for this deck
     newTotal:      d.new_total ?? 0,
@@ -582,6 +622,21 @@ const mapDeck = (d, limit = 0, now = null, tz = null) => {
   };
 };
 
+// Which cards can be studied now (in SQL, for a card `c`; needs @now and @dayStart):
+//   - not suspended or buried;
+//   - siblings (cards of the same note) are never studied on the same day: once one has
+//     been answered today, the others wait until tomorrow;
+//   - a new card waits while a sibling is due, and only one new card per note is offered.
+const AVAILABLE = 'c.suspended = 0 AND c.buried_until <= @now';
+const SIBLING_STUDIED_TODAY = `EXISTS (SELECT 1 FROM cards s JOIN reviews r ON r.card_id = s.id
+  WHERE s.note_id = c.note_id AND s.id != c.id AND r.kind != 'practice' AND r.ts >= @dayStart)`;
+const SIBLING_DUE = `EXISTS (SELECT 1 FROM cards s WHERE s.note_id = c.note_id AND s.id != c.id
+  AND s.state != 'new' AND s.due <= @now AND s.suspended = 0 AND s.buried_until <= @now)`;
+const FIRST_NEW_OF_NOTE = `c.ord = (SELECT MIN(s.ord) FROM cards s WHERE s.note_id = c.note_id
+  AND s.state = 'new' AND s.suspended = 0 AND s.buried_until <= @now)`;
+const REVIEW_READY = `c.state = 'review' AND c.due <= @now AND ${AVAILABLE} AND NOT ${SIBLING_STUDIED_TODAY}`;
+const NEW_READY = `c.state = 'new' AND ${AVAILABLE} AND ${FIRST_NEW_OF_NOTE} AND NOT ${SIBLING_STUDIED_TODAY} AND NOT ${SIBLING_DUE}`;
+
 // Decks with their card counts as of `now` in the learner's time zone.
 function deckSummaries(userId, now, tz, deckId = null) {
   const params = { userId, now, dayStart: Scheduler.studyDayStart(now, tz) };
@@ -589,9 +644,11 @@ function deckSummaries(userId, now, tz, deckId = null) {
   const rows = db.prepare(`
     SELECT d.*, e.exam_at,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id) AS card_count,
-      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'new') AS new_total,
-      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state IN ('learning', 'relearning') AND c.due <= @now) AS learning_due,
-      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'review' AND c.due <= @now) AS review_due,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.suspended = 1) AS suspended_count,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'new' AND c.suspended = 0) AS new_total,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND ${NEW_READY}) AS new_ready,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state IN ('learning', 'relearning') AND c.due <= @now AND ${AVAILABLE}) AS learning_due,
+      (SELECT COUNT(DISTINCT c.note_id) FROM cards c WHERE c.deck_id = d.id AND ${REVIEW_READY}) AS review_due,
       (SELECT COUNT(DISTINCT r.card_id) FROM reviews r JOIN cards c ON c.id = r.card_id
          WHERE c.deck_id = d.id AND r.kind = 'new' AND r.ts >= @dayStart) AS new_today
     FROM decks d LEFT JOIN exams e ON e.id = d.exam_id
@@ -622,8 +679,14 @@ const mapExam = e => ({
 const mapCard = c => ({
   id:         c.id,
   deckId:     c.deck_id,
+  noteId:     c.note_id ?? c.id,
+  template:   c.template ?? 'basic',
+  ord:        c.ord ?? 0,
   front:      c.front,
   back:       c.back,
+  tags:       Notes.tagList(c.tags),
+  suspended:  !!c.suspended,
+  buriedUntil: c.buried_until || null,
   createdAt:  c.created_at,
   state:      c.state ?? 'new',
   step:       c.step ?? 0,
@@ -642,6 +705,56 @@ const ownedCard = (cardId, userId) => db.prepare(`
 `).get(cardId, userId);
 const ownedDeck = (deckId, userId) =>
   db.prepare('SELECT id, name FROM decks WHERE id = ? AND user_id = ?').get(deckId, userId);
+
+// ── Notes ─────────────────────────────────────────────────────────────────────
+// A note's cards, in ord order, if the note is the user's.
+const noteCards = (noteId, userId) => db.prepare(`
+  SELECT c.* FROM cards c JOIN decks d ON d.id = c.deck_id WHERE c.note_id = ? AND d.user_id = ? ORDER BY c.ord
+`).all(noteId, userId);
+
+const insertCard = () => db.prepare(`INSERT INTO cards (id, deck_id, front, back, created_at, note_id, template, ord, tags)
+  VALUES (@id, @deckId, @front, @back, @createdAt, @noteId, @template, @ord, @tags)`);
+
+// Creates the cards for a validated note in a deck (call inside a transaction for several).
+// Returns the new card ids.
+function createNote(deckId, note, createdAt = Date.now(), stmt = insertCard()) {
+  const noteId = uid();
+  return Notes.ordsFor(note.template, note.front).map(ord => {
+    const id = uid();
+    stmt.run({ id, deckId, front: note.front, back: note.back, createdAt, noteId, template: note.template, ord, tags: Notes.tagString(note.tags) });
+    return id;
+  });
+}
+const cardsById = ids => {
+  const rows = db.prepare('SELECT * FROM cards WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids));
+  const byId = new Map(rows.map(r => [r.id, r]));
+  return ids.map(id => byId.get(id)).filter(Boolean);
+};
+
+// Saves a note's text, type and tags to all its cards. Cards the note no longer needs (a
+// removed cloze, reverse switched off) are deleted; ones it now needs are added. Each
+// surviving card keeps its schedule.
+function updateNote(noteId, userId, note) {
+  const cards = noteCards(noteId, userId);
+  if (!cards.length) fail(404, 'Card not found');
+  const ords = Notes.ordsFor(note.template, note.front);
+  const have = new Set(cards.map(c => c.ord));
+  const first = cards[0];
+  db.transaction(() => {
+    const remove = db.prepare('DELETE FROM cards WHERE id = ?');
+    for (const c of cards) if (!ords.includes(c.ord)) remove.run(c.id);
+    db.prepare('UPDATE cards SET front = ?, back = ?, template = ?, tags = ? WHERE note_id = ?')
+      .run(note.front, note.back, note.template, Notes.tagString(note.tags), noteId);
+    const stmt = insertCard();
+    for (const ord of ords) {
+      if (!have.has(ord)) {
+        stmt.run({ id: uid(), deckId: first.deck_id, front: note.front, back: note.back, createdAt: first.created_at,
+          noteId, template: note.template, ord, tags: Notes.tagString(note.tags) });
+      }
+    }
+  })();
+  return noteCards(noteId, userId);
+}
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 // By default only the first account can be created; after that sign-up is closed
@@ -778,15 +891,15 @@ app.post('/api/decks/import', requireAuth, (req, res) => {
   const body = req.body ?? {};
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
-  const cards = cardList(body.cards ?? [], LIMITS.importCards);
+  const notes = noteList(body.cards ?? [], LIMITS.importCards);
   const id = uid(); const now = Date.now();
-  const insertCard = db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)');
   db.transaction(() => {
     db.prepare('INSERT INTO decks (id, user_id, name, description, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, req.session.userId, name, description, now);
-    for (const c of cards) insertCard.run(uid(), id, c.front, c.back, now);
+    const stmt = insertCard();
+    for (const n of notes) createNote(id, n, now, stmt);
   })();
-  res.json({ deck: deckSummaries(req.session.userId, Date.now(), req.tz, id)[0], created: cards.length });
+  res.json({ deck: deckSummaries(req.session.userId, Date.now(), req.tz, id)[0], created: notes.length });
 });
 
 app.put('/api/decks/:id', requireAuth, (req, res) => {
@@ -813,43 +926,55 @@ app.get('/api/decks/:id/cards', requireAuth, (req, res) => {
   res.json(cards.map(mapCard));
 });
 
+// A basic card (front → back). New notes of any type go to POST /api/decks/:id/notes.
 app.post('/api/decks/:id/cards', requireAuth, (req, res) => {
   if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
   const body = req.body ?? {};
-  const front = textField(body.front, 'Front', { max: LIMITS.cardSide });
-  const back  = textField(body.back,  'Back',  { max: LIMITS.cardSide });
-  const id = uid(); const now = Date.now();
-  db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(id, req.params.id, front, back, now);
-  res.json(mapCard({ id, deck_id: req.params.id, front, back, created_at: now }));
+  const note = {
+    template: 'basic',
+    front: textField(body.front, 'Front', { max: LIMITS.cardSide }),
+    back:  textField(body.back,  'Back',  { max: LIMITS.cardSide }),
+    tags:  tagsField(body.tags, 'Card'),
+  };
+  const [id] = createNote(req.params.id, note);
+  res.json(mapCard(cardsById([id])[0]));
+});
+
+// A note of any type: { template: 'basic' | 'reverse' | 'cloze', front, back, tags }.
+app.post('/api/decks/:id/notes', requireAuth, (req, res) => {
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
+  const note = requireValidNote(noteInput(req.body));
+  const cards = cardsById(db.transaction(() => createNote(req.params.id, note))());
+  res.json({ noteId: cards[0].note_id, cards: cards.map(mapCard) });
+});
+
+app.put('/api/notes/:noteId', requireAuth, (req, res) => {
+  const note = requireValidNote(noteInput(req.body));
+  res.json({ cards: updateNote(req.params.noteId, req.session.userId, note).map(mapCard) });
 });
 
 app.post('/api/decks/:id/cards/bulk', requireAuth, (req, res) => {
   if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
   const { cards } = req.body ?? {};
   if (!Array.isArray(cards) || cards.length === 0) return res.status(400).json({ error: 'No cards provided' });
-  const valid = cardList(cards, LIMITS.bulkCards);
-  const insert = db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)');
-  const created = [];
-  db.transaction(() => {
-    for (const { front, back } of valid) {
-      const id = uid(); const now = Date.now();
-      insert.run(id, req.params.id, front, back, now);
-      created.push(mapCard({ id, deck_id: req.params.id, front, back, created_at: now }));
-    }
+  const notes = noteList(cards, LIMITS.bulkCards);
+  const ids = db.transaction(() => {
+    const stmt = insertCard();
+    return notes.flatMap(n => createNote(req.params.id, n, Date.now(), stmt));
   })();
-  res.json({ created });
+  res.json({ created: cardsById(ids).map(mapCard), notes: notes.length });
 });
 
+// Edits a card's note (all its cards), keeping its type and tags unless given.
 app.put('/api/decks/:id/cards/:cardId', requireAuth, (req, res) => {
   if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
+  const card = db.prepare('SELECT * FROM cards WHERE id = ? AND deck_id = ?').get(req.params.cardId, req.params.id);
+  if (!card) return res.status(404).json({ error: 'Card not found' });
   const body = req.body ?? {};
-  const front = textField(body.front, 'Front', { max: LIMITS.cardSide });
-  const back  = textField(body.back,  'Back',  { max: LIMITS.cardSide });
-  const r = db.prepare('UPDATE cards SET front = ?, back = ? WHERE id = ? AND deck_id = ?')
-    .run(front, back, req.params.cardId, req.params.id);
-  if (r.changes === 0) return res.status(404).json({ error: 'Card not found' });
-  res.json({ ok: true });
+  const note = requireValidNote(noteInput({
+    template: body.template ?? card.template, front: body.front, back: body.back, tags: body.tags ?? Notes.tagList(card.tags),
+  }));
+  res.json({ ok: true, cards: updateNote(card.note_id, req.session.userId, note).map(mapCard) });
 });
 
 app.delete('/api/decks/:id/cards/:cardId', requireAuth, (req, res) => {
@@ -887,28 +1012,57 @@ app.post('/api/cards/reset', requireAuth, (req, res) => {
   res.json({ reset: r.changes });
 });
 
+// Suspended cards are left out of studying until they're unsuspended.
+app.post('/api/cards/suspend', requireAuth, (req, res) => {
+  const ids = idList(req.body?.ids);
+  if (typeof req.body?.suspended !== 'boolean') fail(400, 'Say whether to suspend or unsuspend');
+  const r = db.prepare(`UPDATE cards SET suspended = @suspended WHERE ${OWN_CARDS}`)
+    .run({ ids, userId: req.session.userId, suspended: req.body.suspended ? 1 : 0 });
+  res.json({ changed: r.changes });
+});
+
+// Buried cards wait until the next study day.
+app.post('/api/cards/bury', requireAuth, (req, res) => {
+  const ids = idList(req.body?.ids);
+  if (typeof req.body?.buried !== 'boolean') fail(400, 'Say whether to bury or unbury');
+  const until = req.body.buried ? Scheduler.addStudyDays(Date.now(), 1, req.tz) : 0;
+  const r = db.prepare(`UPDATE cards SET buried_until = @until WHERE ${OWN_CARDS}`).run({ ids, userId: req.session.userId, until });
+  res.json({ changed: r.changes, buriedUntil: until || null });
+});
+
 // ── Studying ──────────────────────────────────────────────────────────────────
+// Keeps the first card of each note.
+function onePerNote(cards, seen = new Set()) {
+  return cards.filter(c => {
+    const note = c.note_id ?? c.noteId ?? c.id;
+    if (seen.has(note)) return false;
+    seen.add(note);
+    return true;
+  });
+}
+
 // What to study now: learning cards (including ones due within the learn-ahead
-// window), reviews due today, and new cards up to each deck's daily limit.
+// window), reviews due today, and new cards up to each deck's daily limit; at most one
+// card per note.
 function studyQueue(userId, now, tz, deckId = null) {
   const decks = deckSummaries(userId, now, tz, deckId);
-  const scope = deckId ? { userId, deckId } : { userId };
+  const scope = { userId, now, dayStart: Scheduler.studyDayStart(now, tz), ...(deckId ? { deckId } : {}) };
   const base = `SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
     WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''}`;
   const learnAhead = now + Scheduler.CONFIG.learnAheadMinutes * MINUTE_MS;
-  const learning = db.prepare(`${base} AND c.state IN ('learning', 'relearning') AND c.due <= @until ORDER BY c.due LIMIT ${LIMITS.queue}`)
-    .all({ ...scope, until: learnAhead });
-  const review = db.prepare(`${base} AND c.state = 'review' AND c.due <= @now ORDER BY c.due LIMIT ${LIMITS.queue}`)
-    .all({ ...scope, now });
+  const learning = db.prepare(`${base} AND c.state IN ('learning', 'relearning') AND c.due <= @until AND ${AVAILABLE}
+    ORDER BY c.due LIMIT ${LIMITS.queue}`).all({ ...scope, until: learnAhead });
+  const seen = new Set(learning.map(c => c.note_id));
+  const review = onePerNote(db.prepare(`${base} AND ${REVIEW_READY} ORDER BY c.due LIMIT ${LIMITS.queue}`).all(scope), seen);
   const newStmt = db.prepare(`SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE c.deck_id = ? AND c.state = 'new' ORDER BY c.created_at, c.rowid LIMIT ?`);
-  const fresh = decks.filter(d => d.newCount > 0).flatMap(d => newStmt.all(d.id, d.newCount));
+    WHERE c.deck_id = @deckId AND ${NEW_READY} ORDER BY c.created_at, c.rowid LIMIT @limit`);
+  const fresh = onePerNote(decks.filter(d => d.newCount > 0).flatMap(d => newStmt.all({ ...scope, deckId: d.id, limit: d.newCount })), seen);
 
   const all = [...learning, ...review, ...fresh];
   const cards = all.slice(0, LIMITS.queue).map(c => ({ ...mapCard(c), deckName: c.deck_name }));
   const next = db.prepare(`SELECT MIN(c.due) AS due FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''} AND c.state != 'new' AND c.due > @now`)
-    .get({ ...scope, now }).due;
+    WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''} AND c.state != 'new' AND c.suspended = 0 AND c.due > @now`)
+    .get(scope).due;
   return {
     cards,
     counts: { learning: learning.length, review: review.length, new: fresh.length },
@@ -1037,12 +1191,13 @@ app.get('/api/search', requireAuth, (req, res) => {
     SELECT * FROM decks WHERE user_id = ? AND (fold(name) LIKE ? ESCAPE '\\' OR fold(description) LIKE ? ESCAPE '\\')
     ORDER BY created_at DESC LIMIT 10
   `).all(req.session.userId, like, like).map(d => mapDeck(d));
-  const cards = db.prepare(`
+  // One result per note; tags match too.
+  const cards = onePerNote(db.prepare(`
     SELECT c.*, d.name as deck_name FROM cards c
     JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND (fold(c.front) LIKE ? ESCAPE '\\' OR fold(c.back) LIKE ? ESCAPE '\\')
-    ORDER BY c.last_review DESC NULLS LAST, c.created_at DESC LIMIT 30
-  `).all(req.session.userId, like, like).map(c => ({ ...mapCard(c), deckName: c.deck_name }));
+    WHERE d.user_id = ? AND (fold(c.front) LIKE ? ESCAPE '\\' OR fold(c.back) LIKE ? ESCAPE '\\' OR fold(c.tags) LIKE ? ESCAPE '\\')
+    ORDER BY c.last_review DESC NULLS LAST, c.created_at DESC LIMIT 90
+  `).all(req.session.userId, like, like, like)).slice(0, 30).map(c => ({ ...mapCard(c), deckName: c.deck_name }));
   res.json({ decks, cards });
 });
 
@@ -1106,7 +1261,7 @@ app.get('/api/exams/:id/prep', requireAuth, (req, res) => {
   if (exam.exam_at - now > PREP_DAYS * DAY_MS) fail(409, `Exam prep opens ${PREP_DAYS} days before the exam`);
   const limit = Math.max(1, Math.min(LIMITS.queue, parseInt(req.query.limit, 10) || 50));
   const rows = db.prepare(`SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND d.exam_id = ?`).all(userId, exam.id);
+    WHERE d.user_id = ? AND d.exam_id = ? AND c.suspended = 0`).all(userId, exam.id);
   const studied = rows.filter(c => c.state !== 'new').map(c => {
     const card = { ...mapCard(c), deckName: c.deck_name };
     return { ...card, recallAtExam: Scheduler.retrievability(card, exam.exam_at) ?? 0 };

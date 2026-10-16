@@ -727,8 +727,8 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .review-banner .btn-lg { width: 100%; justify-content: center; }
   .card-item { flex-wrap: wrap; padding: 12px 14px; gap: 10px; }
   .card-item-number { display: none; }
-  .card-item-content { flex-basis: calc(100% - 40px); }
-  .card-status { margin-left: 25px; }
+  .card-item-main { flex-basis: calc(100% - 40px); }
+  .card-statuses { margin-left: 25px; }
   .card-item-actions { margin-left: auto; }
   .study-header-right .sync-status { display: none; }
   .deck-actions .btn { padding: 8px 11px; }
@@ -736,4 +736,25 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .bulk-bar { top: 8px; }
   .generate-row { grid-template-columns: 24px 1fr; }
   .generate-row .form-textarea:last-child { grid-column: 2; }
+}
+
+/* ── Notes: card types, tags, suspend/bury ────────────────────────────── */
+.card-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.card-item-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.note-type { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
+.note-tag {
+  font: inherit; font-size: 11px; color: var(--sky); background: var(--sky-dim); border: none;
+  padding: 1px 7px; border-radius: 10px; cursor: pointer;
+}
+.note-tag:hover { background: rgba(90,163,200,0.22); }
+.card-statuses { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; flex-shrink: 0; }
+.card-status-side { font-family: var(--mono); opacity: 0.75; margin-right: 5px; font-weight: 500; }
+.chip-suspended { background: var(--surface-3); color: var(--text-3); text-decoration: line-through; }
+.cloze { color: var(--accent); font-weight: 600; }
+.cloze-blank { color: var(--sky); background: var(--sky-dim); padding: 0 6px; border-radius: 4px; font-weight: 600; }
+.card-face-extra { font-size: 14px; color: var(--text-2); line-height: 1.5; max-width: 100%; }
+.note-editor-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: -6px 0 14px; }
+.note-editor-tools .form-hint { margin: 0; }
+@media (max-width: 700px) {
+  .card-statuses { flex-direction: row; flex-wrap: wrap; align-items: center; }
 }

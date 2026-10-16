@@ -139,6 +139,126 @@ describe('studying', () => {
   });
 });
 
+describe('notes and card types', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  const note = (c, deckId, body) => c('POST', `/api/decks/${deckId}/notes`, body);
+  // Moves every answer back a day, as if it had been given yesterday.
+  const ageAnswers = userId => {
+    const db = new Database(path.join(srv.dataDir, 'data.db'));
+    db.prepare('UPDATE reviews SET ts = ts - ? WHERE user_id = ?').run(S.DAY, userId);
+    db.close();
+  };
+
+  test('reverse notes make two cards, cloze notes one per cloze number', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'Types' })).json;
+    const rev = (await note(c, deck.id, { template: 'reverse', front: 'chat', back: 'cat', tags: 'French  #animals french' })).json;
+    assert.deepEqual(rev.cards.map(x => [x.ord, x.template, x.noteId]), [[0, 'reverse', rev.noteId], [1, 'reverse', rev.noteId]]);
+    assert.deepEqual(rev.cards[0].tags, ['French', 'animals']);
+    const cloze = (await note(c, deck.id, { template: 'cloze', front: '{{c2::ATP}} is made by {{c1::mitochondria::organelle}}, {{c2::mostly}}' })).json;
+    assert.deepEqual(cloze.cards.map(x => x.ord), [0, 1]);
+    for (const [body, error] of [
+      [{ template: 'cloze', front: 'no clozes here' }, /at least one cloze/],
+      [{ template: 'basic', front: 'no back' }, /Back required/],
+      [{ template: 'sideways', front: 'a', back: 'b' }, /unknown card type/],
+      [{ template: 'cloze', front: Array.from({ length: 51 }, (_, i) => `{{c${i + 1}::x}}`).join(' ') }, /too many clozes/],
+    ]) {
+      const r = await note(c, deck.id, body);
+      assert.equal(r.status, 400);
+      assert.match(r.json.error, error);
+    }
+    const cards = (await c('GET', `/api/decks/${deck.id}/cards`)).json;
+    assert.equal(cards.length, 4);
+    // Bulk add and import take a card type and tags too.
+    const bulk = (await c('POST', `/api/decks/${deck.id}/cards/bulk`, { cards: [
+      { front: 'a', back: 'b', template: 'reverse', tags: ['x'] }, { front: '{{c1::only}}', template: 'cloze' }, { front: 'empty back' },
+    ] })).json;
+    assert.equal(bulk.notes, 2);
+    assert.equal(bulk.created.length, 3);
+  });
+
+  test('cards of the same note are never studied on the same day', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const me = (await c('GET', '/api/auth/me')).json;
+    const deck = (await c('POST', '/api/decks', { name: 'Siblings' })).json;
+    const rev = (await note(c, deck.id, { template: 'reverse', front: 'hund', back: 'dog' })).json;
+    await note(c, deck.id, { template: 'cloze', front: '{{c1::Paris}} is the capital of {{c2::France}}' });
+    let queue = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.deepEqual(queue.counts, { learning: 0, review: 0, new: 2 });
+    assert.equal(new Set(queue.cards.map(x => x.noteId)).size, 2);
+    assert.equal((await c('GET', '/api/decks')).json[0].newCount, 2);
+
+    await answer(c, rev.cards[0].id, 4);   // Easy: straight to review, days away
+    queue = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.deepEqual(queue.cards.map(x => x.template), ['cloze']);
+    assert.equal((await c('GET', '/api/decks')).json[0].newCount, 1);
+
+    ageAnswers(me.id);   // tomorrow: the other side is ready
+    queue = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.ok(queue.cards.some(x => x.id === rev.cards[1].id));
+    assert.equal(queue.cards.length, 2);
+  });
+
+  test('editing a note keeps each card\'s schedule, and adds or removes cards to match', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'Edits' })).json;
+    const n = (await note(c, deck.id, { template: 'cloze', front: '{{c1::a}} {{c2::b}}', back: 'extra' })).json;
+    await answer(c, n.cards[0].id, 3);
+    const edited = (await c('PUT', `/api/notes/${n.noteId}`, { template: 'cloze', front: '{{c1::a}} {{c3::c}}', back: 'extra', tags: 'new-tag' })).json.cards;
+    assert.deepEqual(edited.map(x => x.ord), [0, 2]);
+    assert.equal(edited[0].id, n.cards[0].id);
+    assert.equal(edited[0].reviews, 1);
+    assert.equal(edited[1].state, 'new');
+    assert.ok(edited.every(x => x.front === '{{c1::a}} {{c3::c}}' && x.tags[0] === 'new-tag'));
+
+    const rev = (await note(c, deck.id, { template: 'reverse', front: 'f', back: 'b' })).json;
+    const basic = (await c('PUT', `/api/notes/${rev.noteId}`, { template: 'basic', front: 'f', back: 'b2' })).json.cards;
+    assert.deepEqual(basic.map(x => [x.id, x.template]), [[rev.cards[0].id, 'basic']]);
+    // The old per-card edit updates the whole note and keeps its type and tags.
+    await c('PUT', `/api/decks/${deck.id}/cards/${n.cards[0].id}`, { front: '{{c1::A}} {{c3::C}}', back: '' });
+    const after = (await c('GET', `/api/decks/${deck.id}/cards`)).json.filter(x => x.noteId === n.noteId);
+    assert.deepEqual(after.map(x => [x.front, x.template, x.tags.join()]), [['{{c1::A}} {{c3::C}}', 'cloze', 'new-tag'], ['{{c1::A}} {{c3::C}}', 'cloze', 'new-tag']]);
+
+    const other = await signedIn(srv.base, visitor());
+    assert.equal((await other('PUT', `/api/notes/${n.noteId}`, { template: 'basic', front: 'x', back: 'y' })).status, 404);
+  });
+
+  test('suspended cards are left out until unsuspended; buried ones until tomorrow', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = await deckWithCards(c, 3);
+    const ids = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
+    const ready = async () => (await c('GET', `/api/decks/${deck.id}/study`)).json.cards.map(x => x.id);
+
+    assert.equal((await c('POST', '/api/cards/suspend', { ids: [ids[0]], suspended: true })).json.changed, 1);
+    const bury = (await c('POST', '/api/cards/bury', { ids: [ids[1]], buried: true })).json;
+    assert.equal(bury.buriedUntil, S.addStudyDays(Date.now(), 1, TZ));
+    assert.deepEqual(await ready(), [ids[2]]);
+    const d = (await c('GET', '/api/decks')).json[0];
+    assert.deepEqual([d.newCount, d.suspendedCount], [1, 1]);
+    const cards = (await c('GET', `/api/decks/${deck.id}/cards`)).json;
+    assert.deepEqual([cards[0].suspended, cards[1].buriedUntil], [true, bury.buriedUntil]);
+
+    await c('POST', '/api/cards/suspend', { ids: [ids[0]], suspended: false });
+    await c('POST', '/api/cards/bury', { ids: [ids[1]], buried: false });
+    assert.deepEqual(await ready(), ids);
+    assert.equal((await c('POST', '/api/cards/suspend', { ids: [ids[0]] })).status, 400);
+    const other = await signedIn(srv.base, visitor());
+    assert.equal((await other('POST', '/api/cards/suspend', { ids, suspended: true })).json.changed, 0);
+  });
+
+  test('search finds one result per note, and matches tags', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'Search' })).json;
+    await note(c, deck.id, { template: 'reverse', front: 'zebra', back: 'striped horse', tags: 'savanna' });
+    const find = async q => (await c('GET', '/api/search?q=' + q)).json.cards.map(x => x.front);
+    assert.deepEqual(await find('zebra'), ['zebra']);
+    assert.deepEqual(await find('savanna'), ['zebra']);
+  });
+});
+
 describe('exam-aware pacing', () => {
   let srv;
   before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
@@ -528,6 +648,9 @@ describe('upgrading an old database', () => {
       assert.ok(memory[id].difficulty >= 1 && memory[id].difficulty <= 10, id);
     }
     assert.deepEqual(db.prepare('SELECT kind FROM reviews ORDER BY id').all().map(r => r.kind), ['learning', 'review']);
+    // Every existing card becomes a basic note of its own.
+    assert.deepEqual(db.prepare('SELECT DISTINCT note_id = id AS same, template, ord, suspended FROM cards').all(),
+      [{ same: 1, template: 'basic', ord: 0, suspended: 0 }]);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n, 0);
     assert.equal(db.prepare('SELECT api_key_enc FROM users').get().api_key_enc, null);
     assert.match(db.prepare('SELECT password_hash FROM users').get().password_hash, /^scrypt\$/);

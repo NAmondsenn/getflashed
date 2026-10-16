@@ -35,6 +35,18 @@ npm run reset-password -- <username>   # asks for a new password (twice, not sho
 
 It edits the database directly, so it works whether or not the server is running. It also signs out any sessions that were still signed in.
 
+## Cards
+
+What you write is a *note*; the cards made from it are what you study, each with its own schedule.
+
+- **Basic:** one card, front → back.
+- **Basic + reverse:** two cards, front → back and back → front.
+- **Cloze:** hide parts of a sentence with `{{c1::answer}}` or `{{c1::answer::hint}}`. Each number becomes its own card, and every cloze with that number is hidden on it. In the editor, select some text and press Ctrl/⌘+Shift+C to wrap it (add Alt to reuse the last number). The *Extra* field is shown with the answer.
+- Cards from the same note (*siblings*) are never shown in the same session: once one has been answered, the others wait until the next day.
+- **Tags** (space-separated) can be filtered in the card list and found by search.
+- In the card list, each note is one row with a status for each of its cards. Select notes to practise just those, move, **suspend** (left out of studying until unsuspended), **bury** (hidden until tomorrow), reset or delete them.
+- Bulk add treats any line containing a cloze as a cloze note; the other lines can be basic or basic + reverse.
+
 ## How studying works
 
 - **New cards** are introduced up to a daily limit per deck (20 by default; change it in Settings). They're never counted as "due".

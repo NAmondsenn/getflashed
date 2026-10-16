@@ -56,6 +56,29 @@ const shuffle = arr => { const a = [...arr]; for (let i = a.length-1; i>0; i--) 
 const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
 const foldText = s => String(s).normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+// A note's text without cloze markup, for one-line previews: "{{c1::Paris}} is…" → "Paris is…".
+const noteText = s => String(s || '').replace(Notes.CLOZE, (_, n, answer) => answer);
+// Keeps the first card of each note: siblings are never studied in the same session.
+function onePerNote(cards) {
+  const seen = new Set();
+  return cards.filter(c => {
+    const key = c.noteId ?? c.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+// A deck's cards grouped into notes, in the order the notes were added.
+function notesOf(cards) {
+  const byNote = new Map();
+  for (const c of cards) {
+    let n = byNote.get(c.noteId);
+    if (!n) byNote.set(c.noteId, n = { id: c.noteId, template: c.template, front: c.front, back: c.back, tags: c.tags || [], cards: [] });
+    n.cards.push(c);
+  }
+  for (const n of byNote.values()) n.cards.sort((a, b) => a.ord - b.ord);
+  return [...byNote.values()];
+}
 // "Just now", "5m ago", ... for past times only.
 const fmtDate = ts => {
   if (!ts) return 'Never';
@@ -385,7 +408,8 @@ async function route() {
     }
     return go(deckId ? paths.deck(deckId) : paths.home, { replace: true });
   }
-  if (state.study) { state.study = null; refreshCounts(); }
+  // Leaving a session: counts and the deck's cards are reloaded once its answers are saved.
+  if (state.study) { state.study = null; reviewSync.flush(3000).then(() => refreshCounts()); }
   if ((m = path.match(/^\/deck\/([\w-]+)$/))) return showDeck(m[1]);
   state.activeDeck = null;
   state.view = path === '/exams' ? 'exams' : 'home';
@@ -409,6 +433,7 @@ async function showDeck(deckId) {
   }
   state.view = 'deck';
   render();
+  await reviewSync.flush(3000);   // answers still on their way would be missing from the list
   await reloadActiveDeckCards();
   if (state.view !== 'deck' || state.activeDeck?.id !== deckId) return;
   render();
@@ -508,11 +533,16 @@ function field(label, control, hint = null) {
 }
 
 // ── Download / Import ──────────────────────────────────────────────────────
+// One entry per note: { front, back } plus its card type and tags when it has them.
 const downloadDeck = deck => {
   const blob = new Blob([JSON.stringify({
     name: deck.name,
     description: deck.description,
-    cards: deck.cards.map(c => ({ front: c.front, back: c.back })),
+    cards: notesOf(deck.cards).map(n => ({
+      front: n.front, back: n.back,
+      ...(n.template !== 'basic' ? { template: n.template } : {}),
+      ...(n.tags.length ? { tags: n.tags } : {}),
+    })),
   }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -527,7 +557,11 @@ const parseImportFile = file => new Promise((res, rej) => {
     try {
       const d = JSON.parse(e.target.result);
       if (!d.name || !Array.isArray(d.cards)) throw new Error();
-      res({ name: String(d.name), description: String(d.description || ''), cards: d.cards.map(c => ({ front: String(c?.front || ''), back: String(c?.back || '') })) });
+      res({ name: String(d.name), description: String(d.description || ''), cards: d.cards.map(c => ({
+        front: String(c?.front || ''), back: String(c?.back || ''),
+        ...(Notes.TEMPLATES.includes(c?.template) ? { template: c.template } : {}),
+        ...(Array.isArray(c?.tags) || typeof c?.tags === 'string' ? { tags: Notes.parseTags(c.tags) } : {}),
+      })) });
     } catch { rej(new Error('Invalid file')); }
   };
   r.onerror = () => rej(new Error('Could not read the file'));
@@ -560,6 +594,9 @@ const SAMPLE_DECK = {
     { front: 'Tapped the wrong button?', back: 'Press **Z** (or Undo at the top) to take the last answer back.' },
     { front: 'Cards understand *Markdown*', back: 'Like **bold**, `code`, and lists:\n- one\n- two' },
     { front: '…and LaTeX maths', back: '$e^{i\\pi} + 1 = 0$' },
+    { template: 'cloze', front: 'Cloze cards hide part of a sentence: the {{c1::mitochondria}} makes {{c2::ATP}}.',
+      back: 'Each cloze number becomes a card of its own, studied on different days.' },
+    { template: 'reverse', front: 'bonjour', back: 'hello', tags: ['french'] },
     { front: 'How many new cards a day?', back: '20 per deck by default. Change it in **Settings**.' },
   ],
 };
@@ -585,12 +622,15 @@ function detectSep(lines) {
   }
   return { sep: best, count: bestScore };
 }
+// A line containing a cloze ({{c1::…}}) is a cloze note, whatever separators it contains.
 function parseBulk(text, sepKey) {
   if (!text || !text.trim()) return [];
   const lines = text.split('\n').map(l => l.replace(/\r$/, '').trim()).filter(Boolean);
-  const sep = sepKey === 'auto' || !sepKey ? detectSep(lines).sep : SEP_MAP[sepKey];
-  if (!sep) return [];
+  const isCloze = l => Notes.clozeNumbers(l).length > 0;
+  const sep = sepKey === 'auto' || !sepKey ? detectSep(lines.filter(l => !isCloze(l))).sep : SEP_MAP[sepKey];
   return lines.map(l => {
+    if (isCloze(l)) return { front: l, back: '', template: 'cloze' };
+    if (!sep) return null;
     const i = l.indexOf(sep);
     if (i <= 0) return null;
     const front = l.slice(0, i).trim();
@@ -817,43 +857,66 @@ const A = {
       commit: keepalive => api.del(`/api/decks/${id}`, undefined, { keepalive }),
     });
   },
-  async createCard(deckId, front, back) {
-    const card = await api.post(`/api/decks/${deckId}/cards`, { front, back });
-    if (state.activeDeck?.id === deckId) {
-      state.activeDeck.cards = state.activeDeck.cards || [];
-      state.activeDeck.cards.push(card);
-    }
+  // note: { template, front, back, tags }
+  async createNote(deckId, note) {
+    const { cards } = await api.post(`/api/decks/${deckId}/notes`, note);
+    if (state.activeDeck?.id === deckId) state.activeDeck.cards = (state.activeDeck.cards || []).concat(cards);
     refreshCounts();
+    return cards;
   },
+  async saveNote(noteId, note) {
+    try {
+      const { cards } = await api.put(`/api/notes/${noteId}`, note);
+      replaceNoteCards(noteId, cards);
+      state.modal = null; render();
+      refreshCounts();
+    } catch (e) { toast(e.message, { type: 'error' }); }
+  },
+  // Returns how many notes were added (a reverse or cloze note makes several cards).
   async bulkAddCards(deckId, cards) {
-    const created = await postCardsInBatches(deckId, cards);
+    const { created, notes } = await postCardsInBatches(deckId, cards);
     if (state.activeDeck?.id === deckId) {
       state.activeDeck.cards = (state.activeDeck.cards || []).concat(created);
     }
     refreshCounts();
-    return created.length;
+    return notes;
   },
-  async updateCard(deckId, cardId, front, back) {
-    try {
-      await api.put(`/api/decks/${deckId}/cards/${cardId}`, { front, back });
-      for (const c of [state.activeDeck?.cards?.find(x => x.id === cardId), state.study?.current, ...(state.study?.queue || [])]) {
-        if (c?.id === cardId) { c.front = front; c.back = back; }
-      }
-      state.modal = null; render();
-    } catch (e) { toast(e.message, { type: 'error' }); }
-  },
-  // Delete cards from the open deck, with undo.
+  // Delete cards (whole notes, from the card list) from the open deck, with undo.
   deleteCards(ids) {
     const deck = state.activeDeck;
     if (!deck?.cards || !ids.length) return;
-    const removed = deck.cards.map((c, i) => [c, i]).filter(([c]) => ids.includes(c.id));
+    const gone = new Set(ids);
+    const removed = deck.cards.map((c, i) => [c, i]).filter(([c]) => gone.has(c.id));
+    const notes = new Set(removed.map(([c]) => c.noteId)).size;
     deleteWithUndo({
       ids,
-      message: removed.length === 1 ? 'Card deleted.' : `${plural(removed.length, 'card')} deleted.`,
-      apply:  () => { deck.cards = deck.cards.filter(c => !ids.includes(c.id)); for (const id of ids) state.cardView?.selected.delete(id); },
+      message: notes === 1 ? 'Card deleted.' : `${plural(notes, 'card')} deleted.`,
+      apply:  () => { deck.cards = deck.cards.filter(c => !gone.has(c.id)); for (const [c] of removed) state.cardView?.selected.delete(c.noteId); },
       revert: () => { for (const [c, i] of removed) deck.cards.splice(i, 0, c); },
       commit: keepalive => api.post('/api/cards/delete', { ids }, { keepalive }),
     });
+  },
+  async suspendCards(ids, suspended) {
+    try {
+      await api.post('/api/cards/suspend', { ids, suspended });
+      const set = new Set(ids);
+      for (const c of state.activeDeck?.cards || []) if (set.has(c.id)) c.suspended = suspended;
+      state.cardView?.selected.clear();
+      render();
+      toast(suspended ? `Suspended ${plural(ids.length, 'card')}. They’re left out of studying until you unsuspend them.` : `Unsuspended ${plural(ids.length, 'card')}.`);
+      refreshCounts(true);
+    } catch (e) { toast(e.message, { type: 'error' }); }
+  },
+  async buryCards(ids, buried) {
+    try {
+      const r = await api.post('/api/cards/bury', { ids, buried });
+      const set = new Set(ids);
+      for (const c of state.activeDeck?.cards || []) if (set.has(c.id)) c.buriedUntil = r.buriedUntil;
+      state.cardView?.selected.clear();
+      render();
+      toast(buried ? `Buried ${plural(ids.length, 'card')} until tomorrow.` : `Unburied ${plural(ids.length, 'card')}.`);
+      refreshCounts(true);
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async moveCards(ids, toDeckId) {
     const target = state.decks.find(d => d.id === toDeckId);
@@ -928,6 +991,7 @@ const A = {
     if (!pool) {
       try { pool = state.activeDeck?.id === deckId && state.activeDeck.cards ? state.activeDeck.cards : await api.get(`/api/decks/${deckId}/cards`); }
       catch (e) { toast(e.message, { type: 'error' }); return; }
+      pool = pool.filter(c => !c.suspended);
     }
     if (!pool.length) return;
     state.modal = null;
@@ -1023,19 +1087,62 @@ const A = {
   },
   editCurrentCard() {
     const card = state.study?.current;
-    if (!card) return;
-    openModal({ type: 'card', deckId: card.deckId, editId: card.id }, { front: card.front, back: card.back });
+    if (card) openNoteEditor(card.deckId, card);
   },
 };
+
+// After a note is saved: its cards in the open deck are replaced (a cloze may have been
+// added or removed), and any in the study session get the new text.
+function replaceNoteCards(noteId, cards) {
+  const deck = state.activeDeck;
+  if (deck?.cards) {
+    const at = deck.cards.findIndex(c => c.noteId === noteId);
+    const rest = deck.cards.filter(c => c.noteId !== noteId);
+    const mine = cards.filter(c => c.deckId === deck.id);
+    rest.splice(at < 0 ? rest.length : at, 0, ...mine);
+    deck.cards = rest;
+  }
+  const byId = new Map(cards.map(c => [c.id, c]));
+  for (const c of [state.study?.current, ...(state.study?.queue || [])]) {
+    const fresh = c && byId.get(c.id);
+    if (fresh) Object.assign(c, { front: fresh.front, back: fresh.back, template: fresh.template, tags: fresh.tags });
+  }
+}
+
+// The note editor, for a new note in `deckId` or for the note of `card`. New notes start
+// with the card type and tags used last.
+function openNoteEditor(deckId, card = null) {
+  const last = state.lastNote || { template: 'basic', tags: '' };
+  openModal({ type: 'card', deckId, editId: card?.noteId ?? null, editCard: card },
+    { front: card?.front ?? '', back: card?.back ?? '', template: card?.template ?? last.template, tags: card ? (card.tags || []).join(' ') : last.tags });
+}
+
+// Wraps the selected text of the note's front in the next cloze, {{cN::…}} (the same number
+// as the last cloze with `same`), and switches the note to a cloze note.
+function wrapCloze(el, modal, same = false) {
+  const text = el.value, start = el.selectionStart, end = el.selectionEnd;
+  const used = Notes.clozeNumbers(text);
+  const n = same && used.length ? Math.max(...used) : Math.max(0, ...used) + 1;
+  const inner = text.slice(start, end) || '…';
+  const open = `{{c${n}::`;
+  el.value = text.slice(0, start) + open + inner + '}}' + text.slice(end);
+  modal.draft.front = el.value;
+  el.focus();
+  el.setSelectionRange(start + open.length, start + open.length + inner.length);
+  if (modal.draft.template !== 'cloze') modal.draft.template = 'cloze';
+  render();
+}
 
 // The server accepts at most 2000 cards per request; send big imports in chunks.
 async function postCardsInBatches(deckId, cards, batchSize = 500) {
   const created = [];
+  let notes = 0;
   for (let i = 0; i < cards.length; i += batchSize) {
     const r = await api.post(`/api/decks/${deckId}/cards/bulk`, { cards: cards.slice(i, i + batchSize) });
     created.push(...(r.created || []));
+    notes += r.notes ?? 0;
   }
-  return created;
+  return { created, notes };
 }
 
 function signedOut() {
@@ -1069,6 +1176,7 @@ function scheduleOptions(card) {
 }
 
 function beginSession({ deckId, cards, practice, reverse = false, truncated = false, label = null }) {
+  cards = onePerNote(cards);
   state.study = {
     deckId, practice, reverse, truncated, label,
     queue:     cards.map(c => ({ ...c })),
@@ -1159,13 +1267,17 @@ async function refreshDecks() {
     }
   } catch {}
 }
+// refreshDecks() replaces state.activeDeck while this waits, so the cards go on whichever
+// object is current when they arrive.
 async function reloadActiveDeckCards() {
-  if (!state.activeDeck) return;
+  const deckId = state.activeDeck?.id;
+  if (!deckId) return;
   try {
     const hidden = hiddenIds();
-    state.activeDeck.cards = (await api.get(`/api/decks/${state.activeDeck.id}/cards`)).filter(c => !hidden.has(c.id));
+    const cards = (await api.get(`/api/decks/${deckId}/cards`)).filter(c => !hidden.has(c.id));
+    if (state.activeDeck?.id === deckId) state.activeDeck.cards = cards;
   } catch (e) {
-    if (state.activeDeck.cards === null) state.activeDeck.cards = [];
+    if (state.activeDeck?.id === deckId && state.activeDeck.cards === null) state.activeDeck.cards = [];
     toast(`Couldn't load cards: ${e.message}`, { type: 'error' });
   }
 }
@@ -1206,7 +1318,7 @@ function searchItems() {
 }
 function selectSearchResult(item) {
   state.overlay = null;
-  if (item.type === 'card') state.focusCardId = item.card.id;
+  if (item.type === 'card') state.focusCardId = item.card.noteId ?? item.card.id;   // card list rows are notes
   go(paths.deck(item.type === 'deck' ? item.deck.id : item.card.deckId));
 }
 function renderSearchResults() {
@@ -1243,7 +1355,7 @@ function renderSearchResults() {
     box.appendChild(h('div', { cls: 'search-section-label' }, 'Cards'));
     const off = state.searchResults.decks.length;
     state.searchResults.cards.forEach((c, i) => box.appendChild(option(off + i, () => selectSearchResult({ type: 'card', card: c }),
-      c.front, `${c.deckName} · ${c.back}`)));
+      noteText(c.front), [c.deckName, c.back, c.tags?.length ? c.tags.map(t => '#' + t).join(' ') : ''].filter(Boolean).join(' · '))));
   }
   input?.setAttribute('aria-activedescendant', `search-opt-${state.searchIndex}`);
   document.getElementById(`search-opt-${state.searchIndex}`)?.scrollIntoView({ block: 'nearest' });
@@ -1505,7 +1617,7 @@ function viewHome() {
 
 // ── Deck view and its card list ────────────────────────────────────────────
 const CARD_PAGE = 200;
-const newCardView = () => ({ q: '', status: 'all', sort: 'added', limit: CARD_PAGE, selected: new Set() });
+const newCardView = () => ({ q: '', status: 'all', tag: '', sort: 'added', limit: CARD_PAGE, selected: new Set() });
 
 // Plain-language status for the card list.
 function cardStatus(c) {
@@ -1518,6 +1630,8 @@ function cardStatus(c) {
     c.difficulty != null ? `difficulty ${c.difficulty.toFixed(1)}/10` : null,
     `${plural(c.reviews, 'review')}, ${plural(c.lapses, 'lapse')}`,
   ].filter(Boolean).join(' · ');
+  if (c.suspended)              return { label: 'Suspended', cls: 'chip-suspended', detail: `Left out of studying until you unsuspend it. ${detail}` };
+  if (c.buriedUntil > t)        return { label: 'Buried', cls: 'chip-later', detail: `Back ${fmtUntil(c.buriedUntil)}. ${detail}` };
   if (c.state === 'new')        return { label: 'New', cls: 'chip-new', detail };
   if (c.lapses >= 6)            return { label: 'Leech', cls: 'chip-leech', detail: `Forgotten ${c.lapses} times; consider rewriting or splitting it. ${detail}` };
   if (Scheduler.isLearning(c))  return { label: 'Learning', cls: 'chip-learning', detail };
@@ -1525,26 +1639,36 @@ function cardStatus(c) {
   return { label: fmtUntil(c.due).replace(/^in /, ''), cls: 'chip-later', detail };
 }
 
-function visibleCards(deck) {
+// Every tag used in a deck, sorted.
+const deckTags = deck => [...new Map((deck.cards || []).flatMap(c => c.tags || []).map(t => [t.toLowerCase(), t])).values()]
+  .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+
+// The open deck's notes after the list's filter, status, tag and sort. A note matches a
+// status if any of its cards does.
+function visibleNotes(deck) {
   const cv = state.cardView;
   const t = now();
   const q = foldText(cv.q.trim());
-  let cards = deck.cards;
-  if (q) cards = cards.filter(c => foldText(c.front + '\n' + c.back).includes(q));
+  let notes = notesOf(deck.cards);
+  if (q) notes = notes.filter(n => foldText(`${n.front}\n${n.back}\n${n.tags.join(' ')}`).includes(q));
+  if (cv.tag) notes = notes.filter(n => n.tags.some(tag => tag.toLowerCase() === cv.tag.toLowerCase()));
   const byStatus = {
     new:        c => c.state === 'new',
     learning:   c => Scheduler.isLearning(c),
-    due:        c => c.state !== 'new' && c.due <= t,
+    due:        c => c.state !== 'new' && c.due <= t && !c.suspended,
     struggling: c => c.lapses >= 3,
+    suspended:  c => c.suspended,
+    buried:     c => c.buriedUntil > t,
   };
-  if (byStatus[cv.status]) cards = cards.filter(byStatus[cv.status]);
-  const dueKey = c => c.state === 'new' ? Infinity : c.due;
+  if (byStatus[cv.status]) notes = notes.filter(n => n.cards.some(byStatus[cv.status]));
+  const dueKey = n => Math.min(...n.cards.map(c => c.state === 'new' ? Infinity : c.due));
+  const lapses = n => Math.max(...n.cards.map(c => c.lapses));
   const sorters = {
-    due:    (a, b) => dueKey(a) - dueKey(b),
-    lapses: (a, b) => b.lapses - a.lapses || a.ease - b.ease,
-    alpha:  (a, b) => a.front.localeCompare(b.front, undefined, { sensitivity: 'base' }),
+    due:    (a, b) => dueKey(a) - dueKey(b) || 0,
+    lapses: (a, b) => lapses(b) - lapses(a),
+    alpha:  (a, b) => noteText(a.front).localeCompare(noteText(b.front), undefined, { sensitivity: 'base' }),
   };
-  return sorters[cv.sort] ? cards.slice().sort(sorters[cv.sort]) : cards;
+  return sorters[cv.sort] ? notes.slice().sort(sorters[cv.sort]) : notes;
 }
 
 // Rebuilds just the card list (not the whole page), e.g. while typing in the filter.
@@ -1560,75 +1684,108 @@ function updateCardList({ debounce = false } = {}) {
 
 function buildCardListRegion(deck) {
   const cv = state.cardView;
-  const cards = visibleCards(deck);
-  const shown = cards.slice(0, cv.limit);
-  const numbers = new Map(deck.cards.map((c, i) => [c.id, i + 1]));
-  const selected = [...cv.selected].filter(id => numbers.has(id));
+  const all = notesOf(deck.cards);
+  const notes = visibleNotes(deck);
+  const shown = notes.slice(0, cv.limit);
+  const numbers = new Map(all.map((n, i) => [n.id, i + 1]));
+  const selectedNotes = all.filter(n => cv.selected.has(n.id));
   const region = h('div', { id: 'card-list-region' });
 
-  const allShownSelected = shown.length > 0 && shown.every(c => cv.selected.has(c.id));
+  const allShownSelected = shown.length > 0 && shown.every(n => cv.selected.has(n.id));
   const selectAll = h('input', { type: 'checkbox', cls: 'card-check', 'aria-label': 'Select all cards shown' });
   selectAll.checked = allShownSelected;
   selectAll.addEventListener('change', () => {
-    for (const c of shown) selectAll.checked ? cv.selected.add(c.id) : cv.selected.delete(c.id);
+    for (const n of shown) selectAll.checked ? cv.selected.add(n.id) : cv.selected.delete(n.id);
     updateCardList();
   });
+  // "12 cards", or "10 notes · 14 cards" once some notes have several cards.
+  const word = deck.cards.length === all.length ? 'card' : 'note';
+  const count = notes.length === all.length ? plural(all.length, word) : `${notes.length} of ${plural(all.length, word)}`;
   region.appendChild(h('div', { cls: 'card-list-summary' },
     selectAll,
-    h('span', {}, cards.length === deck.cards.length ? plural(cards.length, 'card') : `${cards.length} of ${plural(deck.cards.length, 'card')}`),
+    h('span', {}, word === 'note' ? `${count} · ${plural(deck.cards.length, 'card')}` : count),
   ));
 
-  if (selected.length) {
+  if (selectedNotes.length) {
+    const cards = selectedNotes.flatMap(n => n.cards);
+    const ids = cards.map(c => c.id);
+    const allSuspended = cards.every(c => c.suspended);
+    const allBuried = cards.every(c => c.buriedUntil > now());
     const others = state.decks.filter(d => d.id !== deck.id);
     const moveSel = h('select', { cls: 'form-input bulk-move', 'aria-label': 'Move selected cards to deck' },
       h('option', { value: '' }, 'Move to…'),
       ...others.map(d => h('option', { value: d.id }, d.name)));
-    moveSel.addEventListener('change', () => { if (moveSel.value) A.moveCards(selected, moveSel.value); });
+    moveSel.addEventListener('change', () => { if (moveSel.value) A.moveCards(ids, moveSel.value); });
     region.appendChild(h('div', { cls: 'bulk-bar', role: 'region', 'aria-label': 'Selected cards' },
-      h('strong', {}, `${selected.length} selected`),
+      h('strong', {}, `${selectedNotes.length} selected`),
+      h('button', { cls: 'btn btn-ghost', title: 'Practise just these. Doesn’t change your schedule.', onclick: () => A.practice(deck.id, { cards }) },
+        h('span', { html: I.play }), 'Practise'),
       others.length ? moveSel : null,
-      h('button', { cls: 'btn btn-ghost', onclick: () => A.resetCards(selected) }, 'Reset progress'),
-      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteCards(selected) }, h('span', { html: I.trash }), 'Delete'),
+      h('button', { cls: 'btn btn-ghost', title: allSuspended ? 'Bring them back into studying' : 'Leave them out of studying until you unsuspend them',
+        onclick: () => A.suspendCards(ids, !allSuspended) }, allSuspended ? 'Unsuspend' : 'Suspend'),
+      h('button', { cls: 'btn btn-ghost', title: allBuried ? 'Bring them back today' : 'Hide them until tomorrow',
+        onclick: () => A.buryCards(ids, !allBuried) }, allBuried ? 'Unbury' : 'Bury'),
+      h('button', { cls: 'btn btn-ghost', onclick: () => A.resetCards(ids) }, 'Reset progress'),
+      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteCards(ids) }, h('span', { html: I.trash }), 'Delete'),
       h('button', { cls: 'btn btn-ghost', onclick: () => { cv.selected.clear(); updateCardList(); } }, 'Clear'),
     ));
   }
 
   const list = h('div', { cls: 'cards-list' });
-  if (deck.cards.length === 0) {
+  if (all.length === 0) {
     list.appendChild(h('div', { cls: 'cards-loading' }, 'No cards yet. Add one above, paste many at once with Bulk add, or generate them with AI.'));
-  } else if (cards.length === 0) {
+  } else if (notes.length === 0) {
     list.appendChild(h('div', { cls: 'cards-loading' }, 'No cards match.'));
   }
-  for (const card of shown) list.appendChild(cardRow(card, numbers.get(card.id), deck));
+  for (const note of shown) list.appendChild(noteRow(note, numbers.get(note.id), deck));
   region.appendChild(list);
-  if (cards.length > shown.length) {
+  if (notes.length > shown.length) {
     region.appendChild(h('button', { cls: 'btn btn-ghost show-more', onclick: () => { cv.limit += CARD_PAGE; updateCardList(); } },
-      `Show ${Math.min(CARD_PAGE, cards.length - shown.length)} more`));
+      `Show ${Math.min(CARD_PAGE, notes.length - shown.length)} more`));
   }
   return region;
 }
 
-function cardRow(card, number, deck) {
+// Short name for a card within its note, on its status chip: "c2", "→", "←".
+const cardTag = c => c.template === 'cloze' ? `c${c.ord + 1}` : c.template === 'reverse' ? (c.ord === 1 ? '←' : '→') : '';
+
+// One row per note: its text, type and tags, and a status for each of its cards.
+function noteRow(note, number, deck) {
   const cv = state.cardView;
-  const selected = cv.selected.has(card.id);
+  const selected = cv.selected.has(note.id);
   const check = h('input', { type: 'checkbox', cls: 'card-check', 'aria-label': `Select card ${number}` });
   check.checked = selected;
-  check.addEventListener('change', () => { check.checked ? cv.selected.add(card.id) : cv.selected.delete(card.id); updateCardList(); });
-  const status = cardStatus(card);
-  const front = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), card.front);
-  const back  = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), card.back);
-  const edit = () => openModal({ type: 'card', deckId: deck.id, editId: card.id }, { front: card.front, back: card.back });
-  return h('div', { cls: `card-item${selected ? ' selected' : ''}`, 'data-card-id': card.id },
+  check.addEventListener('change', () => { check.checked ? cv.selected.add(note.id) : cv.selected.delete(note.id); updateCardList(); });
+  const cloze = note.template === 'cloze';
+  const front = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), cloze ? Notes.renderCloze(note.front, null, 'answer') : note.front);
+  const back  = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), note.back);
+  const edit = () => openNoteEditor(deck.id, note.cards[0]);
+  const multi = note.cards.length > 1;
+  const chips = note.cards.map(c => {
+    const s = cardStatus(c);
+    return h('span', { cls: `count-chip card-status ${s.cls}`, title: (multi ? `${Notes.cardLabel(c)}: ` : '') + s.detail },
+      multi ? h('span', { cls: 'card-status-side' }, cardTag(c)) : null, s.label);
+  });
+  const meta = [
+    note.template === 'reverse' ? h('span', { cls: 'note-type' }, 'Front ⇄ back') : null,
+    cloze ? h('span', { cls: 'note-type' }, `Cloze · ${plural(note.cards.length, 'card')}`) : null,
+    ...note.tags.map(tag => h('button', { cls: 'note-tag', title: `Show cards tagged ${tag}`,
+      onclick: e => { e.stopPropagation(); cv.tag = tag; cv.limit = CARD_PAGE; render(); } }, '#' + tag)),
+  ].filter(Boolean);
+  return h('div', { cls: `card-item${selected ? ' selected' : ''}`, 'data-card-id': note.id },
     check,
     h('div', { cls: 'card-item-number', 'aria-hidden': 'true' }, String(number)),
-    h('div', { cls: 'card-item-content', ondblclick: edit },
-      h('div', {}, h('div', { cls: 'card-item-label' }, 'Front'), front),
-      h('div', {}, h('div', { cls: 'card-item-label' }, 'Back'), back),
+    h('div', { cls: 'card-item-main' },
+      h('div', { cls: 'card-item-content', ondblclick: edit },
+        h('div', {}, h('div', { cls: 'card-item-label' }, cloze ? 'Text' : 'Front'), front),
+        h('div', {}, h('div', { cls: 'card-item-label' }, cloze ? 'Extra' : 'Back'), back),
+      ),
+      meta.length ? h('div', { cls: 'card-item-meta' }, ...meta) : null,
     ),
-    h('span', { cls: `count-chip card-status ${status.cls}`, title: status.detail }, status.label),
+    h('div', { cls: 'card-statuses' }, ...chips),
     h('div', { cls: 'card-item-actions' },
-      h('button', { cls: 'btn btn-icon', 'aria-label': `Edit card ${number}`, title: 'Edit', 'data-key': `edit-${card.id}`, onclick: edit }, h('span', { html: I.edit })),
-      h('button', { cls: 'btn btn-icon', 'aria-label': `Delete card ${number}`, title: 'Delete', onclick: () => A.deleteCards([card.id]) }, h('span', { html: I.trash })),
+      h('button', { cls: 'btn btn-icon', 'aria-label': `Edit card ${number}`, title: 'Edit', 'data-key': `edit-${note.id}`, onclick: edit }, h('span', { html: I.edit })),
+      h('button', { cls: 'btn btn-icon', 'aria-label': `Delete card ${number}`, title: 'Delete', onclick: () => A.deleteCards(note.cards.map(c => c.id)) }, h('span', { html: I.trash })),
     ),
   );
 }
@@ -1686,9 +1843,9 @@ function viewDeck() {
   }
 
   main.appendChild(h('div', { cls: 'add-bar' },
-    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-add-card', onclick: () => openModal({ type: 'card', deckId: deck.id, editId: null }, { front: '', back: '' }) },
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-add-card', onclick: () => openNoteEditor(deck.id) },
       h('span', { html: I.plus }), 'Add card'),
-    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-bulk', onclick: () => openModal({ type: 'bulk', deckId: deck.id }, { text: '', sep: 'auto' }) },
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-bulk', onclick: () => openModal({ type: 'bulk', deckId: deck.id }, { text: '', sep: 'auto', template: 'basic' }) },
       h('span', { html: I.rows }), 'Bulk add'),
     h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-generate', onclick: () => openModal({ type: 'generate', deckId: deck.id, step: 'input', mode: 'notes', cards: [], error: null }, { input: '', count: '15' }) },
       h('span', { html: I.sparkles }), 'Generate with AI'),
@@ -1707,10 +1864,14 @@ function viewDeck() {
       el.addEventListener('change', () => { onchange(el.value); updateCardList(); });
       return el;
     };
+    const tags = deckTags(deck);
+    if (cv.tag && !tags.some(t => t.toLowerCase() === cv.tag.toLowerCase())) cv.tag = '';
     main.appendChild(h('div', { cls: 'card-toolbar' },
       filterIn,
-      select('Show', 'card-status', [['all', 'All cards'], ['new', 'New'], ['learning', 'Learning'], ['due', 'Due now'], ['struggling', 'Often forgotten']],
+      select('Show', 'card-status', [['all', 'All cards'], ['new', 'New'], ['learning', 'Learning'], ['due', 'Due now'], ['struggling', 'Often forgotten'],
+        ['suspended', 'Suspended'], ['buried', 'Buried']],
         cv.status, v => { cv.status = v; cv.limit = CARD_PAGE; }),
+      tags.length ? select('Tag', 'card-tag', [['', 'All tags'], ...tags.map(t => [t, '#' + t])], cv.tag, v => { cv.tag = v; cv.limit = CARD_PAGE; }) : null,
       select('Sort by', 'card-sort', [['added', 'Order added'], ['due', 'Due soonest'], ['lapses', 'Most forgotten'], ['alpha', 'A → Z']],
         cv.sort, v => { cv.sort = v; }),
     ));
@@ -1726,8 +1887,12 @@ function viewStudy() {
   const card = s.current;
   const mixed = !s.deckId;
   const deckName = mixed ? card.deckName : (state.decks.find(d => d.id === s.deckId)?.name || card.deckName);
-  const frontText = s.reverse ? card.back  : card.front;
-  const backText  = s.reverse ? card.front : card.back;
+  const faces = Notes.faces(card, { reverse: s.reverse });
+  const cloze = card.template === 'cloze';
+  // Which side of the note the question shows (reverse cards and reverse practice swap them).
+  const swapped = !cloze && ((card.template === 'reverse' && card.ord === 1) !== !!s.reverse);
+  const questionLabel = cloze ? `Cloze ${card.ord + 1}` : swapped ? 'Back' : 'Front';
+  const answerLabel   = cloze ? 'Answer' : swapped ? 'Front' : 'Back';
   const remaining = new Set([card.id, ...s.queue.map(c => c.id)]).size;
   const pct = s.total ? (s.done / s.total) * 100 : 0;
   const answeredAt = Date.now();
@@ -1757,15 +1922,18 @@ function viewStudy() {
 
   const frontFace = h('div', { cls: 'card-face', 'aria-hidden': String(s.isFlipped) },
     mixed && deckName ? h('div', { cls: 'card-deck-chip' }, deckName) : null,
-    h('div', { cls: 'card-face-label' }, s.reverse ? 'Back' : 'Front'),
-    renderRich(h('div', { cls: 'card-face-text' }), frontText),
+    h('div', { cls: 'card-face-label' }, questionLabel),
+    renderRich(h('div', { cls: 'card-face-text' }), faces.question),
   );
-  // The answer side repeats the question, so you can check yourself against it.
+  // The answer side repeats the question, so you can check yourself against it. A cloze
+  // answer is the whole text with the cloze filled in, followed by any extra information.
   const backFace = h('div', { cls: 'card-face card-face-back', 'aria-hidden': String(!s.isFlipped) },
-    renderRich(h('div', { cls: 'card-face-question' }), frontText),
-    h('div', { cls: 'card-face-divider' }),
-    h('div', { cls: 'card-face-label' }, s.reverse ? 'Front' : 'Back'),
-    renderRich(h('div', { cls: 'card-face-text' }), backText),
+    cloze ? null : renderRich(h('div', { cls: 'card-face-question' }), faces.question),
+    cloze ? null : h('div', { cls: 'card-face-divider' }),
+    h('div', { cls: 'card-face-label' }, answerLabel),
+    renderRich(h('div', { cls: 'card-face-text' }), faces.answer),
+    faces.extra ? h('div', { cls: 'card-face-divider' }) : null,
+    faces.extra ? renderRich(h('div', { cls: 'card-face-extra' }), faces.extra) : null,
   );
 
   const flipInner = h('div', { cls: `card-flip-inner${s.isFlipped ? ' flipped' : ''}` }, frontFace, backFace);
@@ -2023,23 +2191,52 @@ function viewModal() {
     ));
 
   } else if (modal.type === 'card') {
-    const existing = modal.editId
-      ? (state.activeDeck?.cards?.find(c => c.id === modal.editId) || (state.study?.current?.id === modal.editId ? state.study.current : null))
-      : null;
-    const frontIn = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Question, term, or concept…' }), 'front');
-    const backIn  = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Answer or definition…' }), 'back');
+    const existing = modal.editId ? modal.editCard : null;
+    const cloze = d.template === 'cloze';
+    const typeRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Card type' });
+    for (const [k, label, hint] of [['basic', 'Basic', 'One card: front → back'], ['reverse', 'Basic + reverse', 'Two cards: front → back and back → front'],
+      ['cloze', 'Cloze', 'Hide parts of a sentence: one card per {{c1::…}} number']]) {
+      typeRow.appendChild(h('button', { cls: `bulk-sep-option${k === d.template ? ' active' : ''}`, role: 'radio', 'aria-checked': String(k === d.template),
+        title: hint, onclick: () => { d.template = k; modal.error = null; render(); } }, label));
+    }
+    const frontIn = bindDraft(modal, h('textarea', { cls: 'form-textarea',
+      placeholder: cloze ? 'The {{c1::mitochondria}} makes {{c2::ATP}}.' : 'Question, term, or concept…' }), 'front');
+    const backIn  = bindDraft(modal, h('textarea', { cls: 'form-textarea',
+      placeholder: cloze ? 'Optional: anything to show with the answer' : 'Answer or definition…' }), 'back');
+    const tagsIn  = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. biology chapter-4', autocomplete: 'off' }), 'tags');
+    // How many cards the note makes, updated as you type.
+    const makes = h('span', { cls: 'form-hint', 'aria-live': 'polite' });
+    const updateMakes = () => {
+      const n = Notes.ordsFor(d.template, d.front).length;
+      makes.textContent = d.template === 'cloze' ? (n ? `Makes ${plural(n, 'card')}, one per cloze number.` : 'Wrap answers in {{c1::…}} to make cards.')
+        : d.template === 'reverse' ? 'Makes 2 cards, studied on different days.' : '';
+    };
+    frontIn.addEventListener('input', updateMakes);
+    updateMakes();
+    frontIn.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c') { e.preventDefault(); wrapCloze(frontIn, modal, e.altKey); }
+    });
+    const clozeBtn = h('button', { cls: 'btn btn-ghost btn-sm', type: 'button', title: `Hide the selected text in a new cloze (${cmdKey}+Shift+C; add Alt for the same number)`,
+      onclick: () => wrapCloze(frontIn, modal) }, '{{c…}} Cloze selection');
 
     const submit = async (keepOpen = false) => {
-      const front = d.front.trim(), back = d.back.trim();
-      if (!front) { frontIn.focus(); return; }
-      if (!back)  { backIn.focus();  return; }
-      if (existing) { await A.updateCard(modal.deckId, existing.id, front, back); return; }
+      const note = { template: d.template, front: d.front.trim(), back: d.back.trim(), tags: Notes.parseTags(d.tags) };
+      const problem = Notes.problem(note.template, note.front, note.back);
+      if (problem) {
+        modal.error = problem;
+        render();
+        document.querySelector(`[data-key="modal-${/Back/.test(problem) ? 'back' : 'front'}"]`)?.focus();
+        return;
+      }
+      if (existing) { await A.saveNote(existing.noteId, note); return; }
       try {
-        await A.createCard(modal.deckId, front, back);
+        await A.createNote(modal.deckId, note);
       } catch (e) { toast(e.message, { type: 'error' }); return; }
+      state.lastNote = { template: d.template, tags: d.tags };
       if (keepOpen) {
-        modal.draft = { front: '', back: '' };
-        modal.initial = { front: '', back: '' };
+        modal.draft = { front: '', back: '', template: d.template, tags: d.tags };
+        modal.initial = { ...modal.draft };
+        modal.error = null;
         render();
         document.querySelector('[data-key="modal-front"]')?.focus();
         toast('Card added.', { type: 'success', duration: 1800 });
@@ -2050,8 +2247,15 @@ function viewModal() {
     modal.submit = () => submit(false);
 
     box.appendChild(title(existing ? 'Edit card' : 'New card'));
-    box.appendChild(field('Front', frontIn, 'Markdown & LaTeX supported: **bold**, *italic*, `code`, $x^2$, $$\\int_0^1$$'));
-    box.appendChild(field('Back', backIn));
+    if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error));
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Card type'), typeRow));
+    box.appendChild(field(cloze ? 'Text' : 'Front', frontIn, [
+      cloze ? 'Wrap each answer in {{c1::answer}}, or {{c1::answer::hint}}. ' : '',
+      'Markdown & LaTeX supported: **bold**, *italic*, `code`, $x^2$, $$\\int_0^1$$',
+    ]));
+    box.appendChild(h('div', { cls: 'note-editor-tools' }, clozeBtn, makes));
+    box.appendChild(field(cloze ? 'Extra (optional)' : 'Back', backIn));
+    box.appendChild(field('Tags', tagsIn, 'Separate tags with spaces. Filter by them in the card list.'));
     const formActs = h('div', { cls: 'form-actions' },
       h('span', { cls: 'form-shortcut' }, h('kbd', {}, cmdKey), h('kbd', {}, 'Enter'), ' to save'),
       h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel'));
@@ -2224,18 +2428,20 @@ function viewModal() {
 
   } else if (modal.type === 'bulk') {
     const textarea = bindDraft(modal, h('textarea', { cls: 'form-textarea bulk-textarea', placeholder:
-      'Paste one card per line. Common formats are detected automatically:\n\nphotosynthesis: process by which plants convert light into energy\nmitosis - cell division producing two identical daughter cells\nDNA\tdeoxyribonucleic acid\n\nUse a tab, " - ", ": ", " = " or " | " between term and definition.' }), 'text');
+      'Paste one card per line. Common formats are detected automatically:\n\nphotosynthesis: process by which plants convert light into energy\nmitosis - cell division producing two identical daughter cells\nDNA\tdeoxyribonucleic acid\nThe {{c1::mitochondria}} makes {{c2::ATP}}   (a cloze card)\n\nUse a tab, " - ", ": ", " = " or " | " between term and definition.' }), 'text');
     const info    = h('div', { cls: 'bulk-info', 'aria-live': 'polite' });
     const preview = h('div', { cls: 'bulk-preview' });
+    // Lines with a cloze are cloze notes; the rest take the chosen type.
+    const parsed = () => parseBulk(d.text, d.sep).map(c => c.template ? c : { ...c, template: d.template || 'basic' });
     const refresh = () => {
-      const cards = parseBulk(d.text, d.sep);
+      const cards = parsed();
       info.innerHTML = '';
       info.appendChild(h('span', {}, 'Detected ', h('strong', {}, String(cards.length)), ` card${cards.length !== 1 ? 's' : ''}`));
       preview.innerHTML = '';
       if (cards.length === 0) preview.appendChild(h('div', { cls: 'bulk-preview-empty' }, 'Preview will show here'));
       else {
         cards.slice(0, 30).forEach(c => preview.appendChild(h('div', { cls: 'bulk-preview-row' },
-          h('span', {}, c.front), h('span', {}, c.back))));
+          h('span', {}, noteText(c.front)), h('span', {}, c.template === 'cloze' ? 'Cloze' : c.back))));
         if (cards.length > 30) preview.appendChild(h('div', { cls: 'bulk-preview-empty' }, `… and ${cards.length - 30} more`));
       }
     };
@@ -2246,9 +2452,14 @@ function viewModal() {
       sepRow.appendChild(h('button', { cls: `bulk-sep-option${k === d.sep ? ' active' : ''}`, role: 'radio', 'aria-checked': String(k === d.sep),
         onclick: () => { d.sep = k; render(); } }, label));
     });
+    const typeRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Card type' });
+    [['basic', 'Basic'], ['reverse', 'Basic + reverse']].forEach(([k, label]) => {
+      typeRow.appendChild(h('button', { cls: `bulk-sep-option${k === (d.template || 'basic') ? ' active' : ''}`, role: 'radio',
+        'aria-checked': String(k === (d.template || 'basic')), onclick: () => { d.template = k; render(); } }, label));
+    });
 
     const submit = async () => {
-      const cards = parseBulk(d.text, d.sep);
+      const cards = parsed();
       if (cards.length === 0) { toast('No cards detected. Check the separator.', { type: 'error' }); return; }
       try {
         const n = await A.bulkAddCards(modal.deckId, cards);
@@ -2261,6 +2472,7 @@ function viewModal() {
 
     box.appendChild(title('Bulk add cards'));
     box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Separator'), sepRow));
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Card type'), typeRow));
     box.appendChild(field('Paste cards', textarea));
     box.appendChild(info);
     box.appendChild(preview);
@@ -2528,6 +2740,8 @@ function viewShortcutsOverlay() {
           row('Code',            kbd('`code`')),
           row('Inline math',     kbd('$x^2$')),
           row('Block math',      kbd('$$..$$')),
+          row('Cloze',           kbd('{{c1::answer}}')),
+          row('Cloze selection', kbd(cmdKey), kbd('Shift'), kbd('C')),
         ),
       ),
     ),
@@ -2633,8 +2847,8 @@ document.addEventListener('keydown', e => {
   if (state.view === 'deck' && state.activeDeck) {
     const deck = state.activeDeck;
     if (e.key === 'n') openDeckModal(null);
-    else if (e.key === 'a') openModal({ type: 'card', deckId: deck.id, editId: null }, { front: '', back: '' });
-    else if (e.key === 'b') openModal({ type: 'bulk', deckId: deck.id }, { text: '', sep: 'auto' });
+    else if (e.key === 'a') openNoteEditor(deck.id);
+    else if (e.key === 'b') openModal({ type: 'bulk', deckId: deck.id }, { text: '', sep: 'auto', template: 'basic' });
     else if (e.key === 's' && deck.cards?.length) A.startStudy(deck.id);
     else if (e.key === '/') { e.preventDefault(); document.querySelector('[data-key="card-filter"]')?.focus(); }
   }
