@@ -1,13 +1,57 @@
 const express = require('express');
 const session = require('express-session');
 const SqliteStore = require('better-sqlite3-session-store')(session);
+const helmet = require('helmet');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const bcrypt = require('bcryptjs');
 const Database = require('better-sqlite3');
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 
+// ── Config ────────────────────────────────────────────────────────────────────
+// Secrets come from the environment (or .env, created by `npm run setup`), never
+// from the database, so a copy of data/ on its own can't forge sessions or
+// decrypt stored API keys.
+try { process.loadEnvFile(path.join(__dirname, '.env')); }
+catch (e) { if (e.code !== 'ENOENT') throw e; }
+
+const HOST            = process.env.HOST || '127.0.0.1';
+const PORT            = Number(process.env.PORT) || 3000;
+const DATA_DIR        = path.resolve(__dirname, process.env.DATA_DIR || 'data');
+const SESSION_SECRET  = process.env.SESSION_SECRET || '';
+const DATA_KEY_HEX    = process.env.DATA_KEY || '';
+const ALLOW_SIGNUP    = process.env.ALLOW_SIGNUP;   // 'true' | 'false' | unset = first account only
+const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
+const OPENAI_MODEL    = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
+const AI_TIMEOUT_MS   = 90 * 1000;
+const DAY_MS          = 86400000;
+
+if (SESSION_SECRET.length < 32 || !/^[0-9a-f]{64}$/i.test(DATA_KEY_HEX)) {
+  console.error('SESSION_SECRET and DATA_KEY are missing or invalid. Run `npm run setup` to create .env.');
+  process.exit(1);
+}
+const ENC_KEY = Buffer.from(DATA_KEY_HEX, 'hex');
+
+// Upper bounds on everything users can store, so nobody can fill the disk.
+const LIMITS = {
+  username:      32,
+  password:      256,
+  deckName:      100,
+  deckDesc:      1000,
+  cardSide:      10000,
+  bulkCards:     2000,
+  examName:      200,
+  examLocation:  200,
+  examNotes:     2000,
+  apiKey:        500,
+  generateInput: 120000,
+  searchQuery:   200,
+};
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
 const app = express();
-const db = new Database(path.join(__dirname, 'data.db'));
+const db = new Database(path.join(DATA_DIR, 'data.db'));
 
 db.pragma('foreign_keys = ON');
 db.pragma('journal_mode = WAL');
@@ -85,20 +129,34 @@ const deckCols = db.prepare("PRAGMA table_info(decks)").all().map(c => c.name);
 if (!deckCols.includes('exam_id')) db.exec(`ALTER TABLE decks ADD COLUMN exam_id TEXT`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_decks_exam ON decks(exam_id);`);
 
-// Persistent session secret
-let secret = db.prepare('SELECT value FROM config WHERE key = ?').get('session_secret')?.value;
-if (!secret) {
-  secret = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run('session_secret', secret);
+// Migration: BYOK columns on users
+const userCols = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
+if (!userCols.includes('api_key_enc'))  db.exec(`ALTER TABLE users ADD COLUMN api_key_enc TEXT`);
+if (!userCols.includes('api_provider')) db.exec(`ALTER TABLE users ADD COLUMN api_provider TEXT NOT NULL DEFAULT 'anthropic'`);
+
+// Usernames are unique regardless of case ("Alice" and "alice" are the same account).
+try {
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)`);
+} catch (e) {
+  console.warn('Could not enforce case-insensitive usernames (existing names differ only by case):', e.message);
 }
 
-// Persistent encryption key for user API keys at rest
-let encKeyHex = db.prepare('SELECT value FROM config WHERE key = ?').get('enc_key')?.value;
-if (!encKeyHex) {
-  encKeyHex = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run('enc_key', encKeyHex);
+// Migration: older versions kept the session secret and the API-key encryption key
+// in this database, which made the encryption useless against a leaked copy. Drop
+// them, along with the API keys they protected (treat those keys as exposed and
+// revoke them with the provider), and the sessions signed with the old secret.
+const legacySecrets = db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n;
+if (legacySecrets) {
+  const clearedKeys = db.transaction(() => {
+    db.prepare("DELETE FROM config WHERE key IN ('session_secret', 'enc_key')").run();
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get()) {
+      db.prepare('DELETE FROM sessions').run();
+    }
+    return db.prepare('UPDATE users SET api_key_enc = NULL WHERE api_key_enc IS NOT NULL').run().changes;
+  })();
+  console.warn('Removed legacy secrets from the database; everyone will need to sign in again.'
+    + (clearedKeys ? ` Also removed ${clearedKeys} saved API key(s): revoke them with the provider and add new ones in Settings.` : ''));
 }
-const ENC_KEY = Buffer.from(encKeyHex, 'hex');
 
 function encryptSecret(plaintext) {
   const iv = crypto.randomBytes(12);
@@ -117,28 +175,132 @@ function decryptSecret(b64) {
   return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
 
-// Migration: BYOK columns on users
-const userCols = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
-if (!userCols.includes('api_key_enc'))  db.exec(`ALTER TABLE users ADD COLUMN api_key_enc TEXT`);
-if (!userCols.includes('api_provider')) db.exec(`ALTER TABLE users ADD COLUMN api_provider TEXT NOT NULL DEFAULT 'anthropic'`);
+// ── Middleware ────────────────────────────────────────────────────────────────
+app.disable('x-powered-by');
+// Only a proxy on this machine (cloudflared) may set X-Forwarded-* headers.
+app.set('trust proxy', 'loopback');
 
-app.use(express.json({ limit: '5mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
-app.use(session({
-  store: new SqliteStore({ client: db, expired: { clear: true, intervalMs: 15 * 60 * 1000 } }),
-  secret,
-  resave: false,
-  saveUninitialized: false,
-  cookie: { secure: false, maxAge: 30 * 24 * 60 * 60 * 1000 },
+app.use(helmet({
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc:     ["'self'"],
+      scriptSrc:      ["'self'"],
+      styleSrc:       ["'self'", 'https://fonts.googleapis.com'],
+      fontSrc:        ["'self'", 'https://fonts.gstatic.com'],
+      imgSrc:         ["'self'", 'data:', 'https:'],
+      connectSrc:     ["'self'"],
+      workerSrc:      ["'self'"],
+      objectSrc:      ["'none'"],
+      baseUri:        ["'self'"],
+      formAction:     ["'self'"],
+      frameAncestors: ["'none'"],
+    },
+  },
+  strictTransportSecurity: { maxAge: 180 * 24 * 60 * 60, includeSubDomains: false },
 }));
 
+app.use(express.static(path.join(__dirname, 'public')));
+// Browser libraries are served from node_modules (pinned by package-lock.json)
+// instead of a CDN, so a compromised CDN can't inject code into the app.
+const vendorDirs = {
+  '/vendor/marked':    'marked/lib',
+  '/vendor/dompurify': 'dompurify/dist',
+  '/vendor/katex':     'katex/dist',
+  '/vendor/pdfjs':     'pdfjs-dist/legacy/build',
+};
+for (const [url, dir] of Object.entries(vendorDirs)) {
+  app.use(url, express.static(path.join(__dirname, 'node_modules', dir), { fallthrough: false }));
+}
+app.get('/vendor/mammoth/mammoth.browser.min.js', (req, res) =>
+  res.sendFile(path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js')));
+
+// Larger bodies only where they're needed; everything else is capped at 100 kB.
+app.use('/api/decks/:id/generate',   express.json({ limit: '1mb' }));
+app.use('/api/decks/:id/cards/bulk', express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '100kb' }));
+
+const SESSION_COOKIE = 'gf.sid';
+app.use(session({
+  name: SESSION_COOKIE,
+  store: new SqliteStore({ client: db, expired: { clear: true, intervalMs: 15 * 60 * 1000 } }),
+  secret: SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  rolling: true,
+  // secure: 'auto' marks the cookie Secure whenever the request arrived over HTTPS
+  // (e.g. through the Cloudflare tunnel) while still working on http://localhost.
+  cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 14 * DAY_MS },
+}));
+
+// Browsers label where a request came from. Refuse state changes that didn't come
+// from this app's own pages (CSRF), including bodiless ones like logout.
+function sameOriginOnly(req, res, next) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const site = req.get('sec-fetch-site');
+  let allowed = !site || site === 'same-origin' || site === 'none';
+  const origin = req.get('origin');
+  if (allowed && !site && origin) {
+    try { allowed = new URL(origin).host === req.host; } catch { allowed = false; }
+  }
+  if (!allowed) return res.status(403).json({ error: 'Cross-site request blocked' });
+  next();
+}
+
+// cloudflared connects from this machine and passes the visitor's address in
+// CF-Connecting-IP; only trust that header on loopback connections.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const clientIp = req =>
+  (LOOPBACK.has(req.socket.remoteAddress) && req.get('cf-connecting-ip')) || req.ip;
+
+const limiter = (windowMs, limit, message, extra = {}) => rateLimit({
+  windowMs, limit,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  keyGenerator: req => ipKeyGenerator(clientIp(req)),
+  message: { error: message },
+  ...extra,
+});
+const apiLimiter          = limiter(60 * 1000, 300, 'Too many requests. Slow down a little.');
+const loginIpLimiter      = limiter(15 * 60 * 1000, 10, 'Too many sign-in attempts. Try again in 15 minutes.',
+  { skipSuccessfulRequests: true });
+const loginAccountLimiter = limiter(60 * 60 * 1000, 20, 'Too many sign-in attempts for this account. Try again later.', {
+  skipSuccessfulRequests: true,
+  keyGenerator: req => 'account:' + String(req.body?.username ?? '').trim().toLowerCase().slice(0, 64),
+});
+const registerLimiter     = limiter(60 * 60 * 1000, 5, 'Too many accounts created. Try again later.');
+const generateLimiter     = limiter(60 * 60 * 1000, 30, 'AI generation limit reached. Try again in an hour.', {
+  keyGenerator: req => 'user:' + req.session.userId,
+});
+
+app.use('/api', sameOriginOnly, apiLimiter);
+
 const uid = () => crypto.randomBytes(8).toString('hex');
-const DAY_MS = 86400000;
 
 const requireAuth = (req, res, next) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
   next();
 };
+
+// ── Validation ────────────────────────────────────────────────────────────────
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const fail = (status, message) => { throw new HttpError(status, message); };
+
+// Returns the trimmed string, or throws a 400. Non-strings are rejected rather
+// than coerced, so malformed JSON never reaches code that expects text.
+function textField(value, label, { max, required = true }) {
+  if (value == null || value === '') {
+    if (required) fail(400, `${label} required`);
+    return '';
+  }
+  if (typeof value !== 'string') fail(400, `${label} must be text`);
+  const s = value.trim();
+  if (required && !s) fail(400, `${label} required`);
+  if (s.length > max) fail(400, `${label} is too long (max ${max.toLocaleString('en')} characters)`);
+  return s;
+}
 
 // ── Mappers ───────────────────────────────────────────────────────────────────
 const mapDeck = (d, cardCount = 0, dueCount = 0) => ({
@@ -154,7 +316,7 @@ const mapDeck = (d, cardCount = 0, dueCount = 0) => ({
 
 // Validate that examId (if given) belongs to this user. Returns valid id or null.
 function resolveExamId(userId, examId) {
-  if (examId == null || examId === '') return null;
+  if (typeof examId !== 'string' || examId === '') return null;
   const row = db.prepare('SELECT id FROM exams WHERE id = ? AND user_id = ?').get(examId, userId);
   return row ? row.id : null;
 }
@@ -213,37 +375,107 @@ function applySR(card, rating) {
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
-app.post('/api/auth/register', (req, res) => {
-  const { username, password } = req.body ?? {};
-  if (!username?.trim() || !password) return res.status(400).json({ error: 'Username and password required' });
-  if (username.trim().length < 2)     return res.status(400).json({ error: 'Username must be at least 2 characters' });
-  if (password.length < 6)            return res.status(400).json({ error: 'Password must be at least 6 characters' });
-  try {
-    const hash = bcrypt.hashSync(password, 10);
-    const { lastInsertRowid } = db.prepare(
-      'INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)'
-    ).run(username.trim(), hash, Date.now());
-    req.session.userId   = lastInsertRowid;
-    req.session.username = username.trim();
-    res.json({ id: lastInsertRowid, username: username.trim() });
-  } catch (e) {
-    if (e.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ error: 'Username already taken' });
-    res.status(500).json({ error: 'Server error' });
-  }
+// By default only the first account can be created; after that sign-up is closed
+// unless ALLOW_SIGNUP=true.
+function signupOpen() {
+  if (ALLOW_SIGNUP === 'true')  return true;
+  if (ALLOW_SIGNUP === 'false') return false;
+  return !db.prepare('SELECT 1 FROM users LIMIT 1').get();
+}
+
+// scrypt runs on libuv's thread pool, so hashing never stalls other requests (pure-JS
+// bcrypt did). Older bcrypt hashes still verify and are upgraded at the next sign-in.
+const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const SCRYPT_PREFIX = `scrypt$${SCRYPT.N}$${SCRYPT.r}$${SCRYPT.p}$`;
+
+function scrypt(password, salt, keylen, params = SCRYPT) {
+  return new Promise((resolve, reject) =>
+    crypto.scrypt(password, salt, keylen, { ...params, maxmem: SCRYPT.maxmem }, (err, key) => err ? reject(err) : resolve(key)));
+}
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const key = await scrypt(password, salt, 64);
+  return SCRYPT_PREFIX + salt.toString('base64') + '$' + key.toString('base64');
+}
+async function verifyPassword(password, stored) {
+  if (stored.startsWith('$2')) return bcrypt.compare(password, stored);
+  const [scheme, N, r, p, salt, hash] = stored.split('$');
+  if (scheme !== 'scrypt' || !salt || !hash) return false;
+  const expected = Buffer.from(hash, 'base64');
+  const key = await scrypt(password, Buffer.from(salt, 'base64'), expected.length, { N: +N, r: +r, p: +p });
+  return crypto.timingSafeEqual(key, expected);
+}
+
+// Checked against when a username doesn't exist, so response time doesn't
+// reveal which accounts exist.
+const DUMMY_HASH = (() => {
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(crypto.randomBytes(16), salt, 64, SCRYPT);
+  return SCRYPT_PREFIX + salt.toString('base64') + '$' + key.toString('base64');
+})();
+
+// A fresh session id on every sign-in, so an id planted before login is useless after it.
+function startSession(req, userId, username) {
+  return new Promise((resolve, reject) => {
+    req.session.regenerate(err => {
+      if (err) return reject(err);
+      req.session.userId   = userId;
+      req.session.username = username;
+      resolve();
+    });
+  });
+}
+
+app.get('/api/auth/config', (req, res) => {
+  res.json({ signupOpen: signupOpen() });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const { username, password } = req.body ?? {};
-  if (!username?.trim() || !password) return res.status(400).json({ error: 'Username and password required' });
-  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim());
-  if (!user || !bcrypt.compareSync(password, user.password_hash))
-    return res.status(401).json({ error: 'Invalid username or password' });
-  req.session.userId   = user.id;
-  req.session.username = user.username;
+app.post('/api/auth/register', registerLimiter, async (req, res) => {
+  if (!signupOpen()) fail(403, 'Sign-ups are closed on this server');
+  const { username: rawUsername, password } = req.body ?? {};
+  const username = textField(rawUsername, 'Username', { max: LIMITS.username });
+  if (!/^[a-z0-9_.-]{3,32}$/i.test(username)) fail(400, 'Username must be 3–32 letters, numbers, dots, dashes or underscores');
+  if (typeof password !== 'string' || !password) fail(400, 'Password required');
+  if (password.length < 10)                       fail(400, 'Password must be at least 10 characters');
+  if (password.length > LIMITS.password)          fail(400, `Password must be at most ${LIMITS.password} characters`);
+  const hash = await hashPassword(password);
+  if (!signupOpen()) fail(403, 'Sign-ups are closed on this server');   // re-check after the await
+  let id;
+  try {
+    id = db.prepare('INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)')
+      .run(username, hash, Date.now()).lastInsertRowid;
+  } catch (e) {
+    if (e.code === 'SQLITE_CONSTRAINT_UNIQUE') fail(409, 'Username already taken');
+    throw e;
+  }
+  await startSession(req, id, username);
+  res.json({ id, username });
+});
+
+app.post('/api/auth/login', loginIpLimiter, loginAccountLimiter, async (req, res) => {
+  const { username: rawUsername, password } = req.body ?? {};
+  const username = textField(rawUsername, 'Username', { max: 200 });
+  if (typeof password !== 'string' || !password) fail(400, 'Password required');
+  if (password.length > 1024) fail(401, 'Invalid username or password');
+  // Exact-case match first, in case an old database holds names that differ only by case.
+  const user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE ORDER BY username = ? DESC LIMIT 1')
+    .get(username, username);
+  const ok = await verifyPassword(password, user ? user.password_hash : DUMMY_HASH);
+  if (!user || !ok) fail(401, 'Invalid username or password');
+  if (!user.password_hash.startsWith(SCRYPT_PREFIX)) {
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(password), user.id);
+  }
+  await startSession(req, user.id, user.username);
   res.json({ id: user.id, username: user.username });
 });
 
-app.post('/api/auth/logout', (req, res) => { req.session.destroy(); res.json({ ok: true }); });
+app.post('/api/auth/logout', (req, res, next) => {
+  req.session.destroy(err => {
+    if (err) return next(err);
+    res.clearCookie(SESSION_COOKIE);
+    res.json({ ok: true });
+  });
+});
 
 app.get('/api/auth/me', (req, res) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
@@ -271,21 +503,23 @@ app.get('/api/decks', requireAuth, (req, res) => {
 });
 
 app.post('/api/decks', requireAuth, (req, res) => {
-  const { name, description, examId } = req.body ?? {};
-  if (!name?.trim()) return res.status(400).json({ error: 'Name required' });
+  const body = req.body ?? {};
+  const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
+  const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
   const id = uid(); const now = Date.now();
-  const linkedExam = resolveExamId(req.session.userId, examId);
+  const linkedExam = resolveExamId(req.session.userId, body.examId);
   db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, exam_id) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(id, req.session.userId, name.trim(), description?.trim() || '', now, linkedExam);
-  res.json(mapDeck({ id, name: name.trim(), description: description?.trim() || '', created_at: now, last_studied: null, exam_id: linkedExam }, 0, 0));
+    .run(id, req.session.userId, name, description, now, linkedExam);
+  res.json(mapDeck({ id, name, description, created_at: now, last_studied: null, exam_id: linkedExam }, 0, 0));
 });
 
 app.put('/api/decks/:id', requireAuth, (req, res) => {
-  const { name, description, examId } = req.body ?? {};
-  if (!name?.trim()) return res.status(400).json({ error: 'Name required' });
-  const linkedExam = resolveExamId(req.session.userId, examId);
+  const body = req.body ?? {};
+  const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
+  const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
+  const linkedExam = resolveExamId(req.session.userId, body.examId);
   const r = db.prepare('UPDATE decks SET name = ?, description = ?, exam_id = ? WHERE id = ? AND user_id = ?')
-    .run(name.trim(), description?.trim() || '', linkedExam, req.params.id, req.session.userId);
+    .run(name, description, linkedExam, req.params.id, req.session.userId);
   if (r.changes === 0) return res.status(404).json({ error: 'Deck not found' });
   res.json({ ok: true, examId: linkedExam });
 });
@@ -307,12 +541,13 @@ app.get('/api/decks/:id/cards', requireAuth, (req, res) => {
 app.post('/api/decks/:id/cards', requireAuth, (req, res) => {
   const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
   if (!deck) return res.status(404).json({ error: 'Deck not found' });
-  const { front, back } = req.body ?? {};
-  if (!front?.trim() || !back?.trim()) return res.status(400).json({ error: 'Front and back required' });
+  const body = req.body ?? {};
+  const front = textField(body.front, 'Front', { max: LIMITS.cardSide });
+  const back  = textField(body.back,  'Back',  { max: LIMITS.cardSide });
   const id = uid(); const now = Date.now();
   db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(id, req.params.id, front.trim(), back.trim(), now);
-  res.json(mapCard({ id, deck_id: req.params.id, front: front.trim(), back: back.trim(), created_at: now }));
+    .run(id, req.params.id, front, back, now);
+  res.json(mapCard({ id, deck_id: req.params.id, front, back, created_at: now }));
 });
 
 app.post('/api/decks/:id/cards/bulk', requireAuth, (req, res) => {
@@ -320,13 +555,19 @@ app.post('/api/decks/:id/cards/bulk', requireAuth, (req, res) => {
   if (!deck) return res.status(404).json({ error: 'Deck not found' });
   const { cards } = req.body ?? {};
   if (!Array.isArray(cards) || cards.length === 0) return res.status(400).json({ error: 'No cards provided' });
+  if (cards.length > LIMITS.bulkCards) fail(400, `Too many cards in one request (max ${LIMITS.bulkCards})`);
+  // Cards with an empty side are skipped (the client reports "added n of m"); wrong types are rejected.
+  const valid = cards.map((c, i) => {
+    if (!c || typeof c !== 'object') fail(400, `Card ${i + 1} is invalid`);
+    return {
+      front: textField(c.front, `Card ${i + 1} front`, { max: LIMITS.cardSide, required: false }),
+      back:  textField(c.back,  `Card ${i + 1} back`,  { max: LIMITS.cardSide, required: false }),
+    };
+  }).filter(c => c.front && c.back);
   const insert = db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)');
   const created = [];
   const tx = db.transaction(() => {
-    for (const c of cards) {
-      const front = (c.front || '').trim();
-      const back  = (c.back  || '').trim();
-      if (!front || !back) continue;
+    for (const { front, back } of valid) {
       const id = uid(); const now = Date.now();
       insert.run(id, req.params.id, front, back, now);
       created.push(mapCard({ id, deck_id: req.params.id, front, back, created_at: now }));
@@ -339,10 +580,11 @@ app.post('/api/decks/:id/cards/bulk', requireAuth, (req, res) => {
 app.put('/api/decks/:id/cards/:cardId', requireAuth, (req, res) => {
   const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
   if (!deck) return res.status(404).json({ error: 'Deck not found' });
-  const { front, back } = req.body ?? {};
-  if (!front?.trim() || !back?.trim()) return res.status(400).json({ error: 'Front and back required' });
+  const body = req.body ?? {};
+  const front = textField(body.front, 'Front', { max: LIMITS.cardSide });
+  const back  = textField(body.back,  'Back',  { max: LIMITS.cardSide });
   const r = db.prepare('UPDATE cards SET front = ?, back = ? WHERE id = ? AND deck_id = ?')
-    .run(front.trim(), back.trim(), req.params.cardId, req.params.id);
+    .run(front, back, req.params.cardId, req.params.id);
   if (r.changes === 0) return res.status(404).json({ error: 'Card not found' });
   res.json({ ok: true });
 });
@@ -462,7 +704,8 @@ app.get('/api/due', requireAuth, (req, res) => {
 
 // ── Search ────────────────────────────────────────────────────────────────────
 app.get('/api/search', requireAuth, (req, res) => {
-  const q = (req.query.q || '').toString().trim().toLowerCase();
+  const raw = typeof req.query.q === 'string' ? req.query.q : '';
+  const q = raw.trim().toLowerCase().slice(0, LIMITS.searchQuery);
   if (!q) return res.json({ decks: [], cards: [] });
   const like = `%${q}%`;
   const decks = db.prepare(`
@@ -486,15 +729,14 @@ app.get('/api/exams', requireAuth, (req, res) => {
 
 function validateExamInput(body) {
   const { name, examAt, location, notes, durationMin } = body ?? {};
-  if (!name?.trim()) return { error: 'Name required' };
   const ts = Number(examAt);
-  if (!Number.isFinite(ts) || ts <= 0) return { error: 'Valid date and time required' };
+  if (!Number.isFinite(ts) || ts <= 0) fail(400, 'Valid date and time required');
   let dur = durationMin == null || durationMin === '' ? null : parseInt(durationMin, 10);
-  if (dur != null && (!Number.isFinite(dur) || dur < 0 || dur > 24 * 60)) return { error: 'Invalid duration' };
+  if (dur != null && (!Number.isFinite(dur) || dur < 0 || dur > 24 * 60)) fail(400, 'Invalid duration');
   return {
-    name:         name.trim(),
-    location:     (location || '').trim(),
-    notes:        (notes    || '').trim(),
+    name:         textField(name,     'Name',     { max: LIMITS.examName }),
+    location:     textField(location, 'Location', { max: LIMITS.examLocation, required: false }),
+    notes:        textField(notes,    'Notes',    { max: LIMITS.examNotes,    required: false }),
     examAt:       ts,
     durationMin:  dur,
   };
@@ -502,7 +744,6 @@ function validateExamInput(body) {
 
 app.post('/api/exams', requireAuth, (req, res) => {
   const v = validateExamInput(req.body);
-  if (v.error) return res.status(400).json({ error: v.error });
   const id = uid(); const now = Date.now();
   db.prepare(`
     INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at)
@@ -513,7 +754,6 @@ app.post('/api/exams', requireAuth, (req, res) => {
 
 app.put('/api/exams/:id', requireAuth, (req, res) => {
   const v = validateExamInput(req.body);
-  if (v.error) return res.status(400).json({ error: v.error });
   const r = db.prepare(`
     UPDATE exams SET name = ?, location = ?, notes = ?, exam_at = ?, duration_min = ?
     WHERE id = ? AND user_id = ?
@@ -536,9 +776,7 @@ app.get('/api/settings', requireAuth, (req, res) => {
 
 app.put('/api/settings/api-key', requireAuth, (req, res) => {
   const { apiKey, provider } = req.body ?? {};
-  if (!apiKey || typeof apiKey !== 'string' || !apiKey.trim()) return res.status(400).json({ error: 'API key required' });
-  const trimmed = apiKey.trim();
-  if (trimmed.length > 500) return res.status(400).json({ error: 'API key too long' });
+  const trimmed = textField(apiKey, 'API key', { max: LIMITS.apiKey });
   const prov = provider === 'openai' ? 'openai' : 'anthropic';
   if (prov === 'anthropic' && !trimmed.startsWith('sk-ant-')) {
     return res.status(400).json({ error: 'Anthropic keys start with "sk-ant-"' });
@@ -574,7 +812,7 @@ function extractCards(text) {
     .filter(c => c.front && c.back && c.front.length <= 2000 && c.back.length <= 4000);
 }
 
-app.post('/api/decks/:id/generate', requireAuth, async (req, res) => {
+app.post('/api/decks/:id/generate', requireAuth, generateLimiter, async (req, res) => {
   const deck = db.prepare('SELECT id, name FROM decks WHERE id = ? AND user_id = ?')
     .get(req.params.id, req.session.userId);
   if (!deck) return res.status(404).json({ error: 'Deck not found' });
@@ -583,15 +821,13 @@ app.post('/api/decks/:id/generate', requireAuth, async (req, res) => {
   if (!user?.api_key_enc) return res.status(400).json({ error: 'No API key. Add one in Settings.' });
 
   const { mode, input, count } = req.body ?? {};
-  const text = (input || '').toString().trim();
-  if (!text) return res.status(400).json({ error: 'Input required' });
-  if (text.length > 120000) return res.status(400).json({ error: 'Input too long (120k char max). Try a shorter document.' });
+  const text = textField(input, 'Input', { max: LIMITS.generateInput });
   const n = Math.max(1, Math.min(40, parseInt(count, 10) || 15));
   const isTopic = mode === 'topic';
 
   let apiKey;
   try { apiKey = decryptSecret(user.api_key_enc); }
-  catch { return res.status(500).json({ error: 'Could not read stored API key' }); }
+  catch { return res.status(400).json({ error: 'Could not read your saved API key. Re-enter it in Settings.' }); }
 
   const provider = user.api_provider || 'anthropic';
   const prompt = `You are generating study flashcards for the deck "${deck.name}".
@@ -621,10 +857,11 @@ Output JSON only, no prose before or after, exactly:
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify({
-          model: 'claude-haiku-4-5',
+          model: ANTHROPIC_MODEL,
           max_tokens: 8192,
           messages: [{ role: 'user', content: prompt }],
         }),
+        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
       });
       if (!resp.ok) {
         const t = await resp.text();
@@ -640,10 +877,11 @@ Output JSON only, no prose before or after, exactly:
           authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model: 'gpt-4o-mini',
+          model: OPENAI_MODEL,
           messages: [{ role: 'user', content: prompt }],
           response_format: { type: 'json_object' },
         }),
+        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
       });
       if (!resp.ok) {
         const t = await resp.text();
@@ -656,10 +894,39 @@ Output JSON only, no prose before or after, exactly:
     if (!cards.length) return res.status(502).json({ error: 'Model returned no valid cards. Try different input.' });
     res.json({ cards });
   } catch (e) {
-    res.status(500).json({ error: e?.message || 'Generation failed' });
+    if (e?.name === 'TimeoutError') return res.status(504).json({ error: 'The AI provider took too long to respond. Try again.' });
+    console.error('Generation failed:', e);
+    res.status(502).json({ error: 'Could not reach the AI provider. Try again.' });
   }
 });
 
+// ── Errors ────────────────────────────────────────────────────────────────────
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+
+// Always JSON, never a stack trace. Express 5 routes rejected promises here too,
+// so an exception in a route can no longer take the whole server down.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Request is too large' });
+  if (err.expose && err.status >= 400 && err.status < 500) return res.status(err.status).json({ error: err.message });
+  console.error(`${req.method} ${req.originalUrl}:`, err);
+  res.status(500).json({ error: 'Server error' });
+});
+
 // ── Start ─────────────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Recall running at http://localhost:${PORT}`));
+// Bound to localhost by default: cloudflared reaches it there, and nobody else on
+// the network can. Set HOST=0.0.0.0 only if you really want LAN access.
+const server = app.listen(PORT, HOST, err => {
+  if (err) { console.error(err.message); process.exit(1); }
+  console.log(`GetFlashed running at http://${HOST}:${PORT}`);
+});
+
+// Close the database cleanly so the WAL is checkpointed into data.db.
+function shutdown(signal) {
+  console.log(`${signal} received, shutting down`);
+  server.close(() => { db.close(); process.exit(0); });
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+process.on('SIGINT',  () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

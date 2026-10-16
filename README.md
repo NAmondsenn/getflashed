@@ -1,0 +1,72 @@
+# GetFlashed
+
+A personal flashcard notebook: decks, spaced-repetition study, exam countdowns, Markdown + LaTeX cards, and optional AI card generation from your notes. Node.js + Express + SQLite, with a single-page frontend in `public/`.
+
+## Run it
+
+Requires Node.js 20.12 or newer.
+
+```bash
+npm install
+npm run setup      # creates .env with fresh secrets (only needed once)
+npm start          # http://127.0.0.1:3000
+```
+
+`npm test` runs the security regression tests (each starts a real server on a throwaway database).
+
+### Coming from the old version
+
+`data/` already contains the database restored from the May 2026 backup. On first start the server:
+
+- **removes the session secret and encryption key** that the old version stored inside the database, plus the old sessions;
+- **deletes the saved AI API key**, because it was readable by anyone with a copy of the database. Revoke it in the Anthropic console, create a new one, and add it in Settings;
+- keeps all decks, cards, exams and review history unchanged.
+
+Your existing password still works and is upgraded to a stronger hash the first time you sign in.
+
+## Configuration
+
+Set these in `.env` (see `.env.example`) or as environment variables.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SESSION_SECRET` | *(required)* | Signs session cookies. Changing it signs everyone out. |
+| `DATA_KEY` | *(required)* | 64 hex chars; encrypts saved API keys. If you lose it, saved keys must be re-entered. |
+| `HOST` | `127.0.0.1` | Interface to listen on. Keep localhost when using a tunnel; `0.0.0.0` exposes the app to your network. |
+| `PORT` | `3000` | |
+| `DATA_DIR` | `data` | Folder holding `data.db`. |
+| `ALLOW_SIGNUP` | *(unset)* | Unset: only the first account can be created. `true`: anyone can sign up. `false`: nobody can. |
+| `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI". |
+
+Keep `.env` private. It's git-ignored, and it should not go in the same backup as `data/`.
+
+## Putting it online
+
+1. Run a *named* Cloudflare Tunnel on your own domain, pointing at `http://127.0.0.1:3000`. Quick tunnels (`--url`, random `trycloudflare.com` address) can't be protected by Access.
+2. **Put Cloudflare Access in front of the tunnel hostname** (Zero Trust → Access → Applications → Self-hosted, with a policy allowing only your email). Visitors then have to pass Cloudflare's login before they can reach the app at all.
+
+The server trusts `X-Forwarded-*` and `CF-Connecting-IP` only from localhost, which is where cloudflared connects from. Cookies are marked `Secure` automatically when requests arrive over HTTPS.
+
+## Keep it running
+
+The server should restart automatically if it ever exits. With [pm2](https://pm2.keymetrics.io/):
+
+```bash
+npm install -g pm2
+pm2 start ecosystem.config.cjs
+pm2 save
+```
+
+To start on boot, run `pm2 startup` on macOS or Linux and follow its instructions. On Windows, create a Task Scheduler task that runs `pm2 resurrect` at logon.
+
+## Backups
+
+The database uses SQLite's WAL mode: recent changes live in `data.db-wal` until they're merged into `data.db`. Stopping the server (Ctrl+C or `pm2 stop getflashed`) merges them. **Back up the whole `data/` folder while the server is stopped**, or copy `data.db`, `data.db-wal` and `data.db-shm` together. A single `data.db` on its own may be missing recent changes.
+
+## Security notes
+
+- Browser libraries (marked, DOMPurify, KaTeX, PDF.js, mammoth) are served from `node_modules` rather than a CDN, under a strict Content-Security-Policy.
+- `npm audit` reports a moderate issue in `sprintf-js`, pulled in by mammoth's command-line tool. That code isn't used by the server or shipped to the browser (only `mammoth.browser.min.js` is), and no fixed version exists.
+- `test/security.test.js` covers the hardening: headers, CSRF, session fixation, rate limits, input limits, sign-up policy, crash resistance, and migration of old databases.
+
+`HANDOFF.md` and the root `index.html` (the original localStorage version) are historical and not used by the app.
