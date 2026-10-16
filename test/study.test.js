@@ -139,6 +139,66 @@ describe('studying', () => {
   });
 });
 
+describe('exam-aware pacing', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  // An exam at 10:00 on the study day `days` from today, so `days` study days are left before it.
+  const examIn = (c, days) => c('POST', '/api/exams', { name: 'Final', examAt: S.addStudyDays(Date.now(), days, TZ) + 6 * S.HOUR });
+
+  test('decks linked to an exam learn enough new cards a day to be ready for it', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const exam = (await examIn(c, 5)).json;
+    const deck = await deckWithCards(c, 300);
+    await c('PUT', `/api/decks/${deck.id}`, { name: 'Deck', examId: exam.id });
+    let d = (await c('GET', '/api/decks')).json[0];
+    assert.deepEqual([d.newCount, d.newLimit, d.examPace.perDay, d.examPace.days], [60, 60, 60, 5]);
+    assert.equal(d.examPace.examAt, exam.examAt);
+
+    // Today's limit doesn't shrink as today's new cards are learnt.
+    const queue = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.equal(queue.counts.new, 60);
+    for (const card of queue.cards.slice(0, 10)) await answer(c, card.id, 3);
+    d = (await c('GET', '/api/decks')).json[0];
+    assert.deepEqual([d.newCount, d.examPace.perDay], [50, 60]);
+
+    // A pace below the usual limit doesn't lower it; without an exam the usual limit applies.
+    const small = await deckWithCards(c, 40, 'Small');
+    await c('PUT', `/api/decks/${small.id}`, { name: 'Small', examId: exam.id });
+    const s = (await c('GET', '/api/decks')).json.find(x => x.id === small.id);
+    assert.deepEqual([s.examPace.perDay, s.newLimit, s.newCount], [8, 20, 20]);
+    await c('PUT', `/api/decks/${deck.id}`, { name: 'Deck', examId: null });
+    d = (await c('GET', '/api/decks')).json.find(x => x.id === deck.id);
+    assert.deepEqual([d.examPace, d.newLimit, d.newCount], [null, 20, 10]);
+  });
+
+  test('exam prep: studied cards, weakest at exam time first, from a week before', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const exam = (await examIn(c, 3)).json;
+    const deck = (await c('POST', '/api/decks', { name: 'Prep', examId: exam.id })).json;
+    await c('POST', `/api/decks/${deck.id}/cards/bulk`, { cards: ['easy', 'good', 'again', 'unseen'].map(f => ({ front: f, back: f })) });
+    const ids = Object.fromEntries((await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => [x.front, x.id]));
+    await answer(c, ids.easy, 4);
+    await answer(c, ids.good, 3);
+    await answer(c, ids.good, 3);
+    await answer(c, ids.again, 1);
+
+    const prep = (await c('GET', `/api/exams/${exam.id}/prep`)).json;
+    assert.deepEqual(prep.cards.map(x => x.front), ['again', 'good', 'easy']);
+    assert.ok(prep.cards.every((x, i) => i === 0 || x.recallAtExam >= prep.cards[i - 1].recallAtExam));
+    assert.ok(prep.cards[0].recallAtExam < 0.75 && prep.cards[2].recallAtExam > 0.9, JSON.stringify(prep.cards.map(x => x.recallAtExam)));
+    assert.deepEqual([prep.studied, prep.unstudied], [3, 1]);
+
+    const later = (await examIn(c, 10)).json;
+    const closed = await c('GET', `/api/exams/${later.id}/prep`);
+    assert.equal(closed.status, 409);
+    assert.match(closed.json.error, /opens 7 days before/);
+    const other = await signedIn(srv.base, visitor());
+    assert.equal((await other('GET', `/api/exams/${exam.id}/prep`)).status, 404);
+  });
+});
+
 describe('personal scheduling (FSRS)', () => {
   let srv;
   before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });

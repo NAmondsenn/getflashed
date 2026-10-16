@@ -98,6 +98,12 @@ function fmtExamWhen(ts) {
     + ', ' + d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 const fmtTime = ts => new Date(ts).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const fmtDay  = ts => new Date(ts).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+// Exam prep (the weakest cards, as practice) opens a week before the exam.
+const PREP_DAYS = 7;
+const prepOpen = ex => !!ex && ex.examAt > Date.now() && ex.examAt - Date.now() <= PREP_DAYS * DAY;
+// "~12 new cards a day to be ready by Tue 3 Nov", for a deck pacing itself towards an exam.
+const paceText = pace => `~${plural(pace.perDay, 'new card')} a day to be ready by ${fmtDay(pace.examAt)}`;
 // When an exam finishes (2 hours if no duration was given).
 const examEnd = ex => ex.examAt + (ex.durationMin ?? 120) * 60000;
 function fmtCountdown(start, end) {
@@ -927,6 +933,22 @@ const A = {
     state.modal = null;
     beginSession({ deckId, cards: shuffle(pool), practice: true, reverse });
   },
+  // Practice the exam's weakest cards, least likely to be remembered on the day first.
+  async examPrep(examId) {
+    let r;
+    try { r = await api.get(`/api/exams/${examId}/prep`); }
+    catch (e) { toast(e.message, { type: 'error' }); return; }
+    const hidden = hiddenIds();
+    const cards = r.cards.filter(c => !hidden.has(c.id) && !hidden.has(c.deckId));
+    if (!cards.length) {
+      toast(r.unstudied
+        ? `Nothing to revise yet: you haven’t studied any of the ${plural(r.unstudied, 'card')} for “${r.exam.name}”.`
+        : `No decks are linked to “${r.exam.name}”. Link one from its Edit dialog.`);
+      return;
+    }
+    const decks = new Set(cards.map(c => c.deckId));
+    beginSession({ deckId: decks.size === 1 ? [...decks][0] : null, cards, practice: true, label: 'Exam prep' });
+  },
   flipCard() {
     if (!state.study?.current) return;
     state.study.isFlipped = !state.study.isFlipped;
@@ -1046,9 +1068,9 @@ function scheduleOptions(card) {
   };
 }
 
-function beginSession({ deckId, cards, practice, reverse = false, truncated = false }) {
+function beginSession({ deckId, cards, practice, reverse = false, truncated = false, label = null }) {
   state.study = {
-    deckId, practice, reverse, truncated,
+    deckId, practice, reverse, truncated, label,
     queue:     cards.map(c => ({ ...c })),
     current:   null,
     isFlipped: false,
@@ -1633,6 +1655,8 @@ function viewDeck() {
     h('div', { cls: 'deck-actions' },
       hasCards ? h('button', { cls: 'btn btn-primary', 'data-key': 'btn-study', onclick: () => A.startStudy(deck.id) },
         h('span', { html: I.play }), `Study${readyCount > 0 ? ` (${readyCount})` : ''}`) : null,
+      hasCards && prepOpen(linkedExam) ? h('button', { cls: 'btn btn-ghost', title: `The cards you’re least likely to remember for ${linkedExam.name}, weakest first. Doesn’t change your schedule.`,
+        onclick: () => A.examPrep(linkedExam.id) }, h('span', { html: I.calendar }), 'Exam prep') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Go through every card. Doesn’t change your schedule.', onclick: () => A.practice(deck.id) }, 'Practice all') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Answer → question practice. Doesn’t change your schedule.', onclick: () => A.practice(deck.id, { reverse: true }) },
         h('span', { html: I.swap }), 'Reverse') : null,
@@ -1650,6 +1674,16 @@ function viewDeck() {
       h('div', { cls: 'stat-label', title: `New cards you can start today (${deck.newTotal ?? 0} not yet studied in total)` }, 'New today')),
     h('div', {}, h('div', { cls: 'stat-value' }, deck.lastStudied ? fmtDate(deck.lastStudied) : '·'), h('div', { cls: 'stat-label' }, 'Last Studied')),
   ));
+  if (deck.examPace) {
+    const pace = deck.examPace;
+    main.appendChild(h('p', { cls: 'pace-note' },
+      h('span', { html: I.calendar }),
+      h('span', {}, h('strong', {}, `Exam pace: ${paceText(pace)}`),
+        pace.perDay > (state.settings?.newPerDay ?? 20)
+          ? ` (${plural(pace.days, 'study day')} left, so this deck goes above your usual ${state.settings?.newPerDay ?? 20} a day).`
+          : '.'),
+    ));
+  }
 
   main.appendChild(h('div', { cls: 'add-bar' },
     h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-add-card', onclick: () => openModal({ type: 'card', deckId: deck.id, editId: null }, { front: '', back: '' }) },
@@ -1703,7 +1737,7 @@ function viewStudy() {
     h('a', { cls: 'back-btn', href: '#' + (mixed ? paths.home : paths.deck(s.deckId)) },
       h('span', { html: I.left }), mixed ? 'All decks' : (deckName || 'Back')),
     h('div', { cls: 'study-header-mid' },
-      s.practice ? h('span', { cls: 'study-mode-badge', title: 'Answers don’t change your schedule' }, 'Practice') : null,
+      s.practice ? h('span', { cls: 'study-mode-badge', title: 'Answers don’t change your schedule' }, s.label || 'Practice') : null,
       s.reverse ? h('span', { cls: 'study-mode-badge' }, 'Reverse') : null,
       mixed ? h('span', { cls: 'study-mode-badge' }, 'All decks') : null,
       h('span', { cls: 'study-progress-label', 'aria-live': 'polite' }, `${remaining} left`),
@@ -1854,11 +1888,17 @@ function viewExams() {
     if (exam.location) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.pin }), h('span', {}, exam.location)));
     if (decks.length) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.book }),
       ...decks.flatMap((d, i) => [i ? ', ' : null, h('a', { href: '#' + paths.deck(d.id) }, d.name)]).filter(Boolean)));
+    const paced = decks.filter(d => d.examPace?.examId === exam.id);
+    const perDay = paced.reduce((n, d) => n + d.examPace.perDay, 0);
 
     const left = h('div', { cls: 'exam-card-left' },
       h('h3', { cls: 'exam-card-name' }, exam.name),
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
+      perDay ? h('div', { cls: 'exam-card-pace' }, paceText({ perDay, examAt: exam.examAt }) + (paced.length > 1 ? `, across ${plural(paced.length, 'deck')}` : '')) : null,
+      prepOpen(exam) && decks.some(d => d.cardCount > 0) ? h('div', {},
+        h('button', { cls: 'btn btn-ghost btn-sm', title: 'The cards you’re least likely to remember on the day, weakest first. Doesn’t change your schedule.',
+          onclick: () => A.examPrep(exam.id) }, h('span', { html: I.play }), 'Exam prep')) : null,
     );
     const countdownEl = h('div', { cls: 'exam-countdown', ...countdownAttrs(exam) },
       h('div', { cls: 'countdown-main' }, c.main),

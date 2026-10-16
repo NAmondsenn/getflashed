@@ -696,6 +696,16 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .exams-past-toggle:hover { color: var(--text); }
 .exam-card-meta-row a { color: var(--text-2); }
 .exam-card-meta-row a:hover { color: var(--text); }
+.exam-card-pace { font-size: 12.5px; color: var(--amber); }
+
+/* ── Exam pacing on the deck page ─────────────────────────────────────── */
+.pace-note {
+  display: flex; gap: 8px; align-items: flex-start; margin: -10px 0 22px; padding: 10px 14px;
+  background: var(--amber-dim); border: 1px solid rgba(214,148,58,0.25); border-radius: var(--r);
+  font-size: 13px; color: var(--text-2); line-height: 1.5;
+}
+.pace-note svg { color: var(--amber); flex-shrink: 0; margin-top: 2px; }
+.pace-note strong { color: var(--text); font-weight: 600; }
 
 /* ── Touch screens: no hover, so show actions and drop keyboard hints ─── */
 @media (hover: none) {

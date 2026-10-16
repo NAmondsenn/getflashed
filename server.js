@@ -548,8 +548,21 @@ function schedulingPrefs(userId) {
   return { params, retention: u?.desired_retention ?? Scheduler.CONFIG.defaultRetention };
 }
 
-// d is a decks row, optionally with the counts that deckSummaries() selects.
-const mapDeck = (d, newLimit = 0) => {
+// Enough new cards a day to have started every one before the deck's exam: the cards that
+// were still new at the start of today, spread over the study days left before exam day.
+function examPace(d, now, tz) {
+  if (!d.exam_at || d.exam_at <= now) return null;
+  const left = (d.new_total ?? 0) + (d.new_today ?? 0);
+  if (!left) return null;
+  const days = Math.max(1, Scheduler.studyDaysBetween(now, d.exam_at, tz));
+  return { perDay: Math.ceil(left / days), days, examId: d.exam_id, examAt: d.exam_at };
+}
+
+// d is a decks row, optionally with the counts that deckSummaries() selects. A deck with an
+// exam coming up learns at least enough new cards a day to be ready for it.
+const mapDeck = (d, limit = 0, now = null, tz = null) => {
+  const pace = now == null ? null : examPace(d, now, tz);
+  const newLimit = Math.max(limit, pace?.perDay ?? 0);
   const newCount = Math.max(0, Math.min(d.new_total ?? 0, newLimit - (d.new_today ?? 0)));
   return {
     id:            d.id,
@@ -560,10 +573,12 @@ const mapDeck = (d, newLimit = 0) => {
     examId:        d.exam_id ?? null,
     cardCount:     d.card_count ?? 0,
     newCount,                                  // new cards available to learn today
+    newLimit,                                  // today's new-card limit for this deck
     newTotal:      d.new_total ?? 0,
     learningCount: d.learning_due ?? 0,
     reviewCount:   d.review_due ?? 0,
     dueCount:      (d.learning_due ?? 0) + (d.review_due ?? 0),
+    examPace:      pace,                       // { perDay, days, examId, examAt } or null
   };
 };
 
@@ -572,19 +587,19 @@ function deckSummaries(userId, now, tz, deckId = null) {
   const params = { userId, now, dayStart: Scheduler.studyDayStart(now, tz) };
   if (deckId) params.deckId = deckId;
   const rows = db.prepare(`
-    SELECT d.*,
+    SELECT d.*, e.exam_at,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id) AS card_count,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'new') AS new_total,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state IN ('learning', 'relearning') AND c.due <= @now) AS learning_due,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'review' AND c.due <= @now) AS review_due,
       (SELECT COUNT(DISTINCT r.card_id) FROM reviews r JOIN cards c ON c.id = r.card_id
          WHERE c.deck_id = d.id AND r.kind = 'new' AND r.ts >= @dayStart) AS new_today
-    FROM decks d
+    FROM decks d LEFT JOIN exams e ON e.id = d.exam_id
     WHERE d.user_id = @userId ${deckId ? 'AND d.id = @deckId' : ''}
     ORDER BY d.created_at DESC
   `).all(params);
   const limit = newPerDay(userId);
-  return rows.map(d => mapDeck(d, limit));
+  return rows.map(d => mapDeck(d, limit, now, tz));
 }
 
 // Validate that examId (if given) belongs to this user. Returns valid id or null.
@@ -1077,6 +1092,27 @@ app.delete('/api/exams/:id', requireAuth, (req, res) => {
   const r = db.prepare('DELETE FROM exams WHERE id = ? AND user_id = ?').run(req.params.id, req.session.userId);
   if (r.changes === 0) return res.status(404).json({ error: 'Exam not found' });
   res.json({ ok: true });
+});
+
+// Exam prep: the studied cards for an exam that you're least likely to remember when it
+// starts, weakest first. Opens a week before the exam.
+const PREP_DAYS = 7;
+app.get('/api/exams/:id/prep', requireAuth, (req, res) => {
+  const userId = req.session.userId;
+  const exam = db.prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+  if (!exam) fail(404, 'Exam not found');
+  const now = Date.now();
+  if (exam.exam_at <= now) fail(409, 'This exam has already started');
+  if (exam.exam_at - now > PREP_DAYS * DAY_MS) fail(409, `Exam prep opens ${PREP_DAYS} days before the exam`);
+  const limit = Math.max(1, Math.min(LIMITS.queue, parseInt(req.query.limit, 10) || 50));
+  const rows = db.prepare(`SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE d.user_id = ? AND d.exam_id = ?`).all(userId, exam.id);
+  const studied = rows.filter(c => c.state !== 'new').map(c => {
+    const card = { ...mapCard(c), deckName: c.deck_name };
+    return { ...card, recallAtExam: Scheduler.retrievability(card, exam.exam_at) ?? 0 };
+  });
+  studied.sort((a, b) => a.recallAtExam - b.recallAtExam);
+  res.json({ exam: mapExam(exam), cards: studied.slice(0, limit), studied: studied.length, unstudied: rows.length - studied.length });
 });
 
 // ── Settings ──────────────────────────────────────────────────────────────────

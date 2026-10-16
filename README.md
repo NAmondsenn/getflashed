@@ -41,6 +41,8 @@ It edits the database directly, so it works whether or not the server is running
 - **Learning:** a new card comes back after 1 and 10 minutes before it graduates.
 - **Reviews** are scheduled with [FSRS](https://github.com/open-spaced-repetition/fsrs4anki/wiki/The-Algorithm), the algorithm Anki uses. It tracks how stable each memory is and brings a card back when your chance of remembering it falls to your **target recall** (90% by default; change it in Settings). A forgotten card relearns for 10 minutes, then starts again with a shorter interval.
 - **Personal scheduling:** after 400 reviews, Settings → *Optimise for me* fits FSRS to your own answers. It runs in the background and only keeps the result if it predicts your recall better.
+- **Exams:** link a deck to an exam and its reviews are brought forward to land no later than the day before. Its daily new-card limit also rises when needed, so every card has been started by then: at least *cards still new ÷ study days left*. The deck page shows the pace ("~12 new cards a day to be ready by Tue 3 Nov").
+- **Exam prep** opens a week before an exam (on the deck page and the Exams page): a practice session of the studied cards you're least likely to remember on the day, ranked by their predicted recall at the exam's start time.
 - A **study day** starts at 04:00 in your own time zone, so late-night sessions count towards the right day and your streak.
 - **Practice** (Practice all, Reverse, Retry missed) lets you go over cards without changing when they're due.
 - Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.
