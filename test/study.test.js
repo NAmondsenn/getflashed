@@ -185,13 +185,16 @@ describe('personal scheduling (FSRS)', () => {
 
   test('optimising fits parameters to a long history, and can be reset', async () => {
     const c = await signedIn(srv.base, visitor());
-    const deck = await deckWithCards(c, 150);
+    const deck = await deckWithCards(c, 400);
     const me = (await c('GET', '/api/auth/me')).json;
     const ids = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
-    // A synthetic learner who remembers rather better than the FSRS defaults expect.
+    // A synthetic learner whose memories last clearly longer than the FSRS defaults expect.
+    // The cards held back for testing are picked by their (random) ids, so the difference
+    // has to show on any fifth of them: with a learner only slightly unlike the defaults,
+    // even the true parameters lose to the defaults on about 1 split in 20.
     let seed = 7;
     const rand = () => ((seed = Math.imul(seed ^ (seed >>> 15), 2246822507) + 0x9e3779b9 | 0) >>> 0) / 2 ** 32;
-    const truth = S.DEFAULT_PARAMS.slice(); truth[2] = 6; truth[8] = 1.2;
+    const truth = S.DEFAULT_PARAMS.slice(); truth[2] = 8; truth[8] = 2.2; truth[10] = 1.4;
     const db = new Database(path.join(srv.dataDir, 'data.db'));
     const insert = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts) VALUES (?, ?, ?, ?, 0, 0, ?)`);
     const start = Date.now() - 400 * S.DAY;

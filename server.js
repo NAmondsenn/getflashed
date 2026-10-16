@@ -1126,7 +1126,8 @@ const optimizeLimiter = limiter(60 * 60 * 1000, 6, 'You can optimise a few times
   keyGenerator: req => 'user:' + req.session.userId,
 });
 
-// Each card's answers as { rating, days since the previous answer } (practice left out).
+// Each card's answers as { rating, days since the previous answer } (practice left out),
+// and the card ids in the same order.
 function answerHistories(userId, tz) {
   const rows = db.prepare(`SELECT card_id, rating, ts FROM reviews
     WHERE user_id = ? AND card_id IS NOT NULL AND kind != 'practice' ORDER BY card_id, ts`).all(userId);
@@ -1135,10 +1136,11 @@ function answerHistories(userId, tz) {
     if (!byCard.has(r.card_id)) byCard.set(r.card_id, []);
     byCard.get(r.card_id).push(r);
   }
-  return [...byCard.values()].map(answers => answers.map((a, i) => ({
+  const histories = [...byCard.values()].map(answers => answers.map((a, i) => ({
     rating: a.rating,
     days: i ? Scheduler.studyDaysBetween(answers[i - 1].ts, a.ts, tz) : 0,
   })));
+  return { histories, keys: [...byCard.keys()] };
 }
 
 // Recomputes every card's memory state from its history with the learner's current parameters.
@@ -1159,9 +1161,9 @@ function recomputeMemory(userId, tz) {
 app.post('/api/settings/optimize', requireAuth, optimizeLimiter, (req, res) => {
   const userId = req.session.userId;
   if (optimizeJobs.get(userId)?.status === 'running') return res.status(202).json({ status: 'running' });
-  const histories = answerHistories(userId, req.tz);
+  const { histories, keys } = answerHistories(userId, req.tz);
   const worker = new Worker(path.join(__dirname, 'lib', 'fsrs-worker.js'), {
-    workerData: { histories, options: { iterations: histories.length > 20000 ? 200 : 400 } },
+    workerData: { histories, options: { keys, iterations: histories.length > 20000 ? 200 : 400 } },
   });
   const tz = req.tz;
   optimizeJobs.set(userId, { status: 'running', startedAt: Date.now() });
