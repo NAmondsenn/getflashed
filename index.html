@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Recall — Flashcards</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #0a0a0a;
+      --surface: #141414;
+      --surface-2: #1a1a1a;
+      --surface-3: #222;
+      --border: rgba(255,255,255,0.07);
+      --border-hover: rgba(255,255,255,0.13);
+      --accent: #4a8f62;
+      --accent-hover: #5aa374;
+      --accent-dim: rgba(74,143,98,0.12);
+      --accent-glow: rgba(74,143,98,0.22);
+      --text: #f0ede8;
+      --text-2: #888;
+      --text-3: #444;
+      --red: #e05555;
+      --red-dim: rgba(224,85,85,0.12);
+      --r: 10px;
+      --r-sm: 6px;
+      --r-lg: 14px;
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ── Buttons ── */
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 8px 15px; border-radius: var(--r-sm);
+      font-family: inherit; font-size: 13.5px; font-weight: 500;
+      cursor: pointer; border: none; transition: all 0.15s ease;
+      white-space: nowrap; text-decoration: none;
+    }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); transform: translateY(-1px); box-shadow: 0 4px 18px var(--accent-glow); }
+    .btn-ghost { background: transparent; color: var(--text-2); border: 1px solid var(--border); }
+    .btn-ghost:hover { background: var(--surface-2); color: var(--text); border-color: var(--border-hover); }
+    .btn-danger { background: var(--red-dim); color: var(--red); border: 1px solid rgba(224,85,85,0.18); }
+    .btn-danger:hover { background: rgba(224,85,85,0.2); }
+    .btn-icon { padding: 7px; background: transparent; border: 1px solid var(--border); color: var(--text-2); border-radius: var(--r-sm); }
+    .btn-icon:hover { background: var(--surface-2); color: var(--text); border-color: var(--border-hover); }
+    .btn-lg { padding: 11px 22px; font-size: 14.5px; border-radius: var(--r); }
+
+    /* ── Header ── */
+    .header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 18px 32px; border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; background: rgba(10,10,10,0.88);
+      backdrop-filter: blur(14px); z-index: 10;
+    }
+    .logo { font-size: 17px; font-weight: 700; letter-spacing: -0.4px; }
+    .logo span { color: var(--accent); }
+    .header-right { display: flex; gap: 8px; align-items: center; }
+
+    /* ── Main ── */
+    .main { max-width: 960px; margin: 0 auto; padding: 40px 32px; }
+
+    /* ── Page title ── */
+    .page-title { margin-bottom: 28px; }
+    .page-title h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.5px; margin-bottom: 3px; }
+    .page-title p { color: var(--text-2); font-size: 13.5px; }
+
+    /* ── Deck grid ── */
+    .decks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
+    .deck-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--r-lg); padding: 22px; cursor: pointer;
+      transition: all 0.15s ease; position: relative; overflow: hidden;
+    }
+    .deck-card::after {
+      content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+      background: linear-gradient(90deg, var(--accent), transparent);
+      opacity: 0; transition: opacity 0.15s;
+    }
+    .deck-card:hover { border-color: var(--border-hover); transform: translateY(-2px); box-shadow: 0 8px 28px rgba(0,0,0,0.35); }
+    .deck-card:hover::after { opacity: 1; }
+    .deck-card-name { font-size: 15.5px; font-weight: 600; margin-bottom: 5px; line-height: 1.3; }
+    .deck-card-desc { font-size: 12.5px; color: var(--text-2); margin-bottom: 18px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .deck-card-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--text-3); }
+    .deck-card-count { background: var(--accent-dim); color: var(--accent); padding: 2px 9px; border-radius: 20px; font-weight: 500; font-size: 11.5px; }
+
+    /* ── Empty state ── */
+    .empty-state { text-align: center; padding: 80px 32px; }
+    .empty-state-icon { font-size: 44px; margin-bottom: 14px; opacity: 0.45; }
+    .empty-state h2 { font-size: 20px; font-weight: 600; margin-bottom: 6px; }
+    .empty-state p { color: var(--text-2); font-size: 14px; margin-bottom: 22px; }
+
+    /* ── Back btn ── */
+    .back-btn {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 13.5px;
+      color: var(--text-2); cursor: pointer; padding: 0; background: none;
+      border: none; font-family: inherit; transition: color 0.15s;
+    }
+    .back-btn:hover { color: var(--text); }
+
+    /* ── Deck view ── */
+    .deck-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 28px; flex-wrap: wrap; }
+    .deck-header-left h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.4px; margin-bottom: 4px; }
+    .deck-header-left p { color: var(--text-2); font-size: 13.5px; }
+    .deck-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+
+    .stats-bar { display: flex; gap: 28px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); margin-bottom: 22px; }
+    .stat-value { font-size: 20px; font-weight: 700; letter-spacing: -0.4px; }
+    .stat-label { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.5px; margin-top: 1px; }
+
+    /* ── Cards list ── */
+    .cards-list { display: flex; flex-direction: column; gap: 6px; }
+    .card-item {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--r); padding: 14px 18px;
+      display: flex; align-items: center; gap: 14px; transition: all 0.12s;
+    }
+    .card-item:hover { border-color: var(--border-hover); background: var(--surface-2); }
+    .card-item-number { font-size: 11.5px; color: var(--text-3); min-width: 22px; text-align: right; font-weight: 500; }
+    .card-item-content { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; min-width: 0; }
+    .card-item-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-3); margin-bottom: 3px; }
+    .card-item-text { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-item-actions { display: flex; gap: 4px; opacity: 0; transition: opacity 0.12s; }
+    .card-item:hover .card-item-actions { opacity: 1; }
+
+    /* ── Modal ── */
+    .modal-overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+      display: flex; align-items: center; justify-content: center;
+      z-index: 100; padding: 20px; backdrop-filter: blur(6px);
+    }
+    .modal { background: var(--surface-2); border: 1px solid var(--border-hover); border-radius: var(--r-lg); padding: 28px; width: 100%; max-width: 460px; }
+    .modal h2 { font-size: 18px; font-weight: 700; margin-bottom: 22px; letter-spacing: -0.3px; }
+    .form-group { margin-bottom: 14px; }
+    .form-label { display: block; font-size: 12.5px; font-weight: 500; color: var(--text-2); margin-bottom: 5px; }
+    .form-input, .form-textarea {
+      width: 100%; background: var(--surface-3); border: 1px solid var(--border);
+      border-radius: var(--r-sm); padding: 9px 13px; color: var(--text);
+      font-family: inherit; font-size: 13.5px; outline: none; transition: border-color 0.15s;
+    }
+    .form-input:focus, .form-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+    .form-textarea { resize: vertical; min-height: 78px; line-height: 1.5; }
+    .form-actions { display: flex; gap: 7px; justify-content: flex-end; margin-top: 22px; }
+
+    /* ── Study view ── */
+    .study-view { min-height: 100vh; display: flex; flex-direction: column; }
+    .study-header { display: flex; align-items: center; justify-content: space-between; padding: 18px 32px; border-bottom: 1px solid var(--border); }
+    .study-progress-label { font-size: 13.5px; color: var(--text-2); font-weight: 500; }
+    .progress-bar-container { height: 2px; background: var(--surface-3); }
+    .progress-bar-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }
+
+    .study-content { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px 32px; gap: 28px; }
+
+    .card-flip-container { perspective: 1100px; width: 100%; max-width: 580px; height: 310px; cursor: pointer; }
+    .card-flip-inner { position: relative; width: 100%; height: 100%; transform-style: preserve-3d; transition: transform 0.52s cubic-bezier(0.4,0,0.2,1); }
+    .card-flip-inner.flipped { transform: rotateY(180deg); }
+    .card-face {
+      position: absolute; inset: 0; backface-visibility: hidden;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--r-lg); display: flex; flex-direction: column;
+      align-items: center; justify-content: center; padding: 40px; text-align: center;
+    }
+    .card-face:hover { border-color: var(--border-hover); }
+    .card-face-back {
+      transform: rotateY(180deg);
+      background: var(--surface-2);
+      border-color: rgba(74,143,98,0.28);
+      box-shadow: 0 0 40px rgba(74,143,98,0.08);
+    }
+    .card-face-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-3); margin-bottom: 14px; font-weight: 500; }
+    .card-face-text { font-size: 21px; font-weight: 500; color: var(--text); line-height: 1.45; letter-spacing: -0.2px; }
+
+    .card-hint { font-size: 12.5px; color: var(--text-3); display: flex; align-items: center; gap: 5px; transition: opacity 0.2s; }
+    kbd { background: var(--surface-2); border: 1px solid var(--border-hover); border-radius: 4px; padding: 1px 6px; font-family: inherit; font-size: 11px; color: var(--text-2); }
+
+    .study-actions { display: flex; gap: 10px; transition: opacity 0.2s; }
+    .study-actions.hidden { opacity: 0; pointer-events: none; }
+
+    .btn-know { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(74,143,98,0.2); padding: 11px 30px; border-radius: var(--r); font-size: 14px; font-weight: 500; cursor: pointer; font-family: inherit; transition: all 0.15s; }
+    .btn-know:hover { background: rgba(74,143,98,0.2); transform: translateY(-1px); }
+    .btn-unknown { background: var(--red-dim); color: var(--red); border: 1px solid rgba(224,85,85,0.2); padding: 11px 30px; border-radius: var(--r); font-size: 14px; font-weight: 500; cursor: pointer; font-family: inherit; transition: all 0.15s; }
+    .btn-unknown:hover { background: rgba(224,85,85,0.2); transform: translateY(-1px); }
+
+    /* ── Results ── */
+    .results-view { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px 32px; text-align: center; }
+    .results-circle { width: 112px; height: 112px; border-radius: 50%; background: var(--accent-dim); border: 2px solid rgba(74,143,98,0.28); display: flex; flex-direction: column; align-items: center; justify-content: center; margin: 0 auto 28px; }
+    .results-percent { font-size: 30px; font-weight: 700; color: var(--accent); letter-spacing: -1px; }
+    .results-h1 { font-size: 26px; font-weight: 700; margin-bottom: 6px; letter-spacing: -0.4px; }
+    .results-sub { color: var(--text-2); font-size: 14px; margin-bottom: 36px; }
+    .results-stats { display: flex; gap: 48px; justify-content: center; margin-bottom: 36px; }
+    .result-stat-value { font-size: 34px; font-weight: 700; letter-spacing: -1px; }
+    .result-stat-label { font-size: 12.5px; color: var(--text-2); margin-top: 3px; }
+    .result-stat-value.green { color: var(--accent); }
+    .result-stat-value.red { color: var(--red); }
+    .results-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+
+    /* ── Scrollbar ── */
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 3px; }
+
+    /* ── Animations ── */
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    .fade-in { animation: fadeUp 0.18s ease; }
+
+    /* ── Responsive ── */
+    @media (max-width: 600px) {
+      .header, .study-header { padding: 14px 18px; }
+      .main { padding: 24px 18px; }
+      .card-item-content { grid-template-columns: 1fr; }
+      .card-flip-container { height: 260px; }
+      .card-face-text { font-size: 17px; }
+      .study-content { padding: 24px 18px; }
+      .results-stats { gap: 28px; }
+    }
+  </style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+  // ── State ──────────────────────────────────────────────────────────────────
+  let state = {
+    view: 'home',
+    decks: [],
+    activeDeckId: null,
+    modal: null,
+    study: null,
+  };
+
+  // ── Utils ──────────────────────────────────────────────────────────────────
+  const uid = () => Math.random().toString(36).slice(2, 10);
+  const now = () => Date.now();
+  const shuffle = arr => { const a = [...arr]; for (let i = a.length-1; i>0; i--) { const j = Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; };
+  const fmtDate = ts => {
+    if (!ts) return 'Never';
+    const d = now() - ts;
+    if (d < 60000) return 'Just now';
+    if (d < 3600000) return `${Math.floor(d/60000)}m ago`;
+    if (d < 86400000) return `${Math.floor(d/3600000)}h ago`;
+    if (d < 604800000) return `${Math.floor(d/86400000)}d ago`;
+    return new Date(ts).toLocaleDateString();
+  };
+
+  // ── Persistence ────────────────────────────────────────────────────────────
+  const save = () => localStorage.setItem('recall_v1', JSON.stringify(state.decks));
+  const load = () => { try { const d = localStorage.getItem('recall_v1'); if (d) state.decks = JSON.parse(d); } catch {} };
+
+  // ── Icons ──────────────────────────────────────────────────────────────────
+  const I = {
+    plus:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+    left:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
+    edit:     `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
+    trash:    `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
+    download: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
+    upload:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
+    play:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
+    shuffle:  `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`,
+    repeat:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
+  };
+
+  // ── Element builder ────────────────────────────────────────────────────────
+  const h = (tag, attrs = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null) continue;
+      if (k === 'cls') e.className = v;
+      else if (k === 'html') e.innerHTML = v;
+      else if (k === 'value') e.value = v;
+      else if (k === 'style') e.style.cssText = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v);
+    }
+    for (const kid of kids) {
+      if (kid == null || kid === false) continue;
+      e.appendChild(typeof kid === 'string' ? document.createTextNode(kid) : kid);
+    }
+    return e;
+  };
+
+  // ── Download / Import ──────────────────────────────────────────────────────
+  const downloadDeck = deck => {
+    const blob = new Blob([JSON.stringify({ name: deck.name, description: deck.description, cards: deck.cards.map(c => ({ front: c.front, back: c.back })) }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = deck.name.toLowerCase().replace(/\s+/g, '-') + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+
+  const importDeck = file => new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = e => {
+      try {
+        const d = JSON.parse(e.target.result);
+        if (!d.name || !Array.isArray(d.cards)) throw new Error();
+        res({ id: uid(), name: d.name, description: d.description || '', createdAt: now(), lastStudied: null, cards: d.cards.map(c => ({ id: uid(), front: String(c.front||''), back: String(c.back||''), createdAt: now() })) });
+      } catch { rej(new Error('Invalid file')); }
+    };
+    r.readAsText(file);
+  });
+
+  // ── Actions ────────────────────────────────────────────────────────────────
+  const A = {
+    createDeck(name, desc) {
+      state.decks.unshift({ id: uid(), name, description: desc, createdAt: now(), lastStudied: null, cards: [] });
+      save(); state.modal = null; render();
+    },
+    updateDeck(id, name, desc) {
+      const d = state.decks.find(x => x.id === id);
+      if (d) { d.name = name; d.description = desc; }
+      save(); state.modal = null; render();
+    },
+    deleteDeck(id) {
+      if (!confirm('Delete this deck? This cannot be undone.')) return;
+      state.decks = state.decks.filter(d => d.id !== id);
+      if (state.activeDeckId === id) { state.activeDeckId = null; state.view = 'home'; }
+      save(); render();
+    },
+    createCard(deckId, front, back) {
+      const d = state.decks.find(x => x.id === deckId);
+      if (d) d.cards.push({ id: uid(), front, back, createdAt: now() });
+      save();
+    },
+    updateCard(deckId, cardId, front, back) {
+      const d = state.decks.find(x => x.id === deckId);
+      const c = d?.cards.find(x => x.id === cardId);
+      if (c) { c.front = front; c.back = back; }
+      save(); state.modal = null; render();
+    },
+    deleteCard(deckId, cardId) {
+      const d = state.decks.find(x => x.id === deckId);
+      if (d) d.cards = d.cards.filter(c => c.id !== cardId);
+      save(); render();
+    },
+    startStudy(deckId, onlyUnknown = false) {
+      const deck = state.decks.find(x => x.id === deckId);
+      if (!deck) return;
+      let cards = deck.cards;
+      if (onlyUnknown && state.study?.unknown?.size > 0) {
+        const ids = new Set(state.study.unknown);
+        cards = deck.cards.filter(c => ids.has(c.id));
+      }
+      if (cards.length === 0) return;
+      deck.lastStudied = now();
+      save();
+      state.study = { deckId, cards: shuffle(cards), currentIndex: 0, isFlipped: false, known: new Set(), unknown: new Set() };
+      state.view = 'study';
+      render();
+    },
+    flipCard() {
+      if (!state.study) return;
+      state.study.isFlipped = !state.study.isFlipped;
+      const inner = document.querySelector('.card-flip-inner');
+      const acts  = document.querySelector('.study-actions');
+      const hint  = document.querySelector('.card-hint');
+      if (inner) inner.classList.toggle('flipped', state.study.isFlipped);
+      if (acts)  acts.classList.toggle('hidden', !state.study.isFlipped);
+      if (hint)  hint.style.opacity = state.study.isFlipped ? '0' : '1';
+    },
+    rateCard(knew) {
+      if (!state.study || !state.study.isFlipped) return;
+      const card = state.study.cards[state.study.currentIndex];
+      if (knew) { state.study.known.add(card.id); state.study.unknown.delete(card.id); }
+      else { state.study.unknown.add(card.id); state.study.known.delete(card.id); }
+      const next = state.study.currentIndex + 1;
+      if (next >= state.study.cards.length) { state.view = 'results'; render(); }
+      else { state.study.currentIndex = next; state.study.isFlipped = false; render(); }
+    },
+  };
+
+  // ── Views ──────────────────────────────────────────────────────────────────
+  function viewHome() {
+    const wrap = h('div', { cls: 'fade-in' });
+
+    // Header
+    const fileInput = h('input', { type: 'file', accept: '.json', style: 'display:none' });
+    fileInput.addEventListener('change', async e => {
+      const file = e.target.files?.[0]; if (!file) return;
+      try { const deck = await importDeck(file); state.decks.unshift(deck); save(); render(); }
+      catch { alert('Could not import — check the file format.'); }
+      fileInput.value = '';
+    });
+    const importLbl = h('label', { cls: 'btn btn-ghost', style: 'cursor:pointer' },
+      h('span', { html: I.upload }), 'Import', fileInput);
+
+    wrap.appendChild(h('header', { cls: 'header' },
+      h('div', { cls: 'logo' }, 'Re', h('span', {}, 'call')),
+      h('div', { cls: 'header-right' },
+        importLbl,
+        h('button', { cls: 'btn btn-primary', onclick: () => { state.modal = { type: 'deck', editId: null }; render(); } },
+          h('span', { html: I.plus }), 'New Deck')
+      )
+    ));
+
+    const main = h('div', { cls: 'main' });
+
+    if (state.decks.length === 0) {
+      main.appendChild(h('div', { cls: 'empty-state' },
+        h('div', { cls: 'empty-state-icon' }, '🃏'),
+        h('h2', {}, 'No decks yet'),
+        h('p', {}, 'Create a deck to start studying'),
+        h('button', { cls: 'btn btn-primary btn-lg', onclick: () => { state.modal = { type: 'deck', editId: null }; render(); } },
+          h('span', { html: I.plus }), 'Create a deck')
+      ));
+    } else {
+      main.appendChild(h('div', { cls: 'page-title' },
+        h('h1', {}, 'Your Decks'),
+        h('p', {}, `${state.decks.length} deck${state.decks.length !== 1 ? 's' : ''}`)
+      ));
+      const grid = h('div', { cls: 'decks-grid' });
+      for (const deck of state.decks) {
+        grid.appendChild(h('div', { cls: 'deck-card', onclick: () => { state.activeDeckId = deck.id; state.view = 'deck'; render(); } },
+          h('div', { cls: 'deck-card-name' }, deck.name),
+          deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
+          h('div', { cls: 'deck-card-meta' },
+            h('span', { cls: 'deck-card-count' }, `${deck.cards.length} card${deck.cards.length !== 1 ? 's' : ''}`),
+            h('span', {}, deck.lastStudied ? fmtDate(deck.lastStudied) : 'Not studied yet')
+          )
+        ));
+      }
+      main.appendChild(grid);
+    }
+
+    wrap.appendChild(main);
+    return wrap;
+  }
+
+  function viewDeck() {
+    const deck = state.decks.find(d => d.id === state.activeDeckId);
+    if (!deck) { state.view = 'home'; return viewHome(); }
+
+    const wrap = h('div', { cls: 'fade-in' });
+
+    wrap.appendChild(h('header', { cls: 'header' },
+      h('div', { cls: 'logo' }, 'Re', h('span', {}, 'call')),
+      h('button', { cls: 'back-btn', onclick: () => { state.view = 'home'; render(); } },
+        h('span', { html: I.left }), 'All Decks')
+    ));
+
+    const main = h('div', { cls: 'main' });
+
+    main.appendChild(h('div', { cls: 'deck-header' },
+      h('div', { cls: 'deck-header-left' },
+        h('h1', {}, deck.name),
+        deck.description ? h('p', {}, deck.description) : null
+      ),
+      h('div', { cls: 'deck-actions' },
+        deck.cards.length > 0 ? h('button', { cls: 'btn btn-primary', onclick: () => A.startStudy(deck.id) }, h('span', { html: I.play }), 'Study') : null,
+        h('button', { cls: 'btn btn-ghost', onclick: () => downloadDeck(deck) }, h('span', { html: I.download }), 'Download'),
+        h('button', { cls: 'btn btn-ghost', onclick: () => { state.modal = { type: 'deck', editId: deck.id }; render(); } }, h('span', { html: I.edit }), 'Edit'),
+        h('button', { cls: 'btn btn-danger', onclick: () => A.deleteDeck(deck.id) }, h('span', { html: I.trash }), 'Delete')
+      )
+    ));
+
+    main.appendChild(h('div', { cls: 'stats-bar' },
+      h('div', {},
+        h('div', { cls: 'stat-value' }, String(deck.cards.length)),
+        h('div', { cls: 'stat-label' }, 'Cards')
+      ),
+      h('div', {},
+        h('div', { cls: 'stat-value' }, deck.lastStudied ? fmtDate(deck.lastStudied) : '—'),
+        h('div', { cls: 'stat-label' }, 'Last Studied')
+      )
+    ));
+
+    main.appendChild(h('button', {
+      cls: 'btn btn-ghost', style: 'margin-bottom:12px',
+      onclick: () => { state.modal = { type: 'card', deckId: deck.id, editId: null }; render(); }
+    }, h('span', { html: I.plus }), 'Add Card'));
+
+    const list = h('div', { cls: 'cards-list' });
+    if (deck.cards.length === 0) {
+      list.appendChild(h('div', { style: 'text-align:center;padding:44px;color:var(--text-3);font-size:13.5px;border:1px dashed var(--border);border-radius:var(--r)' },
+        'No cards yet — add your first card above'));
+    } else {
+      deck.cards.forEach((card, i) => {
+        list.appendChild(h('div', { cls: 'card-item' },
+          h('div', { cls: 'card-item-number' }, String(i + 1)),
+          h('div', { cls: 'card-item-content' },
+            h('div', {},
+              h('div', { cls: 'card-item-label' }, 'Front'),
+              h('div', { cls: 'card-item-text' }, card.front)
+            ),
+            h('div', {},
+              h('div', { cls: 'card-item-label' }, 'Back'),
+              h('div', { cls: 'card-item-text' }, card.back)
+            )
+          ),
+          h('div', { cls: 'card-item-actions' },
+            h('button', { cls: 'btn btn-icon', title: 'Edit', onclick: e => { e.stopPropagation(); state.modal = { type: 'card', deckId: deck.id, editId: card.id }; render(); } }, h('span', { html: I.edit })),
+            h('button', { cls: 'btn btn-icon', title: 'Delete', onclick: e => { e.stopPropagation(); if (confirm('Delete this card?')) A.deleteCard(deck.id, card.id); } }, h('span', { html: I.trash }))
+          )
+        ));
+      });
+    }
+    main.appendChild(list);
+    wrap.appendChild(main);
+    return wrap;
+  }
+
+  function viewStudy() {
+    if (!state.study) { state.view = 'home'; return viewHome(); }
+    const { cards, currentIndex, isFlipped, deckId } = state.study;
+    const deck = state.decks.find(d => d.id === deckId);
+    const card = cards[currentIndex];
+    const pct = (currentIndex / cards.length) * 100;
+
+    const wrap = h('div', { cls: 'study-view fade-in' });
+
+    wrap.appendChild(h('div', { cls: 'study-header' },
+      h('button', { cls: 'back-btn', onclick: () => { state.view = 'deck'; render(); } },
+        h('span', { html: I.left }), deck?.name || 'Back'),
+      h('span', { cls: 'study-progress-label' }, `${currentIndex + 1} / ${cards.length}`)
+    ));
+    wrap.appendChild(h('div', { cls: 'progress-bar-container' },
+      h('div', { cls: 'progress-bar-fill', style: `width:${pct}%` })
+    ));
+
+    const flipInner = h('div', { cls: `card-flip-inner${isFlipped ? ' flipped' : ''}` },
+      h('div', { cls: 'card-face' },
+        h('div', { cls: 'card-face-label' }, 'Front'),
+        h('div', { cls: 'card-face-text' }, card.front)
+      ),
+      h('div', { cls: 'card-face card-face-back' },
+        h('div', { cls: 'card-face-label' }, 'Back'),
+        h('div', { cls: 'card-face-text' }, card.back)
+      )
+    );
+    const flipWrap = h('div', { cls: 'card-flip-container', onclick: () => A.flipCard() }, flipInner);
+
+    const hint = h('div', { cls: 'card-hint', style: isFlipped ? 'opacity:0' : '' },
+      'Click card or press', h('kbd', {}, 'Space'), 'to reveal');
+
+    const acts = h('div', { cls: `study-actions${isFlipped ? '' : ' hidden'}` },
+      h('button', { cls: 'btn-unknown', onclick: () => A.rateCard(false) }, '✗  Keep studying'),
+      h('button', { cls: 'btn-know', onclick: () => A.rateCard(true) }, '✓  Got it')
+    );
+
+    wrap.appendChild(h('div', { cls: 'study-content' }, flipWrap, hint, acts));
+    return wrap;
+  }
+
+  function viewResults() {
+    if (!state.study) { state.view = 'home'; return viewHome(); }
+    const { known, unknown, deckId, cards } = state.study;
+    const total = cards.length;
+    const knownN = known.size;
+    const unknownN = unknown.size;
+    const pct = Math.round((knownN / total) * 100);
+    const title = pct === 100 ? 'Perfect! 🎉' : pct >= 70 ? 'Great work!' : pct >= 40 ? 'Keep going!' : 'Keep practicing!';
+
+    const acts = h('div', { cls: 'results-actions' });
+    if (unknownN > 0) acts.appendChild(h('button', { cls: 'btn btn-primary btn-lg', onclick: () => A.startStudy(deckId, true) }, h('span', { html: I.shuffle }), `Retry ${unknownN} missed`));
+    acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => A.startStudy(deckId) }, h('span', { html: I.repeat }), 'Study all again'));
+    acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => { state.view = 'deck'; render(); } }, h('span', { html: I.left }), 'Back to deck'));
+
+    return h('div', { cls: 'results-view fade-in' },
+      h('div', { cls: 'results-circle' }, h('div', { cls: 'results-percent' }, `${pct}%`)),
+      h('h1', { cls: 'results-h1' }, title),
+      h('p', { cls: 'results-sub' }, `You studied ${total} card${total !== 1 ? 's' : ''}`),
+      h('div', { cls: 'results-stats' },
+        h('div', {},
+          h('div', { cls: 'result-stat-value green' }, String(knownN)),
+          h('div', { cls: 'result-stat-label' }, 'Got it')
+        ),
+        h('div', {},
+          h('div', { cls: 'result-stat-value red' }, String(unknownN)),
+          h('div', { cls: 'result-stat-label' }, 'Keep studying')
+        )
+      ),
+      acts
+    );
+  }
+
+  function viewModal() {
+    const modal = state.modal;
+    if (!modal) return null;
+
+    const close = () => { state.modal = null; render(); };
+    const overlay = h('div', { cls: 'modal-overlay', onclick: e => { if (e.target === overlay) close(); } });
+    const box = h('div', { cls: 'modal' });
+
+    if (modal.type === 'deck') {
+      const existing = modal.editId ? state.decks.find(d => d.id === modal.editId) : null;
+      const nameIn = h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Biology Chapter 4' });
+      const descIn = h('textarea', { cls: 'form-textarea', placeholder: 'Optional description' });
+      if (existing) { nameIn.value = existing.name; descIn.value = existing.description || ''; }
+
+      const submit = () => {
+        const name = nameIn.value.trim();
+        if (!name) { nameIn.focus(); return; }
+        if (existing) A.updateDeck(existing.id, name, descIn.value.trim());
+        else A.createDeck(name, descIn.value.trim());
+      };
+
+      nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+
+      box.appendChild(h('h2', {}, existing ? 'Edit Deck' : 'New Deck'));
+      box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Name'), nameIn));
+      box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Description'), descIn));
+      box.appendChild(h('div', { cls: 'form-actions' },
+        h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel'),
+        h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Create Deck')
+      ));
+      setTimeout(() => nameIn.focus(), 40);
+
+    } else if (modal.type === 'card') {
+      const existing = modal.editId ? state.decks.find(d => d.id === modal.deckId)?.cards.find(c => c.id === modal.editId) : null;
+      const frontIn = h('textarea', { cls: 'form-textarea', placeholder: 'Question, term, or concept...' });
+      const backIn  = h('textarea', { cls: 'form-textarea', placeholder: 'Answer or definition...' });
+      if (existing) { frontIn.value = existing.front; backIn.value = existing.back; }
+
+      const submit = (keepOpen = false) => {
+        const front = frontIn.value.trim(), back = backIn.value.trim();
+        if (!front) { frontIn.focus(); return; }
+        if (!back)  { backIn.focus();  return; }
+        if (existing) { A.updateCard(modal.deckId, existing.id, front, back); return; }
+        A.createCard(modal.deckId, front, back);
+        if (keepOpen) { frontIn.value = ''; backIn.value = ''; frontIn.focus(); return; }
+        state.modal = null; render();
+      };
+
+      box.appendChild(h('h2', {}, existing ? 'Edit Card' : 'New Card'));
+      box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Front'), frontIn));
+      box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Back'), backIn));
+
+      const formActs = h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel'));
+      if (!existing) formActs.appendChild(h('button', { cls: 'btn btn-ghost', onclick: () => submit(true) }, 'Add & Continue'));
+      formActs.appendChild(h('button', { cls: 'btn btn-primary', onclick: () => submit(false) }, existing ? 'Save' : 'Add Card'));
+      box.appendChild(formActs);
+      setTimeout(() => frontIn.focus(), 40);
+    }
+
+    overlay.appendChild(box);
+    return overlay;
+  }
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+  function render() {
+    const app = document.getElementById('app');
+    app.innerHTML = '';
+    const views = { home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults };
+    app.appendChild((views[state.view] || viewHome)());
+    const modal = viewModal();
+    if (modal) app.appendChild(modal);
+  }
+
+  // ── Keyboard ───────────────────────────────────────────────────────────────
+  document.addEventListener('keydown', e => {
+    if (state.modal) { if (e.key === 'Escape') { state.modal = null; render(); } return; }
+    if (state.view === 'study' && state.study) {
+      if ((e.key === ' ' || e.key === 'Enter') && !state.study.isFlipped) { e.preventDefault(); A.flipCard(); }
+      else if (state.study.isFlipped) {
+        if (e.key === 'ArrowRight' || e.key === '1') A.rateCard(true);
+        if (e.key === 'ArrowLeft'  || e.key === '2') A.rateCard(false);
+      }
+    }
+  });
+
+  // ── Boot ───────────────────────────────────────────────────────────────────
+  load();
+  render();
+</script>
+</body>
+</html>
