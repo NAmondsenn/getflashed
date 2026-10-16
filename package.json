@@ -9,12 +9,12 @@
   "scripts": {
     "setup": "node scripts/setup.js",
     "start": "node server.js",
+    "backup": "node scripts/backup.js",
     "test": "node --test"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^13.0.3",
-    "better-sqlite3-session-store": "^0.1.0",
     "dompurify": "^3.4.17",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.1",

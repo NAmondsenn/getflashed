@@ -1,0 +1,363 @@
+// Studying, stats and data-integrity behaviour, against a real server.
+const { test, describe, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const Database = require('better-sqlite3');
+const bcrypt = require('bcryptjs');
+const S = require('../public/scheduler.js');
+const { startServer, client, signedIn, startMockProvider, tempDir, rnd } = require('./helpers');
+
+const TZ = 'Europe/London';
+let ipCounter = 0;
+// A distinct visitor address per client keeps the per-IP rate limits out of the way.
+const visitor = (tz = TZ) => ({ 'cf-connecting-ip': `203.0.113.${++ipCounter}`, 'x-timezone': tz });
+const cid = () => crypto.randomBytes(12).toString('hex');
+
+async function deckWithCards(c, n, name = 'Deck') {
+  const deck = (await c('POST', '/api/decks', { name })).json;
+  const cards = Array.from({ length: n }, (_, i) => ({ front: `q${i}`, back: `a${i}` }));
+  if (n) await c('POST', `/api/decks/${deck.id}/cards/bulk`, { cards });
+  return deck;
+}
+const answer = (c, cardId, rating, extra = {}) =>
+  c('POST', `/api/cards/${cardId}/review`, { rating, clientId: cid(), ...extra });
+
+describe('studying', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  test('new cards are not counted as due, and the daily new-card limit applies', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = await deckWithCards(c, 30);
+    const stats = (await c('GET', '/api/stats')).json;
+    assert.equal(stats.dueNow, 0);
+    assert.equal(stats.newToday, 20);
+    assert.equal(stats.newCards, 30);
+
+    assert.equal((await c('PUT', '/api/settings', { newPerDay: 5 })).status, 200);
+    const queue = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.equal(queue.cards.length, 5);
+    assert.deepEqual(queue.counts, { learning: 0, review: 0, new: 5 });
+
+    await answer(c, queue.cards[0].id, 3);   // now in learning, back in 10 minutes
+    const after = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.deepEqual(after.counts, { learning: 1, review: 0, new: 4 });
+    assert.equal((await c('PUT', '/api/settings', { newPerDay: -1 })).status, 400);
+  });
+
+  test('answers move a card through learning into review, due at 04:00 local time', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await deckWithCards(c, 1);
+    const [card] = (await c('GET', '/api/study')).json.cards;
+    const first = (await answer(c, card.id, 3)).json.card;
+    assert.equal(first.state, 'learning');
+    const second = (await answer(c, card.id, 3)).json.card;
+    assert.equal(second.state, 'review');
+    assert.equal(second.interval, 1);
+    assert.equal(new Date(second.due).toLocaleTimeString('en-GB', { timeZone: TZ }), '04:00:00');
+  });
+
+  test('practice answers are logged but leave the schedule alone', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await deckWithCards(c, 1);
+    const [card] = (await c('GET', '/api/study')).json.cards;
+    const r = (await answer(c, card.id, 1, { practice: true })).json.card;
+    assert.equal(r.state, 'new');
+    assert.equal(r.reviews, 0);
+    assert.equal((await c('GET', '/api/stats')).json.reviewsToday, 1);
+  });
+
+  test('retrying an answer with the same client id applies it only once', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await deckWithCards(c, 1);
+    const [card] = (await c('GET', '/api/study')).json.cards;
+    const clientId = cid();
+    const one = await c('POST', `/api/cards/${card.id}/review`, { rating: 3, clientId });
+    const two = await c('POST', `/api/cards/${card.id}/review`, { rating: 3, clientId });
+    assert.equal(two.json.duplicate, true);
+    assert.deepEqual(two.json.card, one.json.card);
+    assert.equal((await c('GET', '/api/stats')).json.totalReviews, 1);
+  });
+
+  test('undo restores the card exactly; only the latest answer can be undone', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await deckWithCards(c, 1);
+    const [card] = (await c('GET', '/api/study')).json.cards;
+    const firstId = cid(), secondId = cid();
+    await c('POST', `/api/cards/${card.id}/review`, { rating: 3, clientId: firstId });
+    await c('POST', `/api/cards/${card.id}/review`, { rating: 4, clientId: secondId });
+    assert.equal((await c('POST', `/api/reviews/${firstId}/undo`)).status, 409);
+    await c('POST', `/api/reviews/${secondId}/undo`);
+    const restored = (await c('POST', `/api/reviews/${firstId}/undo`)).json.card;
+    for (const key of ['state', 'step', 'ease', 'interval', 'due', 'reviews', 'lapses', 'lastReview']) {
+      assert.deepEqual(restored[key], card[key], key);
+    }
+    assert.equal((await c('GET', '/api/stats')).json.totalReviews, 0);
+  });
+
+  test('"Study" with nothing due returns an empty queue and when the next review is', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = await deckWithCards(c, 1);
+    const [card] = (await c('GET', '/api/study')).json.cards;
+    await answer(c, card.id, 4);   // Easy: review in 4 days
+    const queue = (await c('GET', `/api/decks/${deck.id}/study`)).json;
+    assert.equal(queue.cards.length, 0);
+    assert.ok(queue.nextDue > Date.now() + 3 * S.DAY);
+  });
+
+  test('streak and "today" follow the learner\'s time zone', async () => {
+    const tz = 'Australia/Sydney';
+    const c = await signedIn(srv.base, visitor(tz));
+    const me = (await c('GET', '/api/auth/me')).json;
+    const db = new Database(path.join(srv.dataDir, 'data.db'));
+    const insert = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts)
+      VALUES (NULL, ?, 3, 'review', 1, 2, ?)`);
+    const now = Date.now();
+    insert.run(me.id, now - 1000);                                  // today
+    insert.run(me.id, S.addStudyDays(now, -1, tz) + 60 * 1000);     // 04:01 yesterday
+    insert.run(me.id, S.addStudyDays(now, -2, tz) + 60 * 1000);     // 04:01 the day before
+    insert.run(me.id, S.addStudyDays(now, -4, tz) + 60 * 1000);     // a gap, then older
+    db.close();
+    const stats = (await c('GET', '/api/stats')).json;
+    assert.equal(stats.streak, 3);
+    assert.equal(stats.reviewsToday, 1);
+    assert.equal(stats.sparkline.length, 14);
+    assert.equal(stats.sparkline.reduce((a, b) => a + b, 0), 4);
+  });
+
+  test('one accuracy rule: answers not marked Again', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await deckWithCards(c, 4);
+    const cards = (await c('GET', '/api/study')).json.cards;
+    for (const [i, rating] of [1, 2, 3, 4].entries()) await answer(c, cards[i].id, rating);
+    assert.equal((await c('GET', '/api/stats')).json.accuracy, 75);
+  });
+});
+
+describe('data integrity', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  test('deleting cards keeps the study history', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = await deckWithCards(c, 2);
+    const cards = (await c('GET', '/api/study')).json.cards;
+    await answer(c, cards[0].id, 3);
+    await answer(c, cards[1].id, 3);
+    await c('DELETE', `/api/decks/${deck.id}/cards/${cards[0].id}`);
+    await c('DELETE', `/api/decks/${deck.id}`);
+    assert.equal((await c('GET', '/api/stats')).json.totalReviews, 2);
+  });
+
+  test('card order stays stable after studying', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = await deckWithCards(c, 8);
+    const before = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
+    for (const [i, r] of [[0, 4], [3, 1], [5, 2]]) await answer(c, before[i], r);
+    const after = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
+    assert.deepEqual(after, before);
+  });
+
+  test('import is all or nothing', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const bad = await c('POST', '/api/decks/import', { name: 'Bad', cards: [{ front: 'ok', back: 'ok' }, { front: 5, back: 'x' }] });
+    assert.equal(bad.status, 400);
+    assert.equal((await c('GET', '/api/decks')).json.length, 0);
+    const good = await c('POST', '/api/decks/import', { name: 'Good', cards: [{ front: 'a', back: 'b' }, { front: '', back: 'skipped' }] });
+    assert.equal(good.status, 200);
+    assert.equal(good.json.created, 1);
+    assert.equal(good.json.deck.cardCount, 1);
+  });
+
+  test('search: wildcards are literal; case and accents are ignored', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'Food' })).json;
+    await c('POST', `/api/decks/${deck.id}/cards/bulk`, { cards: [
+      { front: 'Crème brûlée', back: 'dessert' }, { front: '100% juice', back: 'drink' }, { front: 'plain', back: 'water' },
+    ] });
+    const find = async q => (await c('GET', '/api/search?q=' + encodeURIComponent(q))).json.cards.map(x => x.front);
+    assert.deepEqual(await find('CREME BRULEE'), ['Crème brûlée']);
+    assert.deepEqual(await find('%'), ['100% juice']);
+    assert.deepEqual(await find('_'), []);
+  });
+
+  test('deleting an exam unlinks its decks', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const exam = (await c('POST', '/api/exams', { name: 'Final', examAt: Date.now() + S.DAY })).json;
+    const deck = (await c('POST', '/api/decks', { name: 'Linked', examId: exam.id })).json;
+    assert.equal(deck.examId, exam.id);
+    await c('DELETE', `/api/exams/${exam.id}`);
+    assert.equal((await c('GET', '/api/decks')).json[0].examId, null);
+  });
+
+  test('bulk move, reset and delete only touch your own cards', async () => {
+    const a = await signedIn(srv.base, visitor());
+    const b = await signedIn(srv.base, visitor());
+    const deckA = await deckWithCards(a, 3, 'A');
+    const otherA = (await a('POST', '/api/decks', { name: 'A2' })).json;
+    const deckB = await deckWithCards(b, 1, 'B');
+    const idsA = (await a('GET', `/api/decks/${deckA.id}/cards`)).json.map(x => x.id);
+    const [idB] = (await b('GET', `/api/decks/${deckB.id}/cards`)).json.map(x => x.id);
+
+    await answer(a, idsA[0], 4);
+    assert.equal((await a('POST', '/api/cards/reset', { ids: [idsA[0], idB] })).json.reset, 1);
+    assert.equal((await a('GET', `/api/decks/${deckA.id}/cards`)).json[0].state, 'new');
+    assert.equal((await a('POST', '/api/cards/move', { ids: [idsA[1], idB], deckId: otherA.id })).json.moved, 1);
+    assert.equal((await a('POST', '/api/cards/move', { ids: [idsA[1]], deckId: deckB.id })).status, 404);
+    assert.equal((await a('POST', '/api/cards/delete', { ids: [idsA[2], idB] })).json.deleted, 1);
+    assert.equal((await b('GET', `/api/decks/${deckB.id}/cards`)).json.length, 1);
+  });
+});
+
+describe('account', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  test('changing the password signs out other sessions', async () => {
+    const a = await signedIn(srv.base, visitor());
+    const other = client(srv.base, visitor());
+    assert.equal((await other('POST', '/api/auth/login', a.creds)).status, 200);
+    const newPassword = rnd() + rnd();
+    assert.equal((await a('POST', '/api/account/password', { currentPassword: 'wrong-password', newPassword })).status, 400);
+    assert.equal((await a('POST', '/api/account/password', { currentPassword: a.creds.password, newPassword: 'short' })).status, 400);
+    assert.equal((await a('POST', '/api/account/password', { currentPassword: a.creds.password, newPassword })).status, 200);
+    assert.equal((await a('GET', '/api/auth/me')).status, 200);
+    assert.equal((await other('GET', '/api/auth/me')).status, 401);
+    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', a.creds)).status, 401);
+    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', { ...a.creds, password: newPassword })).status, 200);
+  });
+
+  test('"sign out other devices"', async () => {
+    const a = await signedIn(srv.base, visitor());
+    const other = client(srv.base, visitor());
+    await other('POST', '/api/auth/login', a.creds);
+    assert.equal((await a('POST', '/api/account/sign-out-others')).json.signedOut, 1);
+    assert.equal((await other('GET', '/api/auth/me')).status, 401);
+    assert.equal((await a('GET', '/api/auth/me')).status, 200);
+  });
+
+  test('deleting the account removes it and everything in it', async () => {
+    const a = await signedIn(srv.base, visitor());
+    await deckWithCards(a, 3);
+    assert.equal((await a('DELETE', '/api/account', { password: 'wrong-password' })).status, 400);
+    assert.equal((await a('DELETE', '/api/account', { password: a.creds.password })).status, 200);
+    assert.equal((await a('GET', '/api/auth/me')).status, 401);
+    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', a.creds)).status, 401);
+    const db = new Database(path.join(srv.dataDir, 'data.db'), { readonly: true });
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM users WHERE username = ?').get(a.creds.username).n, 0);
+    db.close();
+  });
+});
+
+describe('AI provider', () => {
+  let srv, mock;
+  before(async () => {
+    mock = await startMockProvider();
+    srv = await startServer({ ALLOW_SIGNUP: 'true', ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url });
+  });
+  after(async () => { await srv.stop(); await mock.close(); });
+
+  test('keys are checked with the provider before saving', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const bad = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-bad-key', provider: 'anthropic' });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /didn't accept/);
+    assert.equal((await c('GET', '/api/settings')).json.hasKey, false);
+    const good = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
+    assert.equal(good.status, 200);
+    assert.equal(good.json.warning, undefined);
+  });
+
+  test('generation works end to end', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
+    const deck = (await c('POST', '/api/decks', { name: 'Cells' })).json;
+    const r = await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'notes', input: 'Mitochondria make ATP.', count: 2 });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.cards.length, 2);
+  });
+
+  test('an unreachable provider still lets you save, with a warning', async () => {
+    const offline = await startServer({ ALLOW_SIGNUP: 'true' });   // providers point at a closed port
+    try {
+      const c = await signedIn(offline.base, visitor());
+      const r = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-whatever', provider: 'anthropic' });
+      assert.equal(r.status, 200);
+      assert.match(r.json.warning, /Couldn't confirm/);
+    } finally { await offline.stop(); }
+  });
+});
+
+describe('upgrading an old database', () => {
+  test('migrates the May 2026 schema, keeping everything and backing it up first', async () => {
+    const dir = tempDir();
+    const old = new Database(path.join(dir, 'data.db'));
+    old.pragma('journal_mode = WAL');
+    old.exec(`
+      CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL, api_key_enc TEXT, api_provider TEXT NOT NULL DEFAULT 'anthropic');
+      CREATE TABLE decks (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL, last_studied INTEGER, exam_id TEXT, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
+      CREATE TABLE cards (id TEXT PRIMARY KEY, deck_id TEXT NOT NULL, front TEXT NOT NULL, back TEXT NOT NULL, created_at INTEGER NOT NULL,
+        ease REAL NOT NULL DEFAULT 2.5, interval INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0, reviews INTEGER NOT NULL DEFAULT 0,
+        lapses INTEGER NOT NULL DEFAULT 0, last_review INTEGER, FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE);
+      CREATE TABLE exams (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '', exam_at INTEGER NOT NULL, duration_min INTEGER, created_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
+      CREATE TABLE reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT NOT NULL, user_id INTEGER NOT NULL, rating INTEGER NOT NULL,
+        prev_interval INTEGER NOT NULL, new_interval INTEGER NOT NULL, ts INTEGER NOT NULL,
+        FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
+      CREATE TABLE sessions (sid TEXT NOT NULL PRIMARY KEY, sess JSON NOT NULL, expire TEXT NOT NULL);
+    `);
+    const t = Date.now() - 5 * S.DAY;
+    old.prepare("INSERT INTO config VALUES ('session_secret', 'x'), ('enc_key', 'y')").run();
+    old.prepare('INSERT INTO users (id, username, password_hash, created_at, api_key_enc) VALUES (1, ?, ?, ?, ?)')
+      .run('Owner', bcrypt.hashSync('old-password-123', 10), t, 'secret');
+    old.prepare("INSERT INTO exams VALUES ('e1', 1, 'Midterm', '', '', ?, 90, ?)").run(t + 30 * S.DAY, t);
+    old.prepare("INSERT INTO decks VALUES ('d1', 1, 'Bio', '', ?, ?, 'e1'), ('d2', 1, 'Orphan link', '', ?, NULL, 'gone')").run(t, t, t);
+    old.prepare(`INSERT INTO cards (id, deck_id, front, back, created_at, interval, due, reviews, lapses) VALUES
+      ('new1', 'd1', 'never seen', 'a', ?, 0, 0, 0, 0),
+      ('rev1', 'd1', 'reviewed',   'b', ?, 6, ?, 3, 0),
+      ('lap1', 'd1', 'forgotten',  'c', ?, 0, ?, 4, 1)`).run(t, t, t + S.DAY, t, t);
+    old.prepare('INSERT INTO reviews (card_id, user_id, rating, prev_interval, new_interval, ts) VALUES (?, 1, ?, ?, ?, ?)')
+      .run('rev1', 3, 0, 1, t + 1000);   // first-ever answer: previous interval 0
+    old.prepare('INSERT INTO reviews (card_id, user_id, rating, prev_interval, new_interval, ts) VALUES (?, 1, ?, ?, ?, ?)')
+      .run('lap1', 1, 6, 0, t + 2000);
+    old.prepare("INSERT INTO sessions VALUES ('s1', '{}', '2099-01-01')").run();
+    old.close();
+
+    const srv = await startServer({}, dir);
+    try {
+      const c = client(srv.base, visitor());
+      assert.equal((await c('POST', '/api/auth/login', { username: 'owner', password: 'old-password-123' })).status, 200);
+      const decks = (await c('GET', '/api/decks')).json;
+      assert.equal(decks.find(d => d.id === 'd1').examId, 'e1');
+      assert.equal(decks.find(d => d.id === 'd2').examId, null);
+      assert.equal((await c('GET', '/api/stats')).json.totalReviews, 2);
+    } finally { await srv.stop(); }
+
+    const db = new Database(path.join(dir, 'data.db'), { readonly: true });
+    assert.equal(db.pragma('user_version', { simple: true }), 2);
+    const states = Object.fromEntries(db.prepare('SELECT id, state, interval FROM cards').all().map(r => [r.id, [r.state, r.interval]]));
+    assert.deepEqual(states, { new1: ['new', 0], rev1: ['review', 6], lap1: ['relearning', 1] });
+    assert.deepEqual(db.prepare('SELECT kind FROM reviews ORDER BY id').all().map(r => r.kind), ['learning', 'review']);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n, 0);
+    assert.equal(db.prepare('SELECT api_key_enc FROM users').get().api_key_enc, null);
+    assert.match(db.prepare('SELECT password_hash FROM users').get().password_hash, /^scrypt\$/);
+    db.close();
+
+    const backups = fs.readdirSync(path.join(dir, 'backups'));
+    assert.ok(backups.some(f => f.startsWith('pre-migration-v0-')), backups.join());
+    assert.ok(backups.some(f => f.startsWith('daily-')), backups.join());
+    const backup = new Database(path.join(dir, 'backups', backups.find(f => f.startsWith('pre-migration'))), { readonly: true });
+    assert.equal(backup.prepare('SELECT COUNT(*) AS n FROM cards').get().n, 3);
+    assert.equal(backup.prepare("SELECT COUNT(*) AS n FROM config WHERE key = 'enc_key'").get().n, 0);
+    backup.close();
+  });
+});

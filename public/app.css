@@ -53,7 +53,6 @@ body::after {
               radial-gradient(ellipse 70% 60% at 100% 100%, rgba(200,83,58,0.035), transparent 60%);
 }
 body > * { position: relative; z-index: 2; }
-body > *[class*="overlay"], body > *[class*="modal"] { z-index: 100; }
 
 /* ── Buttons ───────────────────────────────────────────────────────────── */
 .btn {
@@ -162,8 +161,9 @@ body > *[class*="overlay"], body > *[class*="modal"] { z-index: 100; }
 .deck-card:hover { border-color: var(--border-hover); transform: translateY(-2px) rotate(-0.15deg); box-shadow: 0 10px 32px rgba(0,0,0,0.4), 0 1px 0 var(--ink-dim); }
 .deck-card:hover::after { opacity: 1; }
 .deck-card.has-due { border-color: rgba(74,143,98,0.28); }
-.deck-card.has-due::before {
-  content: ''; position: absolute; top: 14px; right: 14px;
+/* A real element, so it doesn't fight the margin line drawn by ::before */
+.deck-due-dot {
+  position: absolute; top: 14px; right: 14px;
   width: 6px; height: 6px; border-radius: 50%;
   background: var(--accent); box-shadow: 0 0 10px var(--accent);
 }
@@ -172,7 +172,10 @@ body > *[class*="overlay"], body > *[class*="modal"] { z-index: 100; }
 .deck-card-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--text-3); gap: 8px; flex-wrap: wrap; }
 .deck-card-counts { display: flex; gap: 6px; align-items: center; }
 .deck-card-count { background: var(--surface-3); color: var(--text-2); padding: 2px 9px; border-radius: 20px; font-weight: 500; font-size: 11.5px; }
-.deck-due-badge { background: rgba(74,143,98,0.18); color: var(--accent); padding: 2px 9px; border-radius: 20px; font-weight: 600; font-size: 11.5px; }
+.count-chip { padding: 2px 9px; border-radius: 20px; font-weight: 600; font-size: 11.5px; white-space: nowrap; }
+.chip-new      { background: var(--sky-dim);   color: var(--sky); }
+.chip-learning { background: var(--amber-dim); color: var(--amber); }
+.chip-due      { background: rgba(74,143,98,0.18); color: var(--accent); }
 .deck-card-exam {
   display: flex; align-items: center; gap: 6px;
   padding: 7px 10px; margin: 10px 0 0;
@@ -255,6 +258,11 @@ body > *[class*="overlay"], body > *[class*="modal"] { z-index: 100; }
 .form-textarea { resize: vertical; min-height: 78px; line-height: 1.5; }
 .form-actions { display: flex; gap: 7px; justify-content: flex-end; margin-top: 22px; }
 .form-hint { font-size: 11.5px; color: var(--text-3); margin-top: 4px; }
+.settings-section-label {
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px; font-weight: 600;
+  color: var(--text-3); margin: 22px 0 10px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.modal h2 + .settings-section-label { margin-top: 0; padding-top: 0; border-top: none; }
 
 /* ── Bulk add ─────────────────────────────────────────────────────────── */
 .bulk-textarea { min-height: 200px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
@@ -276,6 +284,12 @@ body > *[class*="overlay"], body > *[class*="modal"] { z-index: 100; }
 .study-header-mid { display: flex; align-items: center; gap: 10px; }
 .study-progress-label { font-size: 13.5px; color: var(--text-2); font-weight: 500; }
 .study-mode-badge { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--accent); background: var(--accent-dim); padding: 3px 9px; border-radius: 4px; font-weight: 600; }
+.sync-status { font-size: 11.5px; color: var(--text-3); min-width: 0; text-align: right; }
+.sync-status.offline { color: var(--amber); }
+.card-deck-chip {
+  position: absolute; top: 12px; right: 16px; max-width: 45%;
+  font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .progress-bar-container { height: 2px; background: var(--surface-3); }
 .progress-bar-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }
 
@@ -366,6 +380,7 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
 .results-breakdown-cell.r3 .results-breakdown-value { color: var(--accent); }
 .results-breakdown-cell.r4 .results-breakdown-value { color: var(--sky); }
 .results-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.results-notes { max-width: 540px; margin: -8px auto 24px; font-size: 13px; color: var(--text-2); line-height: 1.5; display: grid; gap: 6px; }
 
 /* ── Auth ─────────────────────────────────────────────────────────────── */
 .auth-view { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
@@ -535,7 +550,6 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
   .card-flip-container { height: 280px; }
   .card-face-text { font-size: 17px; }
   .study-content { padding: 24px 18px; gap: 18px; }
-  .results-stats { gap: 28px; }
   .results-breakdown { grid-template-columns: repeat(2, 1fr); }
   .shortcuts-grid { grid-template-columns: 1fr; gap: 18px; }
   .rating-btn { min-width: calc(50% - 5px); }

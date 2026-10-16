@@ -12,7 +12,7 @@ npm run setup      # creates .env with fresh secrets (only needed once)
 npm start          # http://127.0.0.1:3000
 ```
 
-`npm test` runs the security regression tests (each starts a real server on a throwaway database).
+`npm test` runs the test suite: scheduler unit tests, plus integration tests that each start a real server on a throwaway database (the AI providers are faked, so no keys or network are needed).
 
 ### Coming from the old version
 
@@ -20,9 +20,18 @@ npm start          # http://127.0.0.1:3000
 
 - **removes the session secret and encryption key** that the old version stored inside the database, plus the old sessions;
 - **deletes the saved AI API key**, because it was readable by anyone with a copy of the database. Revoke it in the Anthropic console, create a new one, and add it in Settings;
-- keeps all decks, cards, exams and review history unchanged.
+- saves a copy of the database to `data/backups/pre-migration-…db`, then upgrades it. Decks, cards, exams and review history are kept.
 
 Your existing password still works and is upgraded to a stronger hash the first time you sign in.
+
+## How studying works
+
+- **New cards** are introduced up to a daily limit per deck (20 by default; change it in Settings). They're never counted as "due".
+- **Learning:** a new card comes back after 1 and 10 minutes before it graduates to a 1-day interval. Easy skips straight to 4 days.
+- **Reviews** follow SM-2: intervals grow with each good answer, Hard grows them less and Easy more, and a forgotten card relearns for 10 minutes and restarts at 1 day.
+- A **study day** starts at 04:00 in your own time zone, so late-night sessions count towards the right day and your streak.
+- **Practice** (Practice all, Reverse, Retry missed) lets you go over cards without changing when they're due.
+- Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.
 
 ## Configuration
 
@@ -36,7 +45,10 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `PORT` | `3000` | |
 | `DATA_DIR` | `data` | Folder holding `data.db`. |
 | `ALLOW_SIGNUP` | *(unset)* | Unset: only the first account can be created. `true`: anyone can sign up. `false`: nobody can. |
+| `BACKUP_DIR` | `data/backups` | Where automatic and manual backups go. |
+| `BACKUP_KEEP` | `14` | Daily backups to keep. `0` turns automatic backups off. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI". |
+| `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
 
 Keep `.env` private. It's git-ignored, and it should not go in the same backup as `data/`.
 
@@ -61,12 +73,16 @@ To start on boot, run `pm2 startup` on macOS or Linux and follow its instruction
 
 ## Backups
 
-The database uses SQLite's WAL mode: recent changes live in `data.db-wal` until they're merged into `data.db`. Stopping the server (Ctrl+C or `pm2 stop getflashed`) merges them. **Back up the whole `data/` folder while the server is stopped**, or copy `data.db`, `data.db-wal` and `data.db-shm` together. A single `data.db` on its own may be missing recent changes.
+- **Automatic:** while the server runs, it writes one complete copy of the database per day to `data/backups/daily-YYYY-MM-DD.db` and keeps the last 14.
+- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up.
+- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then. Backups contain your cards but no secrets.
+- **Restoring:** stop the server, replace `data/data.db` with a backup file (and delete `data.db-wal` and `data.db-shm` if present), then start it again.
+
+Don't copy `data/data.db` by itself while the server is running. Recent changes live in `data.db-wal` until they're merged, so a lone `data.db` can be missing them. The backup files above are always complete.
 
 ## Security notes
 
 - Browser libraries (marked, DOMPurify, KaTeX, PDF.js, mammoth) are served from `node_modules` rather than a CDN, under a strict Content-Security-Policy.
 - `npm audit` reports a moderate issue in `sprintf-js`, pulled in by mammoth's command-line tool. That code isn't used by the server or shipped to the browser (only `mammoth.browser.min.js` is), and no fixed version exists.
-- `test/security.test.js` covers the hardening: headers, CSRF, session fixation, rate limits, input limits, sign-up policy, crash resistance, and migration of old databases.
-
-`HANDOFF.md` and the root `index.html` (the original localStorage version) are historical and not used by the app.
+- `test/security.test.js` covers the hardening: headers, CSRF, session fixation, rate limits, input limits, sign-up policy, crash resistance, and removal of old secrets.
+- Settings → Account lets you change your password (which signs out other devices), sign out other devices, or delete your account and everything in it.

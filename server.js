@@ -1,6 +1,5 @@
 const express = require('express');
 const session = require('express-session');
-const SqliteStore = require('better-sqlite3-session-store')(session);
 const helmet = require('helmet');
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const bcrypt = require('bcryptjs');
@@ -8,6 +7,7 @@ const Database = require('better-sqlite3');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const Scheduler = require('./public/scheduler.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
@@ -16,16 +16,22 @@ const path = require('path');
 try { process.loadEnvFile(path.join(__dirname, '.env')); }
 catch (e) { if (e.code !== 'ENOENT') throw e; }
 
-const HOST            = process.env.HOST || '127.0.0.1';
-const PORT            = Number(process.env.PORT) || 3000;
-const DATA_DIR        = path.resolve(__dirname, process.env.DATA_DIR || 'data');
-const SESSION_SECRET  = process.env.SESSION_SECRET || '';
-const DATA_KEY_HEX    = process.env.DATA_KEY || '';
-const ALLOW_SIGNUP    = process.env.ALLOW_SIGNUP;   // 'true' | 'false' | unset = first account only
-const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
-const OPENAI_MODEL    = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
-const AI_TIMEOUT_MS   = 90 * 1000;
-const DAY_MS          = 86400000;
+const HOST              = process.env.HOST || '127.0.0.1';
+const PORT              = Number(process.env.PORT) || 3000;
+const DATA_DIR          = path.resolve(__dirname, process.env.DATA_DIR || 'data');
+const BACKUP_DIR        = process.env.BACKUP_DIR ? path.resolve(__dirname, process.env.BACKUP_DIR) : path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP       = Number.isFinite(parseInt(process.env.BACKUP_KEEP, 10)) ? parseInt(process.env.BACKUP_KEEP, 10) : 14;
+const SESSION_SECRET    = process.env.SESSION_SECRET || '';
+const DATA_KEY_HEX      = process.env.DATA_KEY || '';
+const ALLOW_SIGNUP      = process.env.ALLOW_SIGNUP;   // 'true' | 'false' | unset = first account only
+const ANTHROPIC_MODEL   = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
+const OPENAI_MODEL      = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
+const ANTHROPIC_API_URL = (process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
+const OPENAI_API_URL    = (process.env.OPENAI_API_URL    || 'https://api.openai.com').replace(/\/+$/, '');
+const AI_TIMEOUT_MS     = 90 * 1000;
+const DAY_MS            = 86400000;
+const MINUTE_MS         = 60 * 1000;
+const SERVER_TZ         = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 if (SESSION_SECRET.length < 32 || !/^[0-9a-f]{64}$/i.test(DATA_KEY_HEX)) {
   console.error('SESSION_SECRET and DATA_KEY are missing or invalid. Run `npm run setup` to create .env.');
@@ -41,6 +47,10 @@ const LIMITS = {
   deckDesc:      1000,
   cardSide:      10000,
   bulkCards:     2000,
+  importCards:   10000,
+  cardIds:       5000,
+  queue:         500,
+  newPerDay:     9999,
   examName:      200,
   examLocation:  200,
   examNotes:     2000,
@@ -56,107 +66,221 @@ const db = new Database(path.join(DATA_DIR, 'data.db'));
 db.pragma('foreign_keys = ON');
 db.pragma('journal_mode = WAL');
 
-// ── Schema ────────────────────────────────────────────────────────────────────
-db.exec(`
-  CREATE TABLE IF NOT EXISTS config (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS users (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    username      TEXT    UNIQUE NOT NULL,
-    password_hash TEXT    NOT NULL,
-    created_at    INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS decks (
-    id           TEXT    PRIMARY KEY,
-    user_id      INTEGER NOT NULL,
-    name         TEXT    NOT NULL,
-    description  TEXT    NOT NULL DEFAULT '',
-    created_at   INTEGER NOT NULL,
-    last_studied INTEGER,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-  CREATE TABLE IF NOT EXISTS cards (
-    id         TEXT    PRIMARY KEY,
-    deck_id    TEXT    NOT NULL,
-    front      TEXT    NOT NULL,
-    back       TEXT    NOT NULL,
-    created_at INTEGER NOT NULL,
-    FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE
-  );
-  CREATE TABLE IF NOT EXISTS exams (
-    id           TEXT    PRIMARY KEY,
-    user_id      INTEGER NOT NULL,
-    name         TEXT    NOT NULL,
-    location     TEXT    NOT NULL DEFAULT '',
-    notes        TEXT    NOT NULL DEFAULT '',
-    exam_at      INTEGER NOT NULL,
-    duration_min INTEGER,
-    created_at   INTEGER NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-  CREATE INDEX IF NOT EXISTS idx_exams_user_when ON exams(user_id, exam_at);
-  CREATE TABLE IF NOT EXISTS reviews (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    card_id       TEXT    NOT NULL,
-    user_id       INTEGER NOT NULL,
-    rating        INTEGER NOT NULL,
-    prev_interval INTEGER NOT NULL,
-    new_interval  INTEGER NOT NULL,
-    ts            INTEGER NOT NULL,
-    FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-  CREATE INDEX IF NOT EXISTS idx_reviews_user_ts ON reviews(user_id, ts);
-`);
+// Case- and accent-insensitive text for search (SQLite's lower() only handles ASCII).
+const fold = s => s == null ? null : String(s).normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+db.function('fold', { deterministic: true }, fold);
 
-// Add SR columns to cards table if missing (migration for existing DBs)
-const cardCols = db.prepare("PRAGMA table_info(cards)").all().map(c => c.name);
-const addCol = (name, def) => {
-  if (!cardCols.includes(name)) db.exec(`ALTER TABLE cards ADD COLUMN ${name} ${def}`);
+// ── Backups ───────────────────────────────────────────────────────────────────
+// VACUUM INTO writes a complete, consistent copy (including anything still in the
+// WAL) to a single file, even while the server is running.
+const stamp = (d = new Date()) => {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
-addCol('ease',        'REAL    NOT NULL DEFAULT 2.5');
-addCol('interval',    'INTEGER NOT NULL DEFAULT 0');
-addCol('due',         'INTEGER NOT NULL DEFAULT 0');
-addCol('reviews',     'INTEGER NOT NULL DEFAULT 0');
-addCol('lapses',      'INTEGER NOT NULL DEFAULT 0');
-addCol('last_review', 'INTEGER');
-db.exec(`CREATE INDEX IF NOT EXISTS idx_cards_due ON cards(deck_id, due);`);
-
-// Add exam_id column to decks if missing (links a deck to an exam)
-const deckCols = db.prepare("PRAGMA table_info(decks)").all().map(c => c.name);
-if (!deckCols.includes('exam_id')) db.exec(`ALTER TABLE decks ADD COLUMN exam_id TEXT`);
-db.exec(`CREATE INDEX IF NOT EXISTS idx_decks_exam ON decks(exam_id);`);
-
-// Migration: BYOK columns on users
-const userCols = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
-if (!userCols.includes('api_key_enc'))  db.exec(`ALTER TABLE users ADD COLUMN api_key_enc TEXT`);
-if (!userCols.includes('api_provider')) db.exec(`ALTER TABLE users ADD COLUMN api_provider TEXT NOT NULL DEFAULT 'anthropic'`);
-
-// Usernames are unique regardless of case ("Alice" and "alice" are the same account).
-try {
-  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)`);
-} catch (e) {
-  console.warn('Could not enforce case-insensitive usernames (existing names differ only by case):', e.message);
+function backupDatabase(name) {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const file = path.join(BACKUP_DIR, name);
+  if (!fs.existsSync(file)) db.prepare('VACUUM INTO ?').run(file);
+  return file;
+}
+// One backup per day while the server runs, keeping the newest BACKUP_KEEP (0 turns this off).
+function dailyBackup() {
+  if (BACKUP_KEEP <= 0 || !db.prepare('SELECT 1 FROM users LIMIT 1').get()) return;
+  try {
+    backupDatabase(`daily-${stamp()}.db`);
+    const daily = fs.readdirSync(BACKUP_DIR).filter(f => /^daily-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().reverse();
+    for (const old of daily.slice(BACKUP_KEEP)) fs.rmSync(path.join(BACKUP_DIR, old), { force: true });
+  } catch (e) {
+    console.error('Daily backup failed:', e.message);
+  }
 }
 
-// Migration: older versions kept the session secret and the API-key encryption key
-// in this database, which made the encryption useless against a leaked copy. Drop
-// them, along with the API keys they protected (treat those keys as exposed and
-// revoke them with the provider), and the sessions signed with the old secret.
-const legacySecrets = db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n;
-if (legacySecrets) {
+// ── Schema ────────────────────────────────────────────────────────────────────
+// Numbered migrations; PRAGMA user_version records how many have run. Never edit
+// one that has shipped: add a new one instead.
+const MIGRATIONS = [
+  // 1: the schema as of May 2026. Written to be safe on databases that already
+  //    have some of it, since earlier versions changed the schema ad hoc.
+  () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS config (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS users (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        username      TEXT    UNIQUE NOT NULL,
+        password_hash TEXT    NOT NULL,
+        created_at    INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS decks (
+        id           TEXT    PRIMARY KEY,
+        user_id      INTEGER NOT NULL,
+        name         TEXT    NOT NULL,
+        description  TEXT    NOT NULL DEFAULT '',
+        created_at   INTEGER NOT NULL,
+        last_studied INTEGER,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS cards (
+        id         TEXT    PRIMARY KEY,
+        deck_id    TEXT    NOT NULL,
+        front      TEXT    NOT NULL,
+        back       TEXT    NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS exams (
+        id           TEXT    PRIMARY KEY,
+        user_id      INTEGER NOT NULL,
+        name         TEXT    NOT NULL,
+        location     TEXT    NOT NULL DEFAULT '',
+        notes        TEXT    NOT NULL DEFAULT '',
+        exam_at      INTEGER NOT NULL,
+        duration_min INTEGER,
+        created_at   INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_exams_user_when ON exams(user_id, exam_at);
+      CREATE TABLE IF NOT EXISTS reviews (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        card_id       TEXT    NOT NULL,
+        user_id       INTEGER NOT NULL,
+        rating        INTEGER NOT NULL,
+        prev_interval INTEGER NOT NULL,
+        new_interval  INTEGER NOT NULL,
+        ts            INTEGER NOT NULL,
+        FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_reviews_user_ts ON reviews(user_id, ts);
+    `);
+    const columns = table => db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+    const addColumns = (table, defs) => {
+      const have = columns(table);
+      for (const [name, def] of Object.entries(defs)) {
+        if (!have.includes(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+      }
+    };
+    addColumns('cards', {
+      ease:        'REAL    NOT NULL DEFAULT 2.5',
+      interval:    'INTEGER NOT NULL DEFAULT 0',
+      due:         'INTEGER NOT NULL DEFAULT 0',
+      reviews:     'INTEGER NOT NULL DEFAULT 0',
+      lapses:      'INTEGER NOT NULL DEFAULT 0',
+      last_review: 'INTEGER',
+    });
+    addColumns('decks', { exam_id: 'TEXT' });
+    addColumns('users', { api_key_enc: 'TEXT', api_provider: "TEXT NOT NULL DEFAULT 'anthropic'" });
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_cards_due  ON cards(deck_id, due);
+      CREATE INDEX IF NOT EXISTS idx_decks_exam ON decks(exam_id);
+    `);
+    // Usernames are unique regardless of case ("Alice" and "alice" are the same account).
+    try {
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)`);
+    } catch (e) {
+      console.warn('Could not enforce case-insensitive usernames (existing names differ only by case):', e.message);
+    }
+  },
+
+  // 2: learning steps, a review log that survives card deletion and supports undo
+  //    and safe retries, exam unlinking, daily new-card limits, app-managed sessions.
+  () => {
+    db.exec(`
+      ALTER TABLE cards ADD COLUMN state TEXT NOT NULL DEFAULT 'new';
+      ALTER TABLE cards ADD COLUMN step  INTEGER NOT NULL DEFAULT 0;
+      UPDATE cards SET state = 'review' WHERE reviews > 0 AND interval > 0;
+      UPDATE cards SET state    = CASE WHEN lapses > 0 THEN 'relearning' ELSE 'learning' END,
+                       interval = CASE WHEN lapses > 0 THEN 1 ELSE 0 END
+        WHERE reviews > 0 AND interval = 0;
+      CREATE INDEX idx_cards_deck_state_due ON cards(deck_id, state, due);
+
+      CREATE TABLE reviews_v2 (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        card_id       TEXT    REFERENCES cards(id) ON DELETE SET NULL,
+        user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        rating        INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 4),
+        kind          TEXT    NOT NULL CHECK (kind IN ('new', 'learning', 'review', 'relearning', 'practice')),
+        prev_interval INTEGER NOT NULL,
+        new_interval  INTEGER NOT NULL,
+        ts            INTEGER NOT NULL,
+        client_id     TEXT,
+        prev_card     TEXT
+      );
+      INSERT INTO reviews_v2 (id, card_id, user_id, rating, kind, prev_interval, new_interval, ts)
+        SELECT id, card_id, user_id, rating, CASE WHEN prev_interval = 0 THEN 'learning' ELSE 'review' END,
+               prev_interval, new_interval, ts
+        FROM reviews WHERE rating BETWEEN 1 AND 4;
+      DROP TABLE reviews;
+      ALTER TABLE reviews_v2 RENAME TO reviews;
+      CREATE INDEX idx_reviews_user_ts ON reviews(user_id, ts);
+      CREATE INDEX idx_reviews_card    ON reviews(card_id);
+      CREATE UNIQUE INDEX idx_reviews_client ON reviews(user_id, client_id) WHERE client_id IS NOT NULL;
+
+      UPDATE decks SET exam_id = NULL WHERE exam_id IS NOT NULL AND exam_id NOT IN (SELECT id FROM exams);
+      CREATE TRIGGER exams_unlink_decks AFTER DELETE ON exams
+        BEGIN UPDATE decks SET exam_id = NULL WHERE exam_id = OLD.id; END;
+
+      ALTER TABLE users ADD COLUMN new_per_day INTEGER NOT NULL DEFAULT 20;
+
+      DROP TABLE IF EXISTS sessions;
+      CREATE TABLE auth_sessions (
+        sid     TEXT    PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        data    TEXT    NOT NULL,
+        expires INTEGER NOT NULL
+      );
+      CREATE INDEX idx_auth_sessions_user    ON auth_sessions(user_id);
+      CREATE INDEX idx_auth_sessions_expires ON auth_sessions(expires);
+    `);
+  },
+];
+
+// Older versions kept the session secret and the API-key encryption key in this
+// database, which made the encryption useless against a leaked copy. Drop them,
+// along with the API keys they protected (treat those keys as exposed and revoke
+// them with the provider). Runs before migrating, so backups never contain them.
+function removeLegacySecrets() {
+  const hasTable = name => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+  if (!hasTable('config')) return;
+  const legacy = db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n;
+  if (!legacy) return;
+  const hasKeyColumn = hasTable('users') && db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'api_key_enc');
   const clearedKeys = db.transaction(() => {
     db.prepare("DELETE FROM config WHERE key IN ('session_secret', 'enc_key')").run();
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get()) {
-      db.prepare('DELETE FROM sessions').run();
-    }
-    return db.prepare('UPDATE users SET api_key_enc = NULL WHERE api_key_enc IS NOT NULL').run().changes;
+    if (hasTable('sessions')) db.prepare('DELETE FROM sessions').run();
+    return hasKeyColumn ? db.prepare('UPDATE users SET api_key_enc = NULL WHERE api_key_enc IS NOT NULL').run().changes : 0;
   })();
   console.warn('Removed legacy secrets from the database; everyone will need to sign in again.'
     + (clearedKeys ? ` Also removed ${clearedKeys} saved API key(s): revoke them with the provider and add new ones in Settings.` : ''));
 }
+
+function migrate() {
+  const version = db.pragma('user_version', { simple: true });
+  if (version >= MIGRATIONS.length) return;
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'").get()) {
+    const file = backupDatabase(`pre-migration-v${version}-${stamp()}-${Date.now()}.db`);
+    console.log(`Upgrading the database; a copy of the old one is in ${file}`);
+  }
+  for (let v = version; v < MIGRATIONS.length; v++) {
+    db.pragma('foreign_keys = OFF');   // table rebuilds need this; it can't change inside a transaction
+    try {
+      db.transaction(() => {
+        MIGRATIONS[v]();
+        const broken = db.pragma('foreign_key_check');
+        if (broken.length) throw new Error(`Migration ${v + 1} left ${broken.length} broken reference(s)`);
+        db.pragma(`user_version = ${v + 1}`);
+      })();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+}
+removeLegacySecrets();
+migrate();
+dailyBackup();
+setInterval(dailyBackup, 60 * MINUTE_MS).unref();
 
 function encryptSecret(plaintext) {
   const iv = crypto.randomBytes(12);
@@ -174,6 +298,39 @@ function decryptSecret(b64) {
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
+
+// ── Sessions ──────────────────────────────────────────────────────────────────
+// Kept in auth_sessions with the user id alongside, so "sign out everywhere else"
+// and account deletion can find a user's sessions.
+class SessionStore extends session.Store {
+  constructor() {
+    super();
+    this.getStmt     = db.prepare('SELECT data FROM auth_sessions WHERE sid = ? AND expires > ?');
+    this.setStmt     = db.prepare(`
+      INSERT INTO auth_sessions (sid, user_id, data, expires) VALUES (?, ?, ?, ?)
+      ON CONFLICT(sid) DO UPDATE SET user_id = excluded.user_id, data = excluded.data, expires = excluded.expires`);
+    this.touchStmt   = db.prepare('UPDATE auth_sessions SET expires = ? WHERE sid = ?');
+    this.destroyStmt = db.prepare('DELETE FROM auth_sessions WHERE sid = ?');
+    this.othersStmt  = db.prepare('DELETE FROM auth_sessions WHERE user_id = ? AND sid != ?');
+    this.purgeStmt   = db.prepare('DELETE FROM auth_sessions WHERE expires <= ?');
+    setInterval(() => this.purgeStmt.run(Date.now()), 15 * MINUTE_MS).unref();
+  }
+  static expiry(sess) {
+    const e = sess?.cookie?.expires;
+    return e ? new Date(e).getTime() : Date.now() + 14 * DAY_MS;
+  }
+  run(cb, fn) {
+    let result;
+    try { result = fn(); } catch (e) { return cb?.(e); }
+    cb?.(null, result);
+  }
+  get(sid, cb)         { this.run(cb, () => { const row = this.getStmt.get(sid, Date.now()); return row ? JSON.parse(row.data) : null; }); }
+  set(sid, sess, cb)   { this.run(cb, () => { this.setStmt.run(sid, sess.userId ?? null, JSON.stringify(sess), SessionStore.expiry(sess)); }); }
+  touch(sid, sess, cb) { this.run(cb, () => { this.touchStmt.run(SessionStore.expiry(sess), sid); }); }
+  destroy(sid, cb)     { this.run(cb, () => { this.destroyStmt.run(sid); }); }
+  destroyOthers(userId, keepSid) { return this.othersStmt.run(userId, keepSid).changes; }
+}
+const sessionStore = new SessionStore();
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.disable('x-powered-by');
@@ -216,6 +373,7 @@ app.get('/vendor/mammoth/mammoth.browser.min.js', (req, res) =>
   res.sendFile(path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js')));
 
 // Larger bodies only where they're needed; everything else is capped at 100 kB.
+app.use('/api/decks/import',         express.json({ limit: '8mb' }));
 app.use('/api/decks/:id/generate',   express.json({ limit: '1mb' }));
 app.use('/api/decks/:id/cards/bulk', express.json({ limit: '2mb' }));
 app.use(express.json({ limit: '100kb' }));
@@ -223,7 +381,7 @@ app.use(express.json({ limit: '100kb' }));
 const SESSION_COOKIE = 'gf.sid';
 app.use(session({
   name: SESSION_COOKIE,
-  store: new SqliteStore({ client: db, expired: { clear: true, intervalMs: 15 * 60 * 1000 } }),
+  store: sessionStore,
   secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
@@ -244,6 +402,14 @@ function sameOriginOnly(req, res, next) {
     try { allowed = new URL(origin).host === req.host; } catch { allowed = false; }
   }
   if (!allowed) return res.status(403).json({ error: 'Cross-site request blocked' });
+  next();
+}
+
+// The browser sends its IANA time zone, so "today", streaks and due dates follow
+// the learner's clock rather than the server's.
+function timeZone(req, res, next) {
+  const tz = req.get('x-timezone');
+  req.tz = tz && tz.length <= 64 && Scheduler.isValidTimeZone(tz) ? tz : SERVER_TZ;
   next();
 }
 
@@ -269,11 +435,15 @@ const loginAccountLimiter = limiter(60 * 60 * 1000, 20, 'Too many sign-in attemp
   keyGenerator: req => 'account:' + String(req.body?.username ?? '').trim().toLowerCase().slice(0, 64),
 });
 const registerLimiter     = limiter(60 * 60 * 1000, 5, 'Too many accounts created. Try again later.');
+const passwordLimiter     = limiter(15 * 60 * 1000, 10, 'Too many password attempts. Try again in 15 minutes.', {
+  skipSuccessfulRequests: true,
+  keyGenerator: req => 'user:' + req.session.userId,
+});
 const generateLimiter     = limiter(60 * 60 * 1000, 30, 'AI generation limit reached. Try again in an hour.', {
   keyGenerator: req => 'user:' + req.session.userId,
 });
 
-app.use('/api', sameOriginOnly, apiLimiter);
+app.use('/api', sameOriginOnly, apiLimiter, timeZone);
 
 const uid = () => crypto.randomBytes(8).toString('hex');
 
@@ -302,17 +472,75 @@ function textField(value, label, { max, required = true }) {
   return s;
 }
 
+// [{front, back}] → validated list; cards with an empty side are skipped (the client
+// reports "added n of m"), wrong types are rejected.
+function cardList(cards, max) {
+  if (!Array.isArray(cards)) fail(400, 'Cards must be a list');
+  if (cards.length > max) fail(400, `Too many cards in one request (max ${max.toLocaleString('en')})`);
+  return cards.map((c, i) => {
+    if (!c || typeof c !== 'object') fail(400, `Card ${i + 1} is invalid`);
+    return {
+      front: textField(c.front, `Card ${i + 1} front`, { max: LIMITS.cardSide, required: false }),
+      back:  textField(c.back,  `Card ${i + 1} back`,  { max: LIMITS.cardSide, required: false }),
+    };
+  }).filter(c => c.front && c.back);
+}
+
+// A list of card ids for bulk actions.
+function idList(ids) {
+  if (!Array.isArray(ids) || ids.length === 0) fail(400, 'No cards selected');
+  if (ids.length > LIMITS.cardIds) fail(400, `Too many cards selected (max ${LIMITS.cardIds})`);
+  if (!ids.every(id => typeof id === 'string' && id.length <= 64)) fail(400, 'Invalid card id');
+  return JSON.stringify(ids);
+}
+
+function checkNewPassword(password) {
+  if (typeof password !== 'string' || !password) fail(400, 'Password required');
+  if (password.length < 10)              fail(400, 'Password must be at least 10 characters');
+  if (password.length > LIMITS.password) fail(400, `Password must be at most ${LIMITS.password} characters`);
+}
+
 // ── Mappers ───────────────────────────────────────────────────────────────────
-const mapDeck = (d, cardCount = 0, dueCount = 0) => ({
-  id:          d.id,
-  name:        d.name,
-  description: d.description,
-  createdAt:   d.created_at,
-  lastStudied: d.last_studied ?? null,
-  examId:      d.exam_id ?? null,
-  cardCount,
-  dueCount,
-});
+const newPerDay = userId => db.prepare('SELECT new_per_day FROM users WHERE id = ?').get(userId)?.new_per_day ?? 20;
+
+// d is a decks row, optionally with the counts that deckSummaries() selects.
+const mapDeck = (d, newLimit = 0) => {
+  const newCount = Math.max(0, Math.min(d.new_total ?? 0, newLimit - (d.new_today ?? 0)));
+  return {
+    id:            d.id,
+    name:          d.name,
+    description:   d.description,
+    createdAt:     d.created_at,
+    lastStudied:   d.last_studied ?? null,
+    examId:        d.exam_id ?? null,
+    cardCount:     d.card_count ?? 0,
+    newCount,                                  // new cards available to learn today
+    newTotal:      d.new_total ?? 0,
+    learningCount: d.learning_due ?? 0,
+    reviewCount:   d.review_due ?? 0,
+    dueCount:      (d.learning_due ?? 0) + (d.review_due ?? 0),
+  };
+};
+
+// Decks with their card counts as of `now` in the learner's time zone.
+function deckSummaries(userId, now, tz, deckId = null) {
+  const params = { userId, now, dayStart: Scheduler.studyDayStart(now, tz) };
+  if (deckId) params.deckId = deckId;
+  const rows = db.prepare(`
+    SELECT d.*,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id) AS card_count,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'new') AS new_total,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state IN ('learning', 'relearning') AND c.due <= @now) AS learning_due,
+      (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'review' AND c.due <= @now) AS review_due,
+      (SELECT COUNT(DISTINCT r.card_id) FROM reviews r JOIN cards c ON c.id = r.card_id
+         WHERE c.deck_id = d.id AND r.kind = 'new' AND r.ts >= @dayStart) AS new_today
+    FROM decks d
+    WHERE d.user_id = @userId ${deckId ? 'AND d.id = @deckId' : ''}
+    ORDER BY d.created_at DESC
+  `).all(params);
+  const limit = newPerDay(userId);
+  return rows.map(d => mapDeck(d, limit));
+}
 
 // Validate that examId (if given) belongs to this user. Returns valid id or null.
 function resolveExamId(userId, examId) {
@@ -337,6 +565,8 @@ const mapCard = c => ({
   front:      c.front,
   back:       c.back,
   createdAt:  c.created_at,
+  state:      c.state ?? 'new',
+  step:       c.step ?? 0,
   ease:       c.ease ?? 2.5,
   interval:   c.interval ?? 0,
   due:        c.due ?? 0,
@@ -345,34 +575,11 @@ const mapCard = c => ({
   lastReview: c.last_review ?? null,
 });
 
-// ── SM-2 algorithm ────────────────────────────────────────────────────────────
-function applySR(card, rating) {
-  let { ease, interval, reviews, lapses } = {
-    ease:     card.ease     ?? 2.5,
-    interval: card.interval ?? 0,
-    reviews:  card.reviews  ?? 0,
-    lapses:   card.lapses   ?? 0,
-  };
-  if (rating === 1) {
-    ease = Math.max(1.3, ease - 0.2);
-    interval = 0;
-    lapses += 1;
-  } else if (rating === 2) {
-    ease = Math.max(1.3, ease - 0.15);
-    interval = interval === 0 ? 1 : Math.max(1, Math.round(interval * 1.2));
-  } else if (rating === 3) {
-    if (interval === 0)      interval = 1;
-    else if (interval === 1) interval = 6;
-    else                     interval = Math.round(interval * ease);
-  } else if (rating === 4) {
-    ease = Math.min(3.5, ease + 0.15);
-    if (interval === 0) interval = 4;
-    else                interval = Math.round(interval * ease * 1.3);
-  }
-  reviews += 1;
-  const due = Date.now() + interval * DAY_MS;
-  return { ease, interval, reviews, lapses, due };
-}
+const ownedCard = (cardId, userId) => db.prepare(`
+  SELECT c.* FROM cards c JOIN decks d ON d.id = c.deck_id WHERE c.id = ? AND d.user_id = ?
+`).get(cardId, userId);
+const ownedDeck = (deckId, userId) =>
+  db.prepare('SELECT id, name FROM decks WHERE id = ? AND user_id = ?').get(deckId, userId);
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 // By default only the first account can be created; after that sign-up is closed
@@ -425,6 +632,17 @@ function startSession(req, userId, username) {
     });
   });
 }
+function endSession(req, res) {
+  return new Promise((resolve, reject) => {
+    req.session.destroy(err => {
+      if (err) return reject(err);
+      res.clearCookie(SESSION_COOKIE);
+      resolve();
+    });
+  });
+}
+
+app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 app.get('/api/auth/config', (req, res) => {
   res.json({ signupOpen: signupOpen() });
@@ -435,9 +653,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
   const { username: rawUsername, password } = req.body ?? {};
   const username = textField(rawUsername, 'Username', { max: LIMITS.username });
   if (!/^[a-z0-9_.-]{3,32}$/i.test(username)) fail(400, 'Username must be 3–32 letters, numbers, dots, dashes or underscores');
-  if (typeof password !== 'string' || !password) fail(400, 'Password required');
-  if (password.length < 10)                       fail(400, 'Password must be at least 10 characters');
-  if (password.length > LIMITS.password)          fail(400, `Password must be at most ${LIMITS.password} characters`);
+  checkNewPassword(password);
   const hash = await hashPassword(password);
   if (!signupOpen()) fail(403, 'Sign-ups are closed on this server');   // re-check after the await
   let id;
@@ -469,12 +685,9 @@ app.post('/api/auth/login', loginIpLimiter, loginAccountLimiter, async (req, res
   res.json({ id: user.id, username: user.username });
 });
 
-app.post('/api/auth/logout', (req, res, next) => {
-  req.session.destroy(err => {
-    if (err) return next(err);
-    res.clearCookie(SESSION_COOKIE);
-    res.json({ ok: true });
-  });
+app.post('/api/auth/logout', async (req, res) => {
+  await endSession(req, res);
+  res.json({ ok: true });
 });
 
 app.get('/api/auth/me', (req, res) => {
@@ -482,24 +695,40 @@ app.get('/api/auth/me', (req, res) => {
   res.json({ id: req.session.userId, username: req.session.username });
 });
 
+// ── Account ───────────────────────────────────────────────────────────────────
+async function confirmPassword(userId, password) {
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!user) fail(401, 'Not authenticated');
+  if (typeof password !== 'string' || !password || password.length > 1024 || !(await verifyPassword(password, user.password_hash))) {
+    fail(400, 'Current password is incorrect');
+  }
+  return user;
+}
+
+app.post('/api/account/password', requireAuth, passwordLimiter, async (req, res) => {
+  const { currentPassword, newPassword } = req.body ?? {};
+  const user = await confirmPassword(req.session.userId, currentPassword);
+  checkNewPassword(newPassword);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(newPassword), user.id);
+  sessionStore.destroyOthers(user.id, req.sessionID);
+  await startSession(req, user.id, user.username);
+  res.json({ ok: true });
+});
+
+app.post('/api/account/sign-out-others', requireAuth, (req, res) => {
+  res.json({ signedOut: sessionStore.destroyOthers(req.session.userId, req.sessionID) });
+});
+
+app.delete('/api/account', requireAuth, passwordLimiter, async (req, res) => {
+  const user = await confirmPassword(req.session.userId, req.body?.password);
+  db.prepare('DELETE FROM users WHERE id = ?').run(user.id);   // cascades to everything the user owns
+  await endSession(req, res);
+  res.json({ ok: true });
+});
+
 // ── Decks ─────────────────────────────────────────────────────────────────────
 app.get('/api/decks', requireAuth, (req, res) => {
-  const userId = req.session.userId;
-  const now    = Date.now();
-  const decks  = db.prepare('SELECT * FROM decks WHERE user_id = ? ORDER BY created_at DESC').all(userId);
-  const counts = db.prepare(`
-    SELECT deck_id, COUNT(*) as count FROM cards
-    WHERE deck_id IN (SELECT id FROM decks WHERE user_id = ?)
-    GROUP BY deck_id
-  `).all(userId);
-  const due = db.prepare(`
-    SELECT deck_id, COUNT(*) as count FROM cards
-    WHERE due <= ? AND deck_id IN (SELECT id FROM decks WHERE user_id = ?)
-    GROUP BY deck_id
-  `).all(now, userId);
-  const cMap = Object.fromEntries(counts.map(c => [c.deck_id, c.count]));
-  const dMap = Object.fromEntries(due.map(c => [c.deck_id, c.count]));
-  res.json(decks.map(d => mapDeck(d, cMap[d.id] || 0, dMap[d.id] || 0)));
+  res.json(deckSummaries(req.session.userId, Date.now(), req.tz));
 });
 
 app.post('/api/decks', requireAuth, (req, res) => {
@@ -510,7 +739,23 @@ app.post('/api/decks', requireAuth, (req, res) => {
   const linkedExam = resolveExamId(req.session.userId, body.examId);
   db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, exam_id) VALUES (?, ?, ?, ?, ?, ?)')
     .run(id, req.session.userId, name, description, now, linkedExam);
-  res.json(mapDeck({ id, name, description, created_at: now, last_studied: null, exam_id: linkedExam }, 0, 0));
+  res.json(mapDeck({ id, name, description, created_at: now, last_studied: null, exam_id: linkedExam }));
+});
+
+// A whole deck in one transaction, so a failed import never leaves an empty deck behind.
+app.post('/api/decks/import', requireAuth, (req, res) => {
+  const body = req.body ?? {};
+  const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
+  const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
+  const cards = cardList(body.cards ?? [], LIMITS.importCards);
+  const id = uid(); const now = Date.now();
+  const insertCard = db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)');
+  db.transaction(() => {
+    db.prepare('INSERT INTO decks (id, user_id, name, description, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, req.session.userId, name, description, now);
+    for (const c of cards) insertCard.run(uid(), id, c.front, c.back, now);
+  })();
+  res.json({ deck: deckSummaries(req.session.userId, Date.now(), req.tz, id)[0], created: cards.length });
 });
 
 app.put('/api/decks/:id', requireAuth, (req, res) => {
@@ -532,15 +777,13 @@ app.delete('/api/decks/:id', requireAuth, (req, res) => {
 
 // ── Cards ─────────────────────────────────────────────────────────────────────
 app.get('/api/decks/:id/cards', requireAuth, (req, res) => {
-  const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
-  if (!deck) return res.status(404).json({ error: 'Deck not found' });
-  const cards = db.prepare('SELECT * FROM cards WHERE deck_id = ? ORDER BY created_at ASC').all(req.params.id);
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
+  const cards = db.prepare('SELECT * FROM cards WHERE deck_id = ? ORDER BY created_at ASC, rowid ASC').all(req.params.id);
   res.json(cards.map(mapCard));
 });
 
 app.post('/api/decks/:id/cards', requireAuth, (req, res) => {
-  const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
-  if (!deck) return res.status(404).json({ error: 'Deck not found' });
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
   const body = req.body ?? {};
   const front = textField(body.front, 'Front', { max: LIMITS.cardSide });
   const back  = textField(body.back,  'Back',  { max: LIMITS.cardSide });
@@ -551,35 +794,24 @@ app.post('/api/decks/:id/cards', requireAuth, (req, res) => {
 });
 
 app.post('/api/decks/:id/cards/bulk', requireAuth, (req, res) => {
-  const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
-  if (!deck) return res.status(404).json({ error: 'Deck not found' });
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
   const { cards } = req.body ?? {};
   if (!Array.isArray(cards) || cards.length === 0) return res.status(400).json({ error: 'No cards provided' });
-  if (cards.length > LIMITS.bulkCards) fail(400, `Too many cards in one request (max ${LIMITS.bulkCards})`);
-  // Cards with an empty side are skipped (the client reports "added n of m"); wrong types are rejected.
-  const valid = cards.map((c, i) => {
-    if (!c || typeof c !== 'object') fail(400, `Card ${i + 1} is invalid`);
-    return {
-      front: textField(c.front, `Card ${i + 1} front`, { max: LIMITS.cardSide, required: false }),
-      back:  textField(c.back,  `Card ${i + 1} back`,  { max: LIMITS.cardSide, required: false }),
-    };
-  }).filter(c => c.front && c.back);
+  const valid = cardList(cards, LIMITS.bulkCards);
   const insert = db.prepare('INSERT INTO cards (id, deck_id, front, back, created_at) VALUES (?, ?, ?, ?, ?)');
   const created = [];
-  const tx = db.transaction(() => {
+  db.transaction(() => {
     for (const { front, back } of valid) {
       const id = uid(); const now = Date.now();
       insert.run(id, req.params.id, front, back, now);
       created.push(mapCard({ id, deck_id: req.params.id, front, back, created_at: now }));
     }
-  });
-  tx();
+  })();
   res.json({ created });
 });
 
 app.put('/api/decks/:id/cards/:cardId', requireAuth, (req, res) => {
-  const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
-  if (!deck) return res.status(404).json({ error: 'Deck not found' });
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
   const body = req.body ?? {};
   const front = textField(body.front, 'Front', { max: LIMITS.cardSide });
   const back  = textField(body.back,  'Back',  { max: LIMITS.cardSide });
@@ -590,132 +822,185 @@ app.put('/api/decks/:id/cards/:cardId', requireAuth, (req, res) => {
 });
 
 app.delete('/api/decks/:id/cards/:cardId', requireAuth, (req, res) => {
-  const deck = db.prepare('SELECT id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
-  if (!deck) return res.status(404).json({ error: 'Deck not found' });
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
   db.prepare('DELETE FROM cards WHERE id = ? AND deck_id = ?').run(req.params.cardId, req.params.id);
   res.json({ ok: true });
 });
 
-// ── Reviews (spaced repetition) ───────────────────────────────────────────────
+// Bulk actions on selected cards. Only the user's own cards are ever affected.
+const OWN_CARDS = `id IN (SELECT value FROM json_each(@ids))
+  AND deck_id IN (SELECT id FROM decks WHERE user_id = @userId)`;
+
+app.post('/api/cards/delete', requireAuth, (req, res) => {
+  const ids = idList(req.body?.ids);
+  const r = db.prepare(`DELETE FROM cards WHERE ${OWN_CARDS}`).run({ ids, userId: req.session.userId });
+  res.json({ deleted: r.changes });
+});
+
+app.post('/api/cards/move', requireAuth, (req, res) => {
+  const ids = idList(req.body?.ids);
+  const target = typeof req.body?.deckId === 'string' && ownedDeck(req.body.deckId, req.session.userId);
+  if (!target) fail(404, 'Deck not found');
+  const r = db.prepare(`UPDATE cards SET deck_id = @deckId WHERE ${OWN_CARDS}`)
+    .run({ ids, userId: req.session.userId, deckId: target.id });
+  res.json({ moved: r.changes });
+});
+
+app.post('/api/cards/reset', requireAuth, (req, res) => {
+  const ids = idList(req.body?.ids);
+  const r = db.prepare(`
+    UPDATE cards SET state = 'new', step = 0, ease = 2.5, interval = 0, due = 0, reviews = 0, lapses = 0, last_review = NULL
+    WHERE ${OWN_CARDS}
+  `).run({ ids, userId: req.session.userId });
+  res.json({ reset: r.changes });
+});
+
+// ── Studying ──────────────────────────────────────────────────────────────────
+// What to study now: learning cards (including ones due within the learn-ahead
+// window), reviews due today, and new cards up to each deck's daily limit.
+function studyQueue(userId, now, tz, deckId = null) {
+  const decks = deckSummaries(userId, now, tz, deckId);
+  const scope = deckId ? { userId, deckId } : { userId };
+  const base = `SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''}`;
+  const learnAhead = now + Scheduler.CONFIG.learnAheadMinutes * MINUTE_MS;
+  const learning = db.prepare(`${base} AND c.state IN ('learning', 'relearning') AND c.due <= @until ORDER BY c.due LIMIT ${LIMITS.queue}`)
+    .all({ ...scope, until: learnAhead });
+  const review = db.prepare(`${base} AND c.state = 'review' AND c.due <= @now ORDER BY c.due LIMIT ${LIMITS.queue}`)
+    .all({ ...scope, now });
+  const newStmt = db.prepare(`SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE c.deck_id = ? AND c.state = 'new' ORDER BY c.created_at, c.rowid LIMIT ?`);
+  const fresh = decks.filter(d => d.newCount > 0).flatMap(d => newStmt.all(d.id, d.newCount));
+
+  const all = [...learning, ...review, ...fresh];
+  const cards = all.slice(0, LIMITS.queue).map(c => ({ ...mapCard(c), deckName: c.deck_name }));
+  const next = db.prepare(`SELECT MIN(c.due) AS due FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''} AND c.state != 'new' AND c.due > @now`)
+    .get({ ...scope, now }).due;
+  return {
+    cards,
+    counts: { learning: learning.length, review: review.length, new: fresh.length },
+    truncated: all.length > cards.length,
+    nextDue: next ?? null,
+  };
+}
+
+app.get('/api/study', requireAuth, (req, res) => {
+  res.json(studyQueue(req.session.userId, Date.now(), req.tz));
+});
+
+app.get('/api/decks/:id/study', requireAuth, (req, res) => {
+  if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
+  res.json(studyQueue(req.session.userId, Date.now(), req.tz, req.params.id));
+});
+
+// Record an answer. `practice` answers (cram, reverse, retry) are logged but leave the
+// schedule alone. `clientId` makes retries safe: the same answer is never applied twice.
 app.post('/api/cards/:id/review', requireAuth, (req, res) => {
-  const { rating } = req.body ?? {};
+  const { rating, practice = false, clientId = null } = req.body ?? {};
   if (![1, 2, 3, 4].includes(rating)) return res.status(400).json({ error: 'Invalid rating (1-4)' });
-  const card = db.prepare(`
-    SELECT c.* FROM cards c
-    JOIN decks d ON d.id = c.deck_id
-    WHERE c.id = ? AND d.user_id = ?
-  `).get(req.params.id, req.session.userId);
+  if (typeof practice !== 'boolean') fail(400, 'Invalid practice flag');
+  if (clientId !== null && !(typeof clientId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(clientId))) fail(400, 'Invalid client id');
+  const userId = req.session.userId;
+  if (clientId && db.prepare('SELECT 1 FROM reviews WHERE user_id = ? AND client_id = ?').get(userId, clientId)) {
+    const card = ownedCard(req.params.id, userId);
+    return res.json({ card: card ? mapCard(card) : null, duplicate: true });
+  }
+  const card = ownedCard(req.params.id, userId);
   if (!card) return res.status(404).json({ error: 'Card not found' });
-  const prevInterval = card.interval ?? 0;
-  const next = applySR(card, rating);
   const now = Date.now();
-  const tx = db.transaction(() => {
-    db.prepare(`
-      UPDATE cards SET ease = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?
-      WHERE id = ?
-    `).run(next.ease, next.interval, next.due, next.reviews, next.lapses, now, card.id);
-    db.prepare(`
-      INSERT INTO reviews (card_id, user_id, rating, prev_interval, new_interval, ts)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(card.id, req.session.userId, rating, prevInterval, next.interval, now);
-    db.prepare(`UPDATE decks SET last_studied = ? WHERE id = ?`).run(now, card.deck_id);
-  });
-  tx();
-  res.json({ ...next, lastReview: now });
+  db.transaction(() => {
+    if (practice) {
+      db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, client_id)
+        VALUES (?, ?, ?, 'practice', ?, ?, ?, ?)`).run(card.id, userId, rating, card.interval, card.interval, now, clientId);
+    } else {
+      const next = Scheduler.schedule(mapCard(card), rating, now, { tz: req.tz });
+      const before = { state: card.state, step: card.step, ease: card.ease, interval: card.interval, due: card.due,
+        reviews: card.reviews, lapses: card.lapses, last_review: card.last_review };
+      db.prepare(`UPDATE cards SET state = ?, step = ?, ease = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?
+        WHERE id = ?`).run(next.state, next.step, next.ease, next.interval, next.due, next.reviews, next.lapses, now, card.id);
+      db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, client_id, prev_card)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(card.id, userId, rating, next.kind, card.interval, next.interval, now, clientId, JSON.stringify(before));
+    }
+    db.prepare('UPDATE decks SET last_studied = ? WHERE id = ?').run(now, card.deck_id);
+  })();
+  res.json({ card: mapCard(ownedCard(card.id, userId)) });
+});
+
+// Undo an answer, restoring the card exactly as it was. Only a card's latest answer can be undone.
+app.post('/api/reviews/:clientId/undo', requireAuth, (req, res) => {
+  const userId = req.session.userId;
+  const review = db.prepare('SELECT * FROM reviews WHERE user_id = ? AND client_id = ?').get(userId, req.params.clientId);
+  if (!review) return res.status(404).json({ error: 'Answer not found' });
+  if (review.card_id) {
+    const latest = db.prepare('SELECT MAX(id) AS id FROM reviews WHERE card_id = ?').get(review.card_id).id;
+    if (latest !== review.id) fail(409, 'Only the most recent answer for a card can be undone');
+  }
+  db.transaction(() => {
+    if (review.card_id && review.prev_card) {
+      const p = JSON.parse(review.prev_card);
+      db.prepare(`UPDATE cards SET state = ?, step = ?, ease = ?, interval = ?, due = ?, reviews = ?, lapses = ?, last_review = ?
+        WHERE id = ?`).run(p.state, p.step, p.ease, p.interval, p.due, p.reviews, p.lapses, p.last_review, review.card_id);
+    }
+    db.prepare('DELETE FROM reviews WHERE id = ?').run(review.id);
+  })();
+  const card = review.card_id && ownedCard(review.card_id, userId);
+  res.json({ card: card ? mapCard(card) : null });
 });
 
 // ── Stats ─────────────────────────────────────────────────────────────────────
 app.get('/api/stats', requireAuth, (req, res) => {
   const userId = req.session.userId;
   const now = Date.now();
-  const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
-  const todayMs = dayStart.getTime();
+  const tz = req.tz;
+  const dayStart = n => Scheduler.addStudyDays(now, n, tz);   // start of the study day n days from today
 
-  const totalCards = db.prepare(`
-    SELECT COUNT(*) as n FROM cards c JOIN decks d ON d.id = c.deck_id WHERE d.user_id = ?
-  `).get(userId).n;
+  const decks = deckSummaries(userId, now, tz);
+  const sum = key => decks.reduce((n, d) => n + d[key], 0);
 
-  const dueNow = db.prepare(`
-    SELECT COUNT(*) as n FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND c.due <= ?
-  `).get(userId, now).n;
+  // Answers per study day for the last 14 days (oldest first), for the sparkline.
+  const starts = Array.from({ length: 15 }, (_, i) => dayStart(i - 13));
+  const recent = db.prepare('SELECT ts, rating FROM reviews WHERE user_id = ? AND ts >= ?').all(userId, starts[0]);
+  const sparkline = starts.slice(0, 14).map((start, i) => recent.filter(r => r.ts >= start && r.ts < starts[i + 1]).length);
+  const reviewsToday = sparkline[13];
 
-  const newCards = db.prepare(`
-    SELECT COUNT(*) as n FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND c.reviews = 0
-  `).get(userId).n;
+  // Accuracy: share of answers in the last 7 days that weren't "Again" (same rule as the results screen).
+  const week = recent.filter(r => r.ts >= starts[7]);
+  const accuracy = week.length ? Math.round(100 * week.filter(r => r.rating > 1).length / week.length) : null;
 
-  const reviewsToday = db.prepare(`
-    SELECT COUNT(*) as n FROM reviews WHERE user_id = ? AND ts >= ?
-  `).get(userId, todayMs).n;
-
-  const totalReviews = db.prepare(`SELECT COUNT(*) as n FROM reviews WHERE user_id = ?`).get(userId).n;
-
-  const last7 = db.prepare(`
-    SELECT SUM(CASE WHEN rating >= 3 THEN 1 ELSE 0 END) as good, COUNT(*) as total
-    FROM reviews WHERE user_id = ? AND ts >= ?
-  `).get(userId, now - 7 * DAY_MS);
-  const accuracy = last7.total > 0 ? Math.round(100 * last7.good / last7.total) : null;
-
-  // Streak: consecutive days (back from today) with at least 1 review
-  const reviewDays = db.prepare(`
-    SELECT DISTINCT date(ts/1000, 'unixepoch', 'localtime') as day
-    FROM reviews WHERE user_id = ? ORDER BY day DESC
-  `).all(userId).map(r => r.day);
-
-  const today     = new Date().toISOString().slice(0, 10);
-  const yesterday = new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
+  // Streak: consecutive study days with at least one answer, counting back from today
+  // (or from yesterday, if nothing has been studied yet today).
+  const anyBetween = db.prepare('SELECT 1 FROM reviews WHERE user_id = ? AND ts >= ? AND ts < ? LIMIT 1');
   let streak = 0;
-  let cursor = reviewDays[0] === today ? today : (reviewDays[0] === yesterday ? yesterday : null);
-  if (cursor) {
-    const daySet = new Set(reviewDays);
-    while (daySet.has(cursor)) {
-      streak++;
-      const d = new Date(cursor); d.setDate(d.getDate() - 1);
-      cursor = d.toISOString().slice(0, 10);
-    }
-  }
+  for (let k = reviewsToday ? 0 : -1; streak < 3650 && anyBetween.get(userId, dayStart(k), dayStart(k + 1)); k--) streak++;
 
-  // Reviews per day for last 14 days (for sparkline)
-  const sparkline = [];
-  for (let i = 13; i >= 0; i--) {
-    const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - i);
-    const start = d.getTime();
-    const end   = start + DAY_MS;
-    const n = db.prepare(`SELECT COUNT(*) as n FROM reviews WHERE user_id = ? AND ts >= ? AND ts < ?`)
-      .get(userId, start, end).n;
-    sparkline.push(n);
-  }
-
-  res.json({ totalCards, newCards, dueNow, reviewsToday, totalReviews, accuracy, streak, sparkline });
-});
-
-// All due cards across all the user's decks (for the "review everything" mode)
-app.get('/api/due', requireAuth, (req, res) => {
-  const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
-  const cards = db.prepare(`
-    SELECT c.*, d.name as deck_name FROM cards c
-    JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND c.due <= ?
-    ORDER BY c.due ASC LIMIT ?
-  `).all(req.session.userId, Date.now(), limit);
-  res.json(cards.map(c => ({ ...mapCard(c), deckName: c.deck_name })));
+  const totalReviews = db.prepare('SELECT COUNT(*) AS n FROM reviews WHERE user_id = ?').get(userId).n;
+  res.json({
+    totalCards:   sum('cardCount'),
+    newCards:     sum('newTotal'),
+    newToday:     sum('newCount'),
+    learningNow:  sum('learningCount'),
+    dueNow:       sum('dueCount'),
+    reviewsToday, totalReviews, accuracy, streak, sparkline,
+  });
 });
 
 // ── Search ────────────────────────────────────────────────────────────────────
 app.get('/api/search', requireAuth, (req, res) => {
   const raw = typeof req.query.q === 'string' ? req.query.q : '';
-  const q = raw.trim().toLowerCase().slice(0, LIMITS.searchQuery);
+  const q = fold(raw.trim()).slice(0, LIMITS.searchQuery);
   if (!q) return res.json({ decks: [], cards: [] });
-  const like = `%${q}%`;
+  // Escape LIKE wildcards so "%" and "_" match themselves.
+  const like = `%${q.replace(/[\\%_]/g, ch => '\\' + ch)}%`;
   const decks = db.prepare(`
-    SELECT * FROM decks WHERE user_id = ? AND (lower(name) LIKE ? OR lower(description) LIKE ?)
+    SELECT * FROM decks WHERE user_id = ? AND (fold(name) LIKE ? ESCAPE '\\' OR fold(description) LIKE ? ESCAPE '\\')
     ORDER BY created_at DESC LIMIT 10
-  `).all(req.session.userId, like, like).map(d => mapDeck(d, 0, 0));
+  `).all(req.session.userId, like, like).map(d => mapDeck(d));
   const cards = db.prepare(`
     SELECT c.*, d.name as deck_name FROM cards c
     JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND (lower(c.front) LIKE ? OR lower(c.back) LIKE ?)
+    WHERE d.user_id = ? AND (fold(c.front) LIKE ? ESCAPE '\\' OR fold(c.back) LIKE ? ESCAPE '\\')
     ORDER BY c.last_review DESC NULLS LAST, c.created_at DESC LIMIT 30
   `).all(req.session.userId, like, like).map(c => ({ ...mapCard(c), deckName: c.deck_name }));
   res.json({ decks, cards });
@@ -763,31 +1048,59 @@ app.put('/api/exams/:id', requireAuth, (req, res) => {
 });
 
 app.delete('/api/exams/:id', requireAuth, (req, res) => {
+  // The exams_unlink_decks trigger clears the link on any decks that pointed at it.
   const r = db.prepare('DELETE FROM exams WHERE id = ? AND user_id = ?').run(req.params.id, req.session.userId);
   if (r.changes === 0) return res.status(404).json({ error: 'Exam not found' });
   res.json({ ok: true });
 });
 
-// ── Settings (BYOK API key) ───────────────────────────────────────────────────
+// ── Settings ──────────────────────────────────────────────────────────────────
 app.get('/api/settings', requireAuth, (req, res) => {
-  const u = db.prepare('SELECT api_key_enc, api_provider FROM users WHERE id = ?').get(req.session.userId);
-  res.json({ hasKey: !!u?.api_key_enc, provider: u?.api_provider || 'anthropic' });
+  const u = db.prepare('SELECT api_key_enc, api_provider, new_per_day FROM users WHERE id = ?').get(req.session.userId);
+  res.json({ hasKey: !!u?.api_key_enc, provider: u?.api_provider || 'anthropic', newPerDay: u?.new_per_day ?? 20 });
 });
 
-app.put('/api/settings/api-key', requireAuth, (req, res) => {
+app.put('/api/settings', requireAuth, (req, res) => {
+  const n = req.body?.newPerDay;
+  if (!Number.isInteger(n) || n < 0 || n > LIMITS.newPerDay) fail(400, `New cards per day must be a whole number from 0 to ${LIMITS.newPerDay}`);
+  db.prepare('UPDATE users SET new_per_day = ? WHERE id = ?').run(n, req.session.userId);
+  res.json({ newPerDay: n });
+});
+
+// Ask the provider whether a key works before saving it. 'unknown' when it can't be reached.
+async function checkApiKey(provider, key) {
+  const [url, headers] = provider === 'openai'
+    ? [`${OPENAI_API_URL}/v1/models`,    { authorization: `Bearer ${key}` }]
+    : [`${ANTHROPIC_API_URL}/v1/models`, { 'x-api-key': key, 'anthropic-version': '2023-06-01' }];
+  try {
+    const r = await fetch(url, { headers, signal: AbortSignal.timeout(10 * 1000) });
+    if (r.status === 401 || r.status === 403) return 'rejected';
+    return r.ok ? 'ok' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+app.put('/api/settings/api-key', requireAuth, async (req, res) => {
   const { apiKey, provider } = req.body ?? {};
   const trimmed = textField(apiKey, 'API key', { max: LIMITS.apiKey });
   const prov = provider === 'openai' ? 'openai' : 'anthropic';
+  const label = prov === 'openai' ? 'OpenAI' : 'Anthropic';
   if (prov === 'anthropic' && !trimmed.startsWith('sk-ant-')) {
     return res.status(400).json({ error: 'Anthropic keys start with "sk-ant-"' });
   }
   if (prov === 'openai' && !trimmed.startsWith('sk-')) {
     return res.status(400).json({ error: 'OpenAI keys start with "sk-"' });
   }
+  const check = await checkApiKey(prov, trimmed);
+  if (check === 'rejected') fail(400, `${label} didn't accept this key. Check it was copied in full.`);
   const enc = encryptSecret(trimmed);
   db.prepare('UPDATE users SET api_key_enc = ?, api_provider = ? WHERE id = ?')
     .run(enc, prov, req.session.userId);
-  res.json({ hasKey: true, provider: prov });
+  res.json({
+    hasKey: true, provider: prov,
+    ...(check === 'unknown' ? { warning: `Couldn't confirm the key with ${label} right now; it's saved anyway.` } : {}),
+  });
 });
 
 app.delete('/api/settings/api-key', requireAuth, (req, res) => {
@@ -813,8 +1126,7 @@ function extractCards(text) {
 }
 
 app.post('/api/decks/:id/generate', requireAuth, generateLimiter, async (req, res) => {
-  const deck = db.prepare('SELECT id, name FROM decks WHERE id = ? AND user_id = ?')
-    .get(req.params.id, req.session.userId);
+  const deck = ownedDeck(req.params.id, req.session.userId);
   if (!deck) return res.status(404).json({ error: 'Deck not found' });
 
   const user = db.prepare('SELECT api_key_enc, api_provider FROM users WHERE id = ?').get(req.session.userId);
@@ -849,7 +1161,7 @@ Output JSON only, no prose before or after, exactly:
   try {
     let raw = '';
     if (provider === 'anthropic') {
-      const resp = await fetch('https://api.anthropic.com/v1/messages', {
+      const resp = await fetch(`${ANTHROPIC_API_URL}/v1/messages`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -870,7 +1182,7 @@ Output JSON only, no prose before or after, exactly:
       const data = await resp.json();
       raw = data?.content?.[0]?.text || '';
     } else {
-      const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+      const resp = await fetch(`${OPENAI_API_URL}/v1/chat/completions`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',

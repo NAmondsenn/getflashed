@@ -4,68 +4,9 @@ const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
-const fs = require('node:fs');
-const net = require('node:net');
-const os = require('node:os');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-
-const ROOT = path.join(__dirname, '..');
-const rnd = () => crypto.randomBytes(9).toString('base64url');
-
-function freePort() {
-  return new Promise(resolve => {
-    const srv = net.createServer().listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-async function startServer(env = {}, dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'getflashed-test-'))) {
-  const port = await freePort();
-  const proc = spawn(process.execPath, ['server.js'], {
-    cwd: ROOT,
-    env: {
-      ...process.env,
-      PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir,
-      SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
-      DATA_KEY: crypto.randomBytes(32).toString('hex'),
-      ...env,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let output = '';
-  proc.stdout.on('data', d => { output += d; });
-  proc.stderr.on('data', d => { output += d; });
-  const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
-    if (proc.exitCode !== null) throw new Error(`server exited early:\n${output}`);
-    try { await fetch(base + '/api/auth/config'); break; } catch { await new Promise(r => setTimeout(r, 100)); }
-  }
-  return {
-    base, dataDir, proc, output: () => output,
-    stop: () => new Promise(resolve => { proc.once('exit', resolve); proc.kill(); }),
-  };
-}
-
-// Minimal cookie-keeping client.
-function client(base) {
-  let cookie = '';
-  const call = async (method, url, body, headers = {}) => {
-    const h = { ...headers };
-    if (body !== undefined) h['content-type'] = 'application/json';
-    if (cookie) h.cookie = cookie;
-    const r = await fetch(base + url, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
-    const setCookie = r.headers.get('set-cookie');
-    if (setCookie) cookie = setCookie.split(';')[0];
-    const text = await r.text();
-    let json; try { json = JSON.parse(text); } catch { json = undefined; }
-    return { status: r.status, json, text, headers: r.headers, setCookie };
-  };
-  call.cookie = () => cookie;
-  return call;
-}
+const { ROOT, rnd, tempDir, freePort, startServer, client } = require('./helpers');
 
 describe('hardened server', () => {
   let srv, A;
@@ -267,7 +208,7 @@ describe('startup', () => {
   test('refuses to start without secrets', async () => {
     const proc = spawn(process.execPath, ['server.js'], {
       cwd: ROOT,
-      env: { ...process.env, SESSION_SECRET: '', DATA_KEY: '', DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'getflashed-test-')), PORT: String(await freePort()) },
+      env: { ...process.env, SESSION_SECRET: '', DATA_KEY: '', DATA_DIR: tempDir(), PORT: String(await freePort()) },
       stdio: 'ignore',
     });
     const code = await new Promise(resolve => proc.once('exit', resolve));

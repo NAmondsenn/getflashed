@@ -22,48 +22,57 @@ let searchDebounce = null;
 let countdownTicker = null;
 
 // ── API ────────────────────────────────────────────────────────────────────
+// The server uses the browser's time zone for "today", streaks and due dates.
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const api = {
   async req(method, url, body) {
-    const opts = { method, credentials: 'same-origin' };
+    const opts = { method, credentials: 'same-origin', headers: { 'X-Timezone': TZ } };
     if (body !== undefined) {
-      opts.headers = { 'Content-Type': 'application/json' };
+      opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
     const r = await fetch(url, opts);
     // Proxies (e.g. Cloudflare when the server is down) answer with HTML, not JSON.
     const data = await r.json().catch(() => null);
-    if (!r.ok) throw new Error(data?.error || `Request failed (${r.status})`);
+    if (!r.ok) throw Object.assign(new Error(data?.error || `Request failed (${r.status})`), { status: r.status });
     if (data === null) throw new Error('Unexpected response from the server');
     return data;
   },
   get:   url      => api.req('GET',    url),
   post:  (url, b) => api.req('POST',   url, b),
   put:   (url, b) => api.req('PUT',    url, b),
-  patch: (url, b) => api.req('PATCH',  url, b),
-  del:   url      => api.req('DELETE', url),
+  del:   (url, b) => api.req('DELETE', url, b),
 };
 
 // ── Utils ──────────────────────────────────────────────────────────────────
 const now = () => Date.now();
 const DAY = 86400000;
 const shuffle = arr => { const a = [...arr]; for (let i = a.length-1; i>0; i--) { const j = Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; };
+const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+// "Just now", "5m ago", ... for past times only.
 const fmtDate = ts => {
   if (!ts) return 'Never';
-  const d = now() - ts;
+  const d = Math.max(0, now() - ts);
   if (d < 60000)     return 'Just now';
   if (d < 3600000)   return `${Math.floor(d/60000)}m ago`;
   if (d < 86400000)  return `${Math.floor(d/3600000)}h ago`;
   if (d < 604800000) return `${Math.floor(d/86400000)}d ago`;
   return new Date(ts).toLocaleDateString();
 };
-const fmtInterval = days => {
-  if (days <= 0)   return '<10m';
-  if (days < 1)    return Math.round(days * 24 * 60) + 'm';
-  if (days < 30)   return days + 'd';
-  if (days < 365)  return Math.round(days / 30) + 'mo';
-  return Math.round(days / 365) + 'y';
+// "in 10m", "in 3h", "tomorrow", "in 4 days", "on 12 Dec" for future times.
+const fmtUntil = ts => {
+  const d = ts - now();
+  if (d <= 60000)     return 'now';
+  if (d < 3600000)    return `in ${Math.round(d / 60000)}m`;
+  if (d < 86400000)   return `in ${Math.round(d / 3600000)}h`;
+  const days = Math.round(d / 86400000);
+  if (days === 1)     return 'tomorrow';
+  if (days < 14)      return `in ${days} days`;
+  return 'on ' + new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 };
-const isMac = /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+const platform = navigator.userAgentData?.platform || navigator.userAgent;
+const isMac = /Mac|iPhone|iPad|iPod/i.test(platform);
 const cmdKey = isMac ? '⌘' : 'Ctrl';
 
 // ── Exam helpers ───────────────────────────────────────────────────────────
@@ -102,6 +111,8 @@ function fmtCountdown(targetMs) {
   else                 { main = `${secs}s`;          sub = 'starts soon';                     urgency = 1; }
   return { main, sub, urgency, past: false };
 }
+// When an exam finishes (2 hours if no duration was given).
+const examEnd = ex => ex.examAt + (ex.durationMin ?? 120) * 60000;
 function urgencyClass(u) { return u === 1 ? 'urgent-1' : u === 2 ? 'urgent-2' : u === 3 ? 'urgent-3' : ''; }
 function nextUpcomingExam() {
   const now = Date.now();
@@ -144,27 +155,75 @@ function updateCountdownsInDom() {
   });
 }
 
-// ── SR algorithm (mirror of server) ────────────────────────────────────────
-function applySR(card, rating) {
-  let ease     = card.ease     ?? 2.5;
-  let interval = card.interval ?? 0;
-  if (rating === 1) {
-    ease = Math.max(1.3, ease - 0.2);
-    interval = 0;
-  } else if (rating === 2) {
-    ease = Math.max(1.3, ease - 0.15);
-    interval = interval === 0 ? 1 : Math.max(1, Math.round(interval * 1.2));
-  } else if (rating === 3) {
-    if (interval === 0)      interval = 1;
-    else if (interval === 1) interval = 6;
-    else                     interval = Math.round(interval * ease);
-  } else if (rating === 4) {
-    ease = Math.min(3.5, ease + 0.15);
-    if (interval === 0) interval = 4;
-    else                interval = Math.round(interval * ease * 1.3);
-  }
-  return { ease, interval };
+// ── Saving answers ─────────────────────────────────────────────────────────
+// Answers are queued and sent in order, retrying with backoff while offline. The
+// queue survives a reload (localStorage), and each answer carries a client id so a
+// retry after a lost response is never counted twice.
+const reviewSync = {
+  queue: [], busy: false, failures: 0, timer: null, userId: null,
+  key() { return `gf.pendingAnswers.${this.userId}`; },
+  load(userId) {
+    this.userId = userId;
+    try { this.queue = JSON.parse(localStorage.getItem(this.key()) || '[]'); } catch { this.queue = []; }
+    this.run();
+  },
+  save() {
+    try { localStorage.setItem(this.key(), JSON.stringify(this.queue)); } catch {}
+    updateSyncStatus();
+  },
+  enqueue(item) { this.queue.push(item); this.save(); this.run(); },
+  // Drop an answer that hasn't been sent yet (undo). Returns true if it was still queued.
+  remove(clientId) {
+    const i = this.queue.findIndex(x => x.clientId === clientId);
+    if (i < 0 || (i === 0 && this.busy)) return false;
+    this.queue.splice(i, 1);
+    this.save();
+    return true;
+  },
+  async run() {
+    if (this.busy || !this.queue.length) return;
+    this.busy = true;
+    clearTimeout(this.timer);
+    while (this.queue.length) {
+      const { cardId, rating, practice, clientId } = this.queue[0];
+      try {
+        await api.post(`/api/cards/${cardId}/review`, { rating, practice, clientId });
+      } catch (e) {
+        const permanent = e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+        if (!permanent) {
+          this.failures++;
+          this.timer = setTimeout(() => this.run(), Math.min(30000, 1000 * 2 ** this.failures));
+          break;
+        }
+        notify(`An answer couldn't be saved: ${e.message}`);   // e.g. the card was deleted meanwhile
+      }
+      this.queue.shift();
+      this.failures = 0;
+      this.save();
+    }
+    this.busy = false;
+    updateSyncStatus();
+  },
+  // Resolves when everything is saved, or after `ms`.
+  async flush(ms = 5000) {
+    this.run();
+    const until = Date.now() + ms;
+    while (this.queue.length && Date.now() < until) await new Promise(r => setTimeout(r, 100));
+    return this.queue.length === 0;
+  },
+};
+window.addEventListener('online', () => { reviewSync.failures = 0; reviewSync.run(); });
+
+function updateSyncStatus() {
+  const el = document.getElementById('sync-status');
+  if (!el) return;
+  const n = reviewSync.queue.length;
+  el.textContent = !n ? '' : reviewSync.failures ? `Offline · ${plural(n, 'answer')} waiting to save` : 'Saving…';
+  el.classList.toggle('offline', n > 0 && reviewSync.failures > 0);
 }
+
+// Errors and notices. (Phase 3 replaces this with toasts.)
+function notify(message) { alert(message); }
 
 // ── Markdown + LaTeX rendering ─────────────────────────────────────────────
 function renderRich(target, text) {
@@ -258,7 +317,7 @@ const parseImportFile = file => new Promise((res, rej) => {
     try {
       const d = JSON.parse(e.target.result);
       if (!d.name || !Array.isArray(d.cards)) throw new Error();
-      res({ name: d.name, description: d.description || '', cards: d.cards.map(c => ({ front: String(c.front||''), back: String(c.back||'') })) });
+      res({ name: String(d.name), description: String(d.description || ''), cards: d.cards.map(c => ({ front: String(c?.front || ''), back: String(c?.back || '') })) });
     } catch { rej(new Error('Invalid file')); }
   };
   r.readAsText(file);
@@ -268,7 +327,6 @@ const parseImportFile = file => new Promise((res, rej) => {
 const SEP_MAP = {
   auto:      null,
   tab:       '\t',
-  'em-dash': ' — ',
   dash:      ' - ',
   colon:     ': ',
   equals:    ' = ',
@@ -327,25 +385,49 @@ const A = {
   async openSettings() {
     try {
       state.settings = await api.get('/api/settings');
-    } catch { state.settings = { hasKey: false, provider: 'anthropic' }; }
+    } catch { state.settings = { hasKey: false, provider: 'anthropic', newPerDay: 20 }; }
     state.modal = { type: 'settings' };
     render();
   },
   async saveApiKey(provider, apiKey) {
     try {
       const r = await api.put('/api/settings/api-key', { provider, apiKey });
-      state.settings = r;
+      state.settings = { ...state.settings, ...r };
       state.modal = null;
       render();
-    } catch (e) { alert(e.message); }
+      if (r.warning) notify(r.warning);
+    } catch (e) { notify(e.message); }
   },
   async removeApiKey() {
     if (!confirm('Remove your stored API key?')) return;
     try {
       const r = await api.del('/api/settings/api-key');
-      state.settings = r;
+      state.settings = { ...state.settings, ...r };
       render();
-    } catch (e) { alert(e.message); }
+    } catch (e) { notify(e.message); }
+  },
+  async saveNewPerDay(n) {
+    try {
+      const r = await api.put('/api/settings', { newPerDay: n });
+      state.settings = { ...state.settings, ...r };
+      await Promise.all([refreshDecks(), refreshStats()]);
+      return true;
+    } catch (e) { notify(e.message); return false; }
+  },
+  async changePassword(currentPassword, newPassword) {
+    await api.post('/api/account/password', { currentPassword, newPassword });
+  },
+  async signOutOthers() {
+    try {
+      const r = await api.post('/api/account/sign-out-others');
+      notify(r.signedOut ? `Signed out ${plural(r.signedOut, 'other session')}.` : 'No other sessions were signed in.');
+    } catch (e) { notify(e.message); }
+  },
+  async deleteAccount(password) {
+    await api.del('/api/account', { password });
+    Object.assign(state, { user: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'auth', authMode: 'login', overlay: null, settings: null, modal: null });
+    try { state.signupOpen = (await api.get('/api/auth/config')).signupOpen; } catch {}
+    render();
   },
   async generateCards(deckId, mode, input, count) {
     const r = await api.post(`/api/decks/${deckId}/generate`, { mode, input, count });
@@ -402,13 +484,17 @@ const A = {
       render();
     } catch (err) { alert(err.message); }
   },
+  // Returns true if the exam was deleted.
   async deleteExam(id) {
-    if (!confirm('Delete this exam?')) return;
+    if (!confirm('Delete this exam?')) return false;
     try {
       await api.del(`/api/exams/${id}`);
       state.exams = state.exams.filter(e => e.id !== id);
+      for (const d of state.decks) if (d.examId === id) d.examId = null;
+      if (state.activeDeck?.examId === id) state.activeDeck.examId = null;
       render();
-    } catch (err) { alert(err.message); }
+      return true;
+    } catch (err) { notify(err.message); return false; }
   },
   openExams() {
     state.view = 'exams';
@@ -456,18 +542,14 @@ const A = {
       state.activeDeck.cards = state.activeDeck.cards || [];
       state.activeDeck.cards.push(card);
     }
-    const d = state.decks.find(x => x.id === deckId);
-    if (d) { d.cardCount = (d.cardCount || 0) + 1; d.dueCount = (d.dueCount || 0) + 1; }
-    refreshStats();
+    refreshCounts();
   },
   async bulkAddCards(deckId, cards) {
     const created = await postCardsInBatches(deckId, cards);
     if (state.activeDeck?.id === deckId) {
       state.activeDeck.cards = (state.activeDeck.cards || []).concat(created);
     }
-    const d = state.decks.find(x => x.id === deckId);
-    if (d) { d.cardCount = (d.cardCount || 0) + created.length; d.dueCount = (d.dueCount || 0) + created.length; }
-    refreshStats();
+    refreshCounts();
     return created.length;
   },
   async updateCard(deckId, cardId, front, back) {
@@ -483,94 +565,56 @@ const A = {
   async deleteCard(deckId, cardId) {
     try {
       await api.del(`/api/decks/${deckId}/cards/${cardId}`);
-      let wasDue = false;
       if (state.activeDeck?.id === deckId && state.activeDeck.cards) {
-        const c = state.activeDeck.cards.find(x => x.id === cardId);
-        if (c) wasDue = (c.due || 0) <= Date.now();
         state.activeDeck.cards = state.activeDeck.cards.filter(c => c.id !== cardId);
       }
-      const d = state.decks.find(x => x.id === deckId);
-      if (d) {
-        if (d.cardCount > 0) d.cardCount--;
-        if (wasDue && d.dueCount > 0) d.dueCount--;
-      }
-      refreshStats();
+      refreshCounts();
       render();
-    } catch (e) { alert(e.message); }
+    } catch (e) { notify(e.message); }
   },
   async importDeck(file) {
     try {
       const data = await parseImportFile(file);
-      const deck = await api.post('/api/decks', { name: data.name, description: data.description });
-      const valid = data.cards.filter(c => c.front && c.back);
-      if (valid.length > 0) {
-        const created = await postCardsInBatches(deck.id, valid);
-        deck.cardCount = created.length;
-        deck.dueCount = created.length;
-      } else {
-        deck.cardCount = 0;
-        deck.dueCount = 0;
-      }
-      state.decks.unshift(deck);
+      // One request, one transaction: a failed import never leaves an empty deck behind.
+      const r = await api.post('/api/decks/import', data);
+      state.decks.unshift(r.deck);
       refreshStats();
       render();
+      if (r.created < data.cards.length) notify(`Imported ${r.created} of ${data.cards.length} cards (the rest had an empty side).`);
     } catch (e) {
-      alert(e.message === 'Invalid file' ? 'Could not import. Check the file format.' : e.message);
+      notify(e.message === 'Invalid file' ? 'Could not import. Check the file format.' : e.message);
     }
   },
-  startStudy(deckId, opts = {}) {
-    const deck = state.activeDeck;
-    if (!deck?.cards?.length) return;
-    const { mode = 'smart', reverse = false, fromUnknown = false } = opts;
-    let pool = deck.cards;
-    if (fromUnknown && state.study?.unknownIds?.size > 0) {
-      const ids = state.study.unknownIds;
-      pool = deck.cards.filter(c => ids.has(c.id));
-    } else if (mode === 'due') {
-      pool = deck.cards.filter(c => (c.due || 0) <= Date.now());
-    } else if (mode === 'smart') {
-      const due = deck.cards.filter(c => (c.due || 0) <= Date.now());
-      if (due.length > 0) pool = due;
-      else pool = deck.cards.filter(c => (c.reviews || 0) === 0).slice(0, 20);
-      if (pool.length === 0) pool = deck.cards;
-    }
-    if (pool.length === 0) return;
-    state.study = {
-      deckId,
-      cards:        shuffle(pool),
-      currentIndex: 0,
-      isFlipped:    false,
-      reverse,
-      mode,
-      unknownIds:   new Set(),
-      ratings:      { 1: 0, 2: 0, 3: 0, 4: 0 },
-      startedAt:    Date.now(),
-    };
-    state.view = 'study';
-    render();
-  },
-  async startReviewAll() {
-    try {
-      const cards = await api.get('/api/due?limit=100');
-      if (!cards.length) return;
-      state.activeDeck = null;
-      state.study = {
-        deckId: null,
-        cards: shuffle(cards),
-        currentIndex: 0,
-        isFlipped: false,
-        reverse: false,
-        mode: 'review-all',
-        unknownIds: new Set(),
-        ratings: { 1: 0, 2: 0, 3: 0, 4: 0 },
-        startedAt: Date.now(),
-      };
-      state.view = 'study';
+  // Scheduled study for one deck (deckId) or all decks (null). If nothing is due, offer practice.
+  async startStudy(deckId) {
+    let q;
+    try { q = await api.get(deckId ? `/api/decks/${deckId}/study` : '/api/study'); }
+    catch (e) { notify(e.message); return; }
+    if (!q.cards.length) {
+      state.modal = { type: 'nothing-due', deckId, nextDue: q.nextDue };
       render();
-    } catch (e) { alert(e.message); }
+      return;
+    }
+    // Learning cards in due order, then today's reviews shuffled, then new cards in the order they were added.
+    const learning = q.cards.filter(Scheduler.isLearning).sort((a, b) => a.due - b.due);
+    const reviews  = shuffle(q.cards.filter(c => c.state === 'review'));
+    const fresh    = q.cards.filter(c => c.state === 'new');
+    if (!deckId) state.activeDeck = null;
+    beginSession({ deckId, cards: [...learning, ...reviews, ...fresh], practice: false, truncated: q.truncated });
+  },
+  // Practice (cram, reverse, retry missed): answers are logged but the schedule is left alone.
+  async practice(deckId, { reverse = false, cards = null } = {}) {
+    let pool = cards;
+    if (!pool) {
+      try { pool = state.activeDeck?.id === deckId && state.activeDeck.cards ? state.activeDeck.cards : await api.get(`/api/decks/${deckId}/cards`); }
+      catch (e) { notify(e.message); return; }
+    }
+    if (!pool.length) return;
+    state.modal = null;
+    beginSession({ deckId, cards: shuffle(pool), practice: true, reverse });
   },
   flipCard() {
-    if (!state.study) return;
+    if (!state.study?.current) return;
     state.study.isFlipped = !state.study.isFlipped;
     const inner = document.querySelector('.card-flip-inner');
     const acts  = document.querySelector('.rating-buttons');
@@ -579,36 +623,35 @@ const A = {
     if (acts)  acts.classList.toggle('hidden', !state.study.isFlipped);
     if (hint)  hint.style.opacity = state.study.isFlipped ? '0' : '1';
   },
-  async rateCard(rating) {
-    if (!state.study || !state.study.isFlipped) return;
+  rateCard(rating) {
     const s = state.study;
-    const card = s.cards[s.currentIndex];
-    s.ratings[rating] = (s.ratings[rating] || 0) + 1;
-    if (rating === 1) {
-      s.unknownIds.add(card.id);
-      // Re-insert this card later in the session
-      const reInsertAt = Math.min(s.cards.length, s.currentIndex + 1 + Math.floor(Math.random() * 5) + 3);
-      s.cards.splice(reInsertAt, 0, card);
-    } else {
-      s.unknownIds.delete(card.id);
-    }
-    // Fire-and-forget review submission
-    api.post(`/api/cards/${card.id}/review`, { rating }).then(newState => {
-      Object.assign(card, newState);
-    }).catch(() => {});
+    if (!s?.current || !s.isFlipped) return;
+    const card = s.current;
+    const answeredAt = Date.now();
+    const clientId = newId();
+    s.history.push({ clientId, card, before: { ...card }, queue: s.queue.slice(), done: s.done,
+      answers: s.answers, ratings: { ...s.ratings }, missed: new Map(s.missed) });
+    s.answers++;
+    s.ratings[rating]++;
+    if (rating === 1) s.missed.set(card.id, card);
 
-    const next = s.currentIndex + 1;
-    if (next >= s.cards.length) {
-      await refreshStats();
-      if (state.activeDeck) await reloadActiveDeckCards();
-      await refreshDecks();
-      state.view = 'results';
-      render();
+    let comesBack = false;
+    if (s.practice) {
+      // Practice: a missed card comes back a few cards later.
+      if (rating === 1) { s.queue.splice(Math.min(s.queue.length, 2 + Math.floor(Math.random() * 4)), 0, card); comesBack = true; }
     } else {
-      s.currentIndex = next;
-      s.isFlipped = false;
-      render();
+      // Same scheduler as the server, so learning cards come back at the right time even offline.
+      const { kind, ...next } = Scheduler.schedule(card, rating, answeredAt, { tz: TZ });
+      Object.assign(card, next, { lastReview: answeredAt });
+      if (Scheduler.isLearning(card)) { s.queue.push(card); comesBack = true; }
     }
+    if (!comesBack) s.done++;
+    reviewSync.enqueue({ cardId: card.id, rating, practice: s.practice, clientId });
+
+    s.current = pickNext(s, card);
+    s.isFlipped = false;
+    if (s.current) render();
+    else finishSession();
   },
 };
 
@@ -622,13 +665,67 @@ async function postCardsInBatches(deckId, cards, batchSize = 500) {
   return created;
 }
 
+// ── Study sessions ─────────────────────────────────────────────────────────
+const LEARN_AHEAD = Scheduler.CONFIG.learnAheadMinutes * 60000;
+
+function beginSession({ deckId, cards, practice, reverse = false, truncated = false }) {
+  state.study = {
+    deckId, practice, reverse, truncated,
+    queue:     cards.map(c => ({ ...c })),
+    current:   null,
+    isFlipped: false,
+    total:     new Set(cards.map(c => c.id)).size,
+    done:      0,                       // cards finished for this session (not coming back)
+    answers:   0,
+    ratings:   { 1: 0, 2: 0, 3: 0, 4: 0 },
+    missed:    new Map(),               // cards answered Again at least once
+    history:   [],                      // one entry per answer, for undo
+    startedAt: Date.now(),
+    finished:  false,
+  };
+  state.study.current = pickNext(state.study);
+  state.view = 'study';
+  render();
+}
+
+// Learning cards as soon as they're due; otherwise the next review or new card; if only
+// learning cards are left, show one early if it's due within the learn-ahead window.
+function pickNext(s, last = null) {
+  if (!s.queue.length) return null;
+  const take = i => s.queue.splice(i, 1)[0];
+  if (s.practice) return take(0);
+  const t = Date.now();
+  const earliest = pred => {
+    let best = -1;
+    s.queue.forEach((c, i) => { if (pred(c) && (best < 0 || c.due < s.queue[best].due)) best = i; });
+    return best;
+  };
+  let i = earliest(c => Scheduler.isLearning(c) && c.due <= t);
+  if (i < 0) i = s.queue.findIndex(c => !Scheduler.isLearning(c));
+  if (i < 0) i = earliest(c => c.due - t <= LEARN_AHEAD && c !== last);
+  if (i < 0) i = earliest(c => c.due - t <= LEARN_AHEAD);
+  return i < 0 ? null : take(i);
+}
+
+async function finishSession() {
+  const s = state.study;
+  s.finished = true;
+  s.current = null;
+  state.view = 'results';
+  render();
+  s.saved = await reviewSync.flush();
+  await Promise.all([refreshStats(), refreshDecks(), state.activeDeck ? reloadActiveDeckCards() : null]);
+  if (state.view === 'results' && state.study === s) render();
+}
+
 async function loadHome() {
   state.view = 'loading';
   render();
   try {
+    reviewSync.load(state.user.id);
     const [decks, stats, exams, settings] = await Promise.all([
       api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'),
-      api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic' })),
+      api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic', newPerDay: 20 })),
     ]);
     state.decks = decks;
     state.stats = stats;
@@ -648,8 +745,14 @@ async function refreshDecks() {
     const map = Object.fromEntries(decks.map(d => [d.id, d]));
     state.decks = state.decks.map(d => map[d.id] || d).filter(d => map[d.id]);
     for (const d of decks) if (!state.decks.find(x => x.id === d.id)) state.decks.push(d);
+    if (state.activeDeck && map[state.activeDeck.id]) {
+      const { cards } = state.activeDeck;
+      state.activeDeck = { ...map[state.activeDeck.id], cards };
+    }
   } catch {}
 }
+// Counts change after adding or deleting cards; fetch them quietly, shown on the next render.
+function refreshCounts() { refreshDecks(); refreshStats(); }
 async function reloadActiveDeckCards() {
   if (!state.activeDeck) return;
   try {
@@ -825,7 +928,7 @@ function statsStrip() {
     h('div', { cls: 'stat-cell' },
       h('div', { cls: 'stat-cell-label' }, 'Due Now'),
       h('div', { cls: `stat-cell-value${s.dueNow > 0 ? ' amber' : ''}` }, String(s.dueNow)),
-      h('div', { cls: 'stat-cell-sub' }, s.dueNow === 0 ? 'All caught up' : s.dueNow === 1 ? 'card waiting' : 'cards waiting'),
+      h('div', { cls: 'stat-cell-sub' }, s.newToday > 0 ? `+ ${s.newToday} new today` : s.dueNow === 0 ? 'All caught up' : 'reviews waiting'),
     ),
     h('div', { cls: 'stat-cell' },
       h('div', { cls: 'stat-cell-label' }, 'Reviews Today'),
@@ -834,11 +937,20 @@ function statsStrip() {
       sparkline,
     ),
     h('div', { cls: 'stat-cell' },
-      h('div', { cls: 'stat-cell-label' }, 'Accuracy (7d)'),
+      h('div', { cls: 'stat-cell-label', title: 'Share of answers in the last 7 days not marked Again' }, 'Accuracy (7d)'),
       h('div', { cls: 'stat-cell-value' }, s.accuracy == null ? '·' : `${s.accuracy}%`),
-      h('div', { cls: 'stat-cell-sub' }, `${s.newCards} new cards`),
+      h('div', { cls: 'stat-cell-sub' }, `${s.newCards} not yet studied`),
     ),
   );
+}
+
+// "12 new", "2 learning", "5 due" chips for a deck, skipping zeros.
+function countChips(deck) {
+  return [
+    deck.newCount      ? h('span', { cls: 'count-chip chip-new',      title: 'New cards available today' }, `${deck.newCount} new`) : null,
+    deck.learningCount ? h('span', { cls: 'count-chip chip-learning', title: 'Cards being learned, due now' }, `${deck.learningCount} learning`) : null,
+    deck.reviewCount   ? h('span', { cls: 'count-chip chip-due',      title: 'Reviews due' }, `${deck.reviewCount} due`) : null,
+  ].filter(Boolean);
 }
 
 function buildSparkline(values) {
@@ -897,14 +1009,19 @@ function viewHome() {
     ));
   }
 
-  if (state.stats && state.stats.dueNow > 0) {
+  const ready = state.stats ? state.stats.dueNow + state.stats.newToday : 0;
+  if (ready > 0) {
+    const parts = [
+      state.stats.dueNow   ? plural(state.stats.dueNow, 'review') : null,
+      state.stats.newToday ? `${state.stats.newToday} new` : null,
+    ].filter(Boolean).join(' and ');
     main.appendChild(h('div', { cls: 'review-banner' },
       h('div', { cls: 'review-banner-text' },
-        h('div', { cls: 'review-banner-title' }, `You have ${state.stats.dueNow} card${state.stats.dueNow !== 1 ? 's' : ''} due across all decks`),
-        h('div', { cls: 'review-banner-sub' }, 'Run a mixed-deck review to clear your queue'),
+        h('div', { cls: 'review-banner-title' }, `Ready to study: ${parts}`),
+        h('div', { cls: 'review-banner-sub' }, 'One session across all your decks'),
       ),
-      h('button', { cls: 'btn btn-primary btn-lg', onclick: () => A.startReviewAll() },
-        h('span', { html: I.play }), 'Review all due'),
+      h('button', { cls: 'btn btn-primary btn-lg', onclick: () => A.startStudy(null) },
+        h('span', { html: I.play }), 'Study all decks'),
     ));
   }
 
@@ -928,12 +1045,13 @@ function viewHome() {
       );
     }
     grid.appendChild(h('div', { cls: 'deck-card' + dueCls, onclick: () => A.openDeck(deck.id) },
+      deck.dueCount > 0 ? h('span', { cls: 'deck-due-dot', title: 'Cards due' }) : null,
       h('div', { cls: 'deck-card-name' }, deck.name),
       deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
       h('div', { cls: 'deck-card-meta' },
         h('div', { cls: 'deck-card-counts' },
-          h('span', { cls: 'deck-card-count' }, `${deck.cardCount} card${deck.cardCount !== 1 ? 's' : ''}`),
-          deck.dueCount > 0 ? h('span', { cls: 'deck-due-badge' }, `${deck.dueCount} due`) : null,
+          h('span', { cls: 'deck-card-count' }, plural(deck.cardCount, 'card')),
+          ...countChips(deck),
         ),
         h('span', {}, deck.lastStudied ? fmtDate(deck.lastStudied) : 'Not studied'),
       ),
@@ -961,9 +1079,7 @@ function viewDeck() {
 
   const main = h('div', { cls: 'main' });
   const cardCount = deck.cards?.length ?? deck.cardCount ?? 0;
-  const dueCount = deck.cards
-    ? deck.cards.filter(c => (c.due || 0) <= Date.now()).length
-    : (deck.dueCount ?? 0);
+  const readyCount = (deck.dueCount ?? 0) + (deck.newCount ?? 0);
   const hasCards = (deck.cards?.length ?? 0) > 0;
 
   const linkedExam = deck.examId ? (state.exams || []).find(e => e.id === deck.examId) : null;
@@ -990,10 +1106,10 @@ function viewDeck() {
       headerExamBadge,
     ),
     h('div', { cls: 'deck-actions' },
-      hasCards ? h('button', { cls: 'btn btn-primary', onclick: () => A.startStudy(deck.id, { mode: 'smart' }) },
-        h('span', { html: I.play }), `Study${dueCount > 0 ? ` (${dueCount} due)` : ''}`) : null,
-      hasCards ? h('button', { cls: 'btn btn-ghost', onclick: () => A.startStudy(deck.id, { mode: 'cram' }) }, 'Cram all') : null,
-      hasCards ? h('button', { cls: 'btn btn-ghost', onclick: () => A.startStudy(deck.id, { mode: 'cram', reverse: true }) },
+      hasCards ? h('button', { cls: 'btn btn-primary', onclick: () => A.startStudy(deck.id) },
+        h('span', { html: I.play }), `Study${readyCount > 0 ? ` (${readyCount})` : ''}`) : null,
+      hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Go through every card. Doesn’t change your schedule.', onclick: () => A.practice(deck.id) }, 'Practice all') : null,
+      hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Answer → question practice. Doesn’t change your schedule.', onclick: () => A.practice(deck.id, { reverse: true }) },
         h('span', { html: I.swap }), 'Reverse') : null,
       deck.cards ? h('button', { cls: 'btn btn-ghost', onclick: () => downloadDeck(deck) }, h('span', { html: I.download }), 'Export') : null,
       h('button', { cls: 'btn btn-ghost', onclick: () => { state.modal = { type: 'deck', editId: deck.id }; render(); } }, h('span', { html: I.edit }), 'Edit'),
@@ -1007,8 +1123,16 @@ function viewDeck() {
       h('div', { cls: 'stat-label' }, 'Cards'),
     ),
     h('div', {},
-      h('div', { cls: `stat-value${dueCount > 0 ? ' accent' : ''}` }, String(dueCount)),
-      h('div', { cls: 'stat-label' }, 'Due Now'),
+      h('div', { cls: `stat-value${deck.reviewCount > 0 ? ' accent' : ''}` }, String(deck.reviewCount ?? 0)),
+      h('div', { cls: 'stat-label' }, 'Due'),
+    ),
+    h('div', {},
+      h('div', { cls: 'stat-value' }, String(deck.learningCount ?? 0)),
+      h('div', { cls: 'stat-label' }, 'Learning'),
+    ),
+    h('div', {},
+      h('div', { cls: 'stat-value' }, String(deck.newCount ?? 0)),
+      h('div', { cls: 'stat-label', title: `New cards you can start today (${deck.newTotal ?? 0} not yet studied in total)` }, 'New today'),
     ),
     h('div', {},
       h('div', { cls: 'stat-value' }, deck.lastStudied ? fmtDate(deck.lastStudied) : '·'),
@@ -1033,8 +1157,6 @@ function viewDeck() {
       'No cards yet. Add one above, or paste many at once with Bulk Add.'));
   } else {
     deck.cards.forEach((card, i) => {
-      const isDue = (card.due || 0) <= Date.now();
-      const interval = card.interval > 0 ? fmtInterval(card.interval) : (card.reviews ? 'new' : 'new');
       list.appendChild(h('div', { cls: 'card-item' },
         h('div', { cls: 'card-item-number' }, String(i + 1)),
         h('div', { cls: 'card-item-content' },
@@ -1060,37 +1182,37 @@ function viewDeck() {
 }
 
 function viewStudy() {
-  if (!state.study) { state.view = 'home'; return viewHome(); }
-  const s    = state.study;
-  const card = s.cards[s.currentIndex];
-  const pct  = (s.currentIndex / s.cards.length) * 100;
-  const deck = state.activeDeck || (card.deckName ? { name: card.deckName } : null);
+  const s = state.study;
+  if (!s?.current) { state.view = 'home'; return viewHome(); }
+  const card = s.current;
+  const mixed = !s.deckId;
+  const deckName = state.activeDeck?.name || card.deckName;
   const frontText = s.reverse ? card.back  : card.front;
   const backText  = s.reverse ? card.front : card.back;
-  const intervals = {
-    1: applySR(card, 1).interval,
-    2: applySR(card, 2).interval,
-    3: applySR(card, 3).interval,
-    4: applySR(card, 4).interval,
-  };
+  const remaining = new Set([card.id, ...s.queue.map(c => c.id)]).size;
+  const pct = s.total ? (s.done / s.total) * 100 : 0;
+  const answeredAt = Date.now();
 
   const wrap = h('div', { cls: 'study-view fade-in' });
+  const leave = () => { state.view = state.activeDeck ? 'deck' : 'home'; state.study = null; refreshCounts(); render(); };
 
   wrap.appendChild(h('div', { cls: 'study-header' },
-    h('button', { cls: 'back-btn', onclick: () => { state.view = state.activeDeck ? 'deck' : 'home'; state.study = null; render(); } },
-      h('span', { html: I.left }), deck?.name || 'Back'),
+    h('button', { cls: 'back-btn', onclick: leave },
+      h('span', { html: I.left }), mixed ? 'All decks' : (deckName || 'Back')),
     h('div', { cls: 'study-header-mid' },
+      s.practice ? h('span', { cls: 'study-mode-badge', title: 'Answers don’t change your schedule' }, 'Practice') : null,
       s.reverse ? h('span', { cls: 'study-mode-badge' }, 'Reverse') : null,
-      s.mode === 'review-all' ? h('span', { cls: 'study-mode-badge' }, 'Mixed') : null,
-      h('span', { cls: 'study-progress-label' }, `${s.currentIndex + 1} / ${s.cards.length}`),
+      mixed ? h('span', { cls: 'study-mode-badge' }, 'All decks') : null,
+      h('span', { cls: 'study-progress-label' }, `${remaining} left`),
     ),
-    h('div', {}),
+    h('span', { id: 'sync-status', cls: 'sync-status', role: 'status' }),
   ));
   wrap.appendChild(h('div', { cls: 'progress-bar-container' },
     h('div', { cls: 'progress-bar-fill', style: `width:${pct}%` }),
   ));
 
   const frontFace = h('div', { cls: 'card-face' },
+    mixed && deckName ? h('div', { cls: 'card-deck-chip' }, deckName) : null,
     h('div', { cls: 'card-face-label' }, s.reverse ? 'Back' : 'Front'),
   );
   const frontTextEl = h('div', { cls: 'card-face-text' });
@@ -1110,12 +1232,16 @@ function viewStudy() {
   const hint = h('div', { cls: 'card-hint', style: s.isFlipped ? 'opacity:0' : '' },
     'Click card or press', h('kbd', {}, 'Space'), 'to reveal');
 
+  // In practice mode nothing is rescheduled, so there's no interval to show.
+  const nextLabel = n => s.practice
+    ? (n === 1 ? 'see again soon' : 'practice')
+    : Scheduler.formatInterval(Scheduler.preview(card, n, answeredAt, TZ), answeredAt);
   const ratingBtn = (n, label) => h('button', {
     cls: `rating-btn rating-${n}`,
     onclick: () => A.rateCard(n),
   },
     h('div', { cls: 'rating-label' }, label, h('span', { cls: 'rating-key' }, String(n))),
-    h('div', { cls: 'rating-interval' }, intervals[n] === 0 ? '<10m' : fmtInterval(intervals[n])),
+    h('div', { cls: 'rating-interval' }, nextLabel(n)),
   );
 
   const acts = h('div', { cls: `rating-buttons${s.isFlipped ? '' : ' hidden'}` },
@@ -1126,28 +1252,29 @@ function viewStudy() {
   );
 
   wrap.appendChild(h('div', { cls: 'study-content' }, flipWrap, hint, acts));
+  setTimeout(updateSyncStatus, 0);
   return wrap;
 }
 
 function viewResults() {
-  if (!state.study) { state.view = 'home'; return viewHome(); }
-  const s     = state.study;
-  const total = (s.ratings[1] + s.ratings[2] + s.ratings[3] + s.ratings[4]);
-  const good  = s.ratings[2] + s.ratings[3] + s.ratings[4];
-  const pct   = total > 0 ? Math.round(100 * good / total) : 0;
+  const s = state.study;
+  if (!s) { state.view = 'home'; return viewHome(); }
+  // Same rule as "Accuracy (7d)" on the home page: answers not marked Again.
+  const pct   = s.answers ? Math.round(100 * (s.answers - s.ratings[1]) / s.answers) : 0;
   const title = pct === 100 ? 'Perfect.' : pct >= 80 ? 'Great work.' : pct >= 50 ? 'Keep going.' : 'Keep practicing.';
   const elapsed = Math.round((Date.now() - s.startedAt) / 1000);
   const mins = Math.floor(elapsed / 60), secs = elapsed % 60;
   const elapsedStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  const learningLater = s.queue.filter(Scheduler.isLearning);
+  const backSoon = learningLater.length ? Math.min(...learningLater.map(c => c.due)) : null;
 
   const acts = h('div', { cls: 'results-actions' });
-  if (s.unknownIds.size > 0 && state.activeDeck) {
-    acts.appendChild(h('button', { cls: 'btn btn-primary btn-lg', onclick: () => A.startStudy(s.deckId, { reverse: s.reverse, fromUnknown: true }) },
-      h('span', { html: I.shuffle }), `Retry ${s.unknownIds.size} missed`));
+  if (s.missed.size > 0) {
+    acts.appendChild(h('button', { cls: 'btn btn-primary btn-lg', title: 'Practice: doesn’t change your schedule',
+      onclick: () => A.practice(s.deckId, { reverse: s.reverse, cards: [...s.missed.values()] }) },
+      h('span', { html: I.shuffle }), `Retry ${s.missed.size} missed`));
   }
   if (state.activeDeck) {
-    acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => A.startStudy(s.deckId, { mode: 'cram', reverse: s.reverse }) },
-      h('span', { html: I.repeat }), 'Study all again'));
     acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => { state.view = 'deck'; state.study = null; render(); } },
       h('span', { html: I.left }), 'Back to deck'));
   } else {
@@ -1155,10 +1282,16 @@ function viewResults() {
       h('span', { html: I.left }), 'Back to home'));
   }
 
+  const notes = [];
+  if (s.truncated) notes.push('There were more cards due than fit in one session; start another to continue.');
+  if (backSoon) notes.push(`${plural(learningLater.length, 'card')} you're learning will be ready again ${fmtUntil(backSoon)}.`);
+  if (s.saved === false) notes.push('Some answers are still waiting to be saved. They’ll be sent as soon as the connection is back.');
+
   return h('div', { cls: 'results-view fade-in' },
-    h('div', { cls: 'results-circle' }, h('div', { cls: 'results-percent' }, `${pct}%`)),
+    h('div', { cls: 'results-circle', title: 'Answers not marked Again' }, h('div', { cls: 'results-percent' }, `${pct}%`)),
     h('h1',  { cls: 'results-h1' }, title),
-    h('p',   { cls: 'results-sub' }, `${total} card${total !== 1 ? 's' : ''} in ${elapsedStr}`),
+    h('p',   { cls: 'results-sub' },
+      `${plural(s.total, 'card')} · ${plural(s.answers, 'answer')} · ${elapsedStr}${s.practice ? ' · practice' : ''}`),
     h('div', { cls: 'results-breakdown' },
       h('div', { cls: 'results-breakdown-cell r1' },
         h('div', { cls: 'results-breakdown-value' }, String(s.ratings[1])),
@@ -1177,6 +1310,7 @@ function viewResults() {
         h('div', { cls: 'results-breakdown-label' }, 'Easy'),
       ),
     ),
+    notes.length ? h('div', { cls: 'results-notes' }, ...notes.map(n => h('p', {}, n))) : null,
     acts,
   );
 }
@@ -1259,17 +1393,19 @@ function viewModal() {
   if (!modal) return null;
   const close = () => { state.modal = null; render(); };
   const overlay = h('div', { cls: 'modal-overlay fade-in-fast', onclick: e => { if (e.target === overlay) close(); } });
-  const box = h('div', { cls: (modal.type === 'bulk' || modal.type === 'generate') ? 'modal modal-wide' : 'modal' });
+  const box = h('div', { cls: ['bulk', 'generate', 'settings'].includes(modal.type) ? 'modal modal-wide' : 'modal' });
 
   if (modal.type === 'deck') {
     const existing = modal.editId ? (state.decks.find(d => d.id === modal.editId) ?? state.activeDeck) : null;
     const nameIn = h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Biology Chapter 4' });
     const descIn = h('textarea', { cls: 'form-textarea', placeholder: 'Optional description' });
+    // Upcoming exams, plus whichever one the deck is already linked to.
+    const linkable = (state.exams || [])
+      .filter(ex => examEnd(ex) > Date.now() || ex.id === existing?.examId)
+      .sort((a, b) => a.examAt - b.examAt);
     const examIn = h('select', { cls: 'form-input', style: 'cursor: pointer;' },
       h('option', { value: '' }, 'No exam'),
-      ...(state.exams || []).slice().sort((a, b) => a.examAt - b.examAt).map(ex =>
-        h('option', { value: ex.id }, `${ex.name} — ${fmtDate(ex.examAt)}`)
-      ),
+      ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} — ${fmtExamWhen(ex.examAt)}`)),
     );
     if (existing) {
       nameIn.value = existing.name;
@@ -1377,7 +1513,7 @@ function viewModal() {
     box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Location'), locIn));
     box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Notes'), notesIn));
     box.appendChild(h('div', { cls: 'form-actions' },
-      existing ? h('button', { cls: 'btn btn-danger', onclick: () => { if (confirm('Delete this exam?')) { state.modal = null; A.deleteExam(existing.id); } } }, 'Delete') : null,
+      existing ? h('button', { cls: 'btn btn-danger', onclick: async () => { if (await A.deleteExam(existing.id)) { state.modal = null; render(); } } }, 'Delete') : null,
       h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Cancel'),
       h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Add Exam'),
     ));
@@ -1415,6 +1551,24 @@ function viewModal() {
     keyIn.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
 
     box.appendChild(h('h2', {}, 'Settings'));
+
+    // Studying
+    const perDayIn = h('input', { cls: 'form-input', type: 'number', min: '0', max: '9999', value: String(s.newPerDay ?? 20), style: 'max-width: 110px;' });
+    const perDayStatus = h('span', { cls: 'form-hint', style: 'margin: 0;' });
+    const savePerDay = async () => {
+      const n = Number(perDayIn.value);
+      if (!Number.isInteger(n) || n < 0 || n > 9999) { perDayIn.focus(); return; }
+      if (await A.saveNewPerDay(n)) perDayStatus.textContent = 'Saved';
+    };
+    box.appendChild(h('div', { cls: 'settings-section-label' }, 'Studying'));
+    box.appendChild(h('div', { cls: 'form-group' },
+      h('label', { cls: 'form-label' }, 'New cards per day, per deck'),
+      h('div', { style: 'display: flex; gap: 8px; align-items: center;' },
+        perDayIn, h('button', { cls: 'btn btn-ghost', onclick: savePerDay }, 'Save'), perDayStatus),
+      h('div', { cls: 'form-hint' }, 'How many unseen cards each deck introduces per day. Reviews are never limited.'),
+    ));
+
+    box.appendChild(h('div', { cls: 'settings-section-label' }, 'AI card generation'));
     box.appendChild(h('div', { cls: 'form-group' },
       h('label', { cls: 'form-label' }, 'AI provider'),
       provRow,
@@ -1434,12 +1588,59 @@ function viewModal() {
           : 'Your key is stored encrypted on the server and only used for generation requests you make.',
       ),
     ));
-    const acts = h('div', { cls: 'form-actions' });
-    if (s.hasKey) acts.appendChild(h('button', { cls: 'btn btn-danger', onclick: () => A.removeApiKey() }, 'Remove key'));
-    acts.appendChild(h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Close'));
-    acts.appendChild(h('button', { cls: 'btn btn-primary', onclick: submit }, 'Save key'));
-    box.appendChild(acts);
-    setTimeout(() => keyIn.focus(), 40);
+    const keyActs = h('div', { style: 'display: flex; gap: 7px; justify-content: flex-end;' });
+    if (s.hasKey) keyActs.appendChild(h('button', { cls: 'btn btn-danger', onclick: () => A.removeApiKey() }, 'Remove key'));
+    keyActs.appendChild(h('button', { cls: 'btn btn-primary', onclick: submit }, 'Save key'));
+    box.appendChild(keyActs);
+
+    // Account
+    const currentIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password', placeholder: 'Current password' });
+    const newIn     = h('input', { cls: 'form-input', type: 'password', autocomplete: 'new-password', placeholder: 'New password (at least 10 characters)' });
+    const pwStatus  = h('div', { cls: 'form-hint' });
+    const changePw = async () => {
+      if (!currentIn.value) { currentIn.focus(); return; }
+      if (!newIn.value)     { newIn.focus();     return; }
+      try {
+        await A.changePassword(currentIn.value, newIn.value);
+        currentIn.value = newIn.value = '';
+        pwStatus.textContent = 'Password changed. Other devices have been signed out.';
+        pwStatus.style.color = 'var(--accent)';
+      } catch (e) { pwStatus.textContent = e.message; pwStatus.style.color = 'var(--red)'; }
+    };
+    const deleteAcct = async () => {
+      const password = prompt('This permanently deletes your account, every deck, card and exam, and your study history.\n\nType your password to confirm:');
+      if (!password) return;
+      try { await A.deleteAccount(password); } catch (e) { notify(e.message); }
+    };
+    box.appendChild(h('div', { cls: 'settings-section-label' }, 'Account'));
+    box.appendChild(h('div', { cls: 'form-group' },
+      h('label', { cls: 'form-label' }, 'Change password'),
+      h('div', { style: 'display: grid; gap: 6px;' }, currentIn, newIn),
+      pwStatus,
+      h('div', { style: 'display: flex; gap: 7px; justify-content: flex-end; margin-top: 8px;' },
+        h('button', { cls: 'btn btn-ghost', onclick: changePw }, 'Change password')),
+    ));
+    box.appendChild(h('div', { style: 'display: flex; gap: 7px; flex-wrap: wrap; justify-content: space-between; align-items: center;' },
+      h('button', { cls: 'btn btn-ghost', onclick: () => A.signOutOthers() }, 'Sign out other devices'),
+      h('button', { cls: 'btn btn-danger', onclick: deleteAcct }, 'Delete account…'),
+    ));
+
+    box.appendChild(h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close')));
+
+  } else if (modal.type === 'nothing-due') {
+    box.appendChild(h('h2', {}, 'Nothing to study right now'));
+    box.appendChild(h('p', { style: 'color: var(--text-2); font-size: 13.5px; line-height: 1.55; margin-bottom: 6px;' },
+      modal.nextDue
+        ? `You're all caught up. The next card is due ${fmtUntil(modal.nextDue)}.`
+        : 'You’re all caught up, and today’s new cards are done.'));
+    box.appendChild(h('p', { style: 'color: var(--text-2); font-size: 13.5px; line-height: 1.55;' },
+      modal.deckId
+        ? 'You can practise the whole deck anyway; practice doesn’t change when cards are due.'
+        : 'Open a deck to practise it, or add more cards.'));
+    box.appendChild(h('div', { cls: 'form-actions' },
+      h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close'),
+      modal.deckId ? h('button', { cls: 'btn btn-primary', onclick: () => A.practice(modal.deckId) }, 'Practise anyway') : null,
+    ));
 
   } else if (modal.type === 'generate') {
     const hasKey = state.settings?.hasKey;
@@ -1844,6 +2045,7 @@ document.addEventListener('keydown', e => {
     if (state.modal)       { state.modal = null;  render(); return; }
   }
   if (inField || state.modal) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;   // leave browser shortcuts (Ctrl+N, Cmd+A, …) alone
   if (state.overlay === 'search') return; // search handles its own keys
 
   if (state.overlay === 'shortcuts') {
@@ -1874,7 +2076,7 @@ document.addEventListener('keydown', e => {
     if (e.key === 'a')      { state.modal = { type: 'card', deckId: state.activeDeck.id, editId: null }; render(); }
     else if (e.key === 'b') { state.modal = { type: 'bulk', deckId: state.activeDeck.id }; render(); }
     else if (e.key === 's' && state.activeDeck.cards?.length) {
-      A.startStudy(state.activeDeck.id, { mode: 'smart' });
+      A.startStudy(state.activeDeck.id);
     }
   }
 });
@@ -1884,9 +2086,10 @@ render();
 (async () => {
   try {
     state.user = await api.get('/api/auth/me');
+    reviewSync.load(state.user.id);   // send any answers saved while offline last time
     const [decks, stats, exams, settings] = await Promise.all([
       api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'),
-      api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic' })),
+      api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic', newPerDay: 20 })),
     ]);
     state.decks = decks;
     state.stats = stats;
