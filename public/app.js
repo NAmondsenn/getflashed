@@ -5,13 +5,18 @@ let state = {
   decks: [],
   stats: null,
   exams: [],
-  activeDeck: null,
+  settings: null,
+  activeDeck: null,         // { ...deck, cards: [...] | null }
+  cardView: null,           // filter, sort and selection for the open deck's card list
+  focusCardId: null,        // card to scroll to after opening a deck (from search)
   modal: null,
   study: null,
   authMode: 'login',
   authError: null,
   signupOpen: true,         // from /api/auth/config; the server enforces it either way
   overlay: null,            // 'search' | 'shortcuts' | null
+  menuOpen: false,
+  showPastExams: false,
   searchQuery: '',
   searchResults: { decks: [], cards: [] },
   searchIndex: 0,
@@ -25,8 +30,8 @@ let countdownTicker = null;
 // The server uses the browser's time zone for "today", streaks and due dates.
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const api = {
-  async req(method, url, body) {
-    const opts = { method, credentials: 'same-origin', headers: { 'X-Timezone': TZ } };
+  async req(method, url, body, { keepalive = false } = {}) {
+    const opts = { method, credentials: 'same-origin', keepalive, headers: { 'X-Timezone': TZ } };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -38,10 +43,10 @@ const api = {
     if (data === null) throw new Error('Unexpected response from the server');
     return data;
   },
-  get:   url      => api.req('GET',    url),
-  post:  (url, b) => api.req('POST',   url, b),
-  put:   (url, b) => api.req('PUT',    url, b),
-  del:   (url, b) => api.req('DELETE', url, b),
+  get:   url            => api.req('GET',    url),
+  post:  (url, b, o)    => api.req('POST',   url, b, o),
+  put:   (url, b)       => api.req('PUT',    url, b),
+  del:   (url, b, o)    => api.req('DELETE', url, b, o),
 };
 
 // ── Utils ──────────────────────────────────────────────────────────────────
@@ -50,6 +55,7 @@ const DAY = 86400000;
 const shuffle = arr => { const a = [...arr]; for (let i = a.length-1; i>0; i--) { const j = Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; };
 const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+const foldText = s => String(s).normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 // "Just now", "5m ago", ... for past times only.
 const fmtDate = ts => {
   if (!ts) return 'Never';
@@ -91,13 +97,14 @@ function fmtExamWhen(ts) {
   return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
     + ', ' + d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
-function fmtCountdown(targetMs) {
-  const diff = targetMs - Date.now();
-  if (diff <= 0) {
-    const past = -diff;
-    if (past < 3600000) return { main: 'Now', sub: 'happening', past: true, urgency: 0 };
-    return { main: 'Past', sub: fmtExamWhen(targetMs), past: true, urgency: 0 };
-  }
+const fmtTime = ts => new Date(ts).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+// When an exam finishes (2 hours if no duration was given).
+const examEnd = ex => ex.examAt + (ex.durationMin ?? 120) * 60000;
+function fmtCountdown(start, end) {
+  const t = Date.now();
+  if (t >= end)   return { main: 'Past', sub: fmtExamWhen(start), past: true, urgency: 0 };
+  if (t >= start) return { main: 'Now', sub: `ends ${fmtTime(end)}`, live: true, past: false, urgency: 1 };
+  const diff  = start - t;
   const days  = Math.floor(diff / 86400000);
   const hours = Math.floor((diff % 86400000) / 3600000);
   const mins  = Math.floor((diff % 3600000) / 60000);
@@ -111,12 +118,13 @@ function fmtCountdown(targetMs) {
   else                 { main = `${secs}s`;          sub = 'starts soon';                     urgency = 1; }
   return { main, sub, urgency, past: false };
 }
-// When an exam finishes (2 hours if no duration was given).
-const examEnd = ex => ex.examAt + (ex.durationMin ?? 120) * 60000;
+const examCountdown = ex => fmtCountdown(ex.examAt, examEnd(ex));
+const countdownAttrs = ex => ({ 'data-countdown': String(ex.examAt), 'data-end': String(examEnd(ex)) });
 function urgencyClass(u) { return u === 1 ? 'urgent-1' : u === 2 ? 'urgent-2' : u === 3 ? 'urgent-3' : ''; }
+// The next exam that hasn't finished yet (one in progress counts).
 function nextUpcomingExam() {
-  const now = Date.now();
-  return state.exams.find(e => e.examAt >= now) || null;
+  const t = Date.now();
+  return state.exams.find(e => examEnd(e) > t) || null;
 }
 function startCountdownTicker() {
   if (countdownTicker) return;
@@ -127,8 +135,7 @@ function stopCountdownTicker() {
 }
 function updateCountdownsInDom() {
   document.querySelectorAll('[data-countdown]').forEach(el => {
-    const target = parseInt(el.dataset.countdown, 10);
-    const c = fmtCountdown(target);
+    const c = fmtCountdown(parseInt(el.dataset.countdown, 10), parseInt(el.dataset.end, 10));
     const main = el.querySelector('.countdown-main');
     const sub  = el.querySelector('.countdown-sub');
     if (main) main.textContent = c.main;
@@ -140,11 +147,7 @@ function updateCountdownsInDom() {
       else if (c.urgency) card.classList.add(urgencyClass(c.urgency));
     }
     const banner = el.closest('.exam-banner');
-    if (banner) {
-      banner.classList.toggle('urgent', c.urgency === 1 || c.past);
-      const count = banner.querySelector('.exam-banner-count');
-      if (count) count.textContent = c.past ? 'Now' : c.main;
-    }
+    if (banner) banner.classList.toggle('urgent', c.urgency === 1);
     if (el.classList.contains('deck-card-exam')) {
       el.classList.remove('u1','u2','u3','past');
       if (c.past) el.classList.add('past');
@@ -163,9 +166,17 @@ const reviewSync = {
   queue: [], busy: false, failures: 0, timer: null, userId: null,
   key() { return `gf.pendingAnswers.${this.userId}`; },
   load(userId) {
+    clearTimeout(this.timer);
     this.userId = userId;
+    this.paused = false;
     try { this.queue = JSON.parse(localStorage.getItem(this.key()) || '[]'); } catch { this.queue = []; }
     this.run();
+  },
+  // On sign-out: stop sending. Unsaved answers stay in localStorage for that account.
+  unload() {
+    clearTimeout(this.timer);
+    this.queue = [];
+    this.userId = null;
   },
   save() {
     try { localStorage.setItem(this.key(), JSON.stringify(this.queue)); } catch {}
@@ -181,21 +192,27 @@ const reviewSync = {
     return true;
   },
   async run() {
-    if (this.busy || !this.queue.length) return;
+    if (this.busy || this.paused || !this.queue.length || !this.userId) return;
     this.busy = true;
     clearTimeout(this.timer);
-    while (this.queue.length) {
+    while (this.queue.length && this.userId) {
       const { cardId, rating, practice, clientId } = this.queue[0];
       try {
         await api.post(`/api/cards/${cardId}/review`, { rating, practice, clientId });
       } catch (e) {
+        if (e.status === 401) {
+          // Signed out elsewhere (or the session expired): keep the answers for the next sign-in.
+          this.paused = true;
+          toast(`You've been signed out. Sign in again to save ${plural(this.queue.length, 'answer')}.`, { type: 'error' });
+          break;
+        }
         const permanent = e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
         if (!permanent) {
           this.failures++;
           this.timer = setTimeout(() => this.run(), Math.min(30000, 1000 * 2 ** this.failures));
           break;
         }
-        notify(`An answer couldn't be saved: ${e.message}`);   // e.g. the card was deleted meanwhile
+        toast(`An answer couldn't be saved: ${e.message}`, { type: 'error' });   // e.g. the card was deleted meanwhile
       }
       this.queue.shift();
       this.failures = 0;
@@ -222,8 +239,180 @@ function updateSyncStatus() {
   el.classList.toggle('offline', n > 0 && reviewSync.failures > 0);
 }
 
-// Errors and notices. (Phase 3 replaces this with toasts.)
-function notify(message) { alert(message); }
+// ── Toasts and dialogs ─────────────────────────────────────────────────────
+// These live outside #app, so re-rendering the page never wipes them.
+const ui = {
+  dialogs: 0,
+  isOpen() { return ui.dialogs > 0; },
+  toast(message, { type = 'info', action = null, duration = type === 'error' ? 7000 : 4500 } = {}) {
+    let box = document.getElementById('toasts');
+    if (!box) {
+      box = h('div', { id: 'toasts', cls: 'toasts', 'aria-live': 'polite' });
+      document.body.appendChild(box);
+    }
+    const el = h('div', { cls: `toast toast-${type}`, role: type === 'error' ? 'alert' : 'status' },
+      h('span', { cls: 'toast-text' }, message));
+    let gone = false;
+    const dismiss = () => { if (gone) return; gone = true; el.classList.add('leaving'); setTimeout(() => el.remove(), 180); };
+    if (action) el.appendChild(h('button', { cls: 'toast-action', onclick: () => { dismiss(); action.run(); } }, action.label));
+    el.appendChild(h('button', { cls: 'toast-close', 'aria-label': 'Dismiss', html: I.x, onclick: dismiss }));
+    box.appendChild(el);
+    setTimeout(dismiss, duration);
+    return dismiss;
+  },
+  // Resolves true/false, or with the typed text when `input` is given (null if cancelled).
+  confirm({ title, message = '', confirmLabel = 'OK', cancelLabel = 'Cancel', danger = false, input = null }) {
+    return new Promise(resolve => {
+      const previous = document.activeElement;
+      const titleId = 'dlg-' + newId().slice(0, 8);
+      const field = input ? h('input', {
+        cls: 'form-input', type: input.type || 'text', placeholder: input.placeholder || '',
+        autocomplete: input.autocomplete || 'off', 'aria-label': input.label || title,
+      }) : null;
+      let overlay;
+      const finish = value => {
+        ui.dialogs--;
+        overlay.remove();
+        if (previous?.isConnected) previous.focus({ preventScroll: true });
+        resolve(value);
+      };
+      const accept = () => {
+        if (field && !field.value) { field.focus(); return; }
+        finish(field ? field.value : true);
+      };
+      const cancel = () => finish(field ? null : false);
+      const box = h('div', { cls: 'modal dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
+        h('h2', { id: titleId }, title),
+        message ? h('p', { cls: 'dialog-message' }, message) : null,
+        field,
+        h('div', { cls: 'form-actions' },
+          h('button', { cls: 'btn btn-ghost', onclick: cancel }, cancelLabel),
+          h('button', { cls: `btn ${danger ? 'btn-danger' : 'btn-primary'}`, onclick: accept }, confirmLabel),
+        ),
+      );
+      overlay = h('div', { cls: 'modal-overlay dialog-overlay fade-in-fast', onclick: e => { if (e.target === overlay) cancel(); } }, box);
+      overlay.addEventListener('keydown', e => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+        else if (e.key === 'Enter' && field && e.target === field) { e.preventDefault(); accept(); }
+        else trapTab(e, box);
+      });
+      ui.dialogs++;
+      document.body.appendChild(overlay);
+      (field || box.querySelector(danger ? '.btn-ghost' : '.btn-primary')).focus();
+    });
+  },
+};
+const toast = (message, opts) => ui.toast(message, opts);
+
+// Keeps Tab focus inside a dialog.
+function trapTab(e, container) {
+  if (e.key !== 'Tab' || !container) return;
+  const items = [...container.querySelectorAll('a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])')]
+    .filter(el => el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
+
+// ── Deleting with undo ─────────────────────────────────────────────────────
+// The item disappears at once and the server delete happens a few seconds later,
+// unless Undo is pressed. Leaving the page sends it straight away.
+const pendingDeletes = new Map();
+const hiddenIds = () => new Set([...pendingDeletes.values()].flatMap(p => p.ids));
+function deleteWithUndo({ ids, message, apply, revert, commit }) {
+  const key = newId();
+  apply();
+  render();
+  const run = async (keepalive = false) => {
+    pendingDeletes.delete(key);
+    try { await commit(keepalive); }
+    catch (e) {
+      if (keepalive) return;
+      revert();
+      render();
+      toast(`Couldn't delete: ${e.message}`, { type: 'error' });
+    }
+    if (!keepalive) refreshCounts(true);
+  };
+  const timer = setTimeout(run, 6000);
+  pendingDeletes.set(key, { ids, timer, run });
+  toast(message, { duration: 6000, action: { label: 'Undo', run: () => {
+    clearTimeout(timer);
+    pendingDeletes.delete(key);
+    revert();
+    render();
+  } } });
+}
+window.addEventListener('pagehide', () => {
+  for (const p of pendingDeletes.values()) { clearTimeout(p.timer); p.run(true); }
+});
+
+// ── Routing ────────────────────────────────────────────────────────────────
+// #/  ·  #/exams  ·  #/deck/<id>  ·  #/deck/<id>/study  ·  #/study (all decks)
+const paths = {
+  home:  '/',
+  exams: '/exams',
+  deck:  id => `/deck/${id}`,
+  study: id => id ? `/deck/${id}/study` : '/study',
+};
+function go(path, { replace = false } = {}) {
+  if (location.hash === '#' + path) return route();
+  if (replace) { history.replaceState(null, '', '#' + path); return route(); }
+  location.hash = path;   // the hashchange listener calls route()
+}
+window.addEventListener('hashchange', () => route());
+
+async function route() {
+  if (!state.user) return;
+  const path = location.hash.slice(1) || '/';
+  state.overlay = null;
+  state.menuOpen = false;
+  // Navigating closes a dialog, unless it holds unsaved typing.
+  if (state.modal && !modalDirty(state.modal)) state.modal = null;
+  let m;
+  if ((m = path.match(/^\/deck\/([\w-]+)\/study$/)) || path === '/study') {
+    const deckId = m ? m[1] : null;
+    if (state.study && state.study.deckId === deckId) {
+      state.view = state.study.finished ? 'results' : 'study';
+      return render();
+    }
+    return go(deckId ? paths.deck(deckId) : paths.home, { replace: true });
+  }
+  if (state.study) { state.study = null; refreshCounts(); }
+  if ((m = path.match(/^\/deck\/([\w-]+)$/))) return showDeck(m[1]);
+  state.activeDeck = null;
+  state.view = path === '/exams' ? 'exams' : 'home';
+  if (path !== '/exams' && path !== '/') history.replaceState(null, '', '#/');
+  render();
+  window.scrollTo(0, 0);
+}
+
+async function showDeck(deckId) {
+  const info = state.decks.find(d => d.id === deckId);
+  if (!info || hiddenIds().has(deckId)) {
+    toast('That deck no longer exists.', { type: 'error' });
+    return go(paths.home, { replace: true });
+  }
+  if (state.activeDeck?.id !== deckId) {
+    state.activeDeck = { ...info, cards: null };
+    state.cardView = newCardView();
+    window.scrollTo(0, 0);
+  } else {
+    state.activeDeck = { ...info, cards: state.activeDeck.cards };
+  }
+  state.view = 'deck';
+  render();
+  await reloadActiveDeckCards();
+  if (state.view !== 'deck' || state.activeDeck?.id !== deckId) return;
+  render();
+  if (state.focusCardId) {
+    const id = state.focusCardId;
+    state.focusCardId = null;
+    const row = document.querySelector(`[data-card-id="${CSS.escape(id)}"]`);
+    if (row) { row.scrollIntoView({ block: 'center' }); row.classList.add('flash'); }
+  }
+}
 
 // ── Markdown + LaTeX rendering ─────────────────────────────────────────────
 function renderRich(target, text) {
@@ -256,39 +445,42 @@ function renderRich(target, text) {
 
 // ── Icons ──────────────────────────────────────────────────────────────────
 const I = {
-  plus:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
-  left:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
-  edit:     `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
-  trash:    `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
-  download: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
-  upload:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
-  play:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
-  shuffle:  `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`,
-  repeat:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
-  logout:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
-  search:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>`,
-  layers:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
-  rows:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9"  x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/></svg>`,
-  keyboard: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>`,
-  swap:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
-  calendar: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8"  y1="2" x2="8"  y2="6"/><line x1="3"  y1="10" x2="21" y2="10"/></svg>`,
-  clock:    `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>`,
-  pin:      `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`,
-  settings: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
-  sparkles: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 L 13.5 9.5 L 20 11 L 13.5 12.5 L 12 19 L 10.5 12.5 L 4 11 L 10.5 9.5 Z"/><path d="M19 3 L 19.7 5.3 L 22 6 L 19.7 6.7 L 19 9 L 18.3 6.7 L 16 6 L 18.3 5.3 Z"/></svg>`,
+  plus:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+  left:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`,
+  edit:     `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
+  trash:    `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
+  download: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
+  upload:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
+  play:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
+  shuffle:  `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`,
+  logout:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
+  search:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>`,
+  rows:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9"  x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/></svg>`,
+  keyboard: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>`,
+  swap:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
+  calendar: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8"  y1="2" x2="8"  y2="6"/><line x1="3"  y1="10" x2="21" y2="10"/></svg>`,
+  clock:    `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>`,
+  pin:      `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`,
+  settings: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  sparkles: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 L 13.5 9.5 L 20 11 L 13.5 12.5 L 12 19 L 10.5 12.5 L 4 11 L 10.5 9.5 Z"/><path d="M19 3 L 19.7 5.3 L 22 6 L 19.7 6.7 L 19 9 L 18.3 6.7 L 16 6 L 18.3 5.3 Z"/></svg>`,
+  more:     `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`,
+  undo:     `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`,
+  x:        `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
+  book:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
 };
+const LOGO_MARK = `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M4 6 Q 4 4, 6 4 L 18 4 Q 20 4, 20 6 L 20 18 Q 20 20, 18 20 L 6 20 Q 4 20, 4 18 Z" stroke="currentColor" stroke-width="1.4" fill="rgba(74,143,98,0.08)"/><path d="M8 9 L 15 9 M 8 12 L 16 12 M 8 15 L 13 15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.75"/><circle cx="6.5" cy="6.5" r="0.9" fill="#c8533a"/></svg>`;
 
 // ── h() ────────────────────────────────────────────────────────────────────
 const h = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (v == null) continue;
+    if (v == null || v === false) continue;
     if (k === 'cls')        e.className = v;
     else if (k === 'html')  e.innerHTML = v;
     else if (k === 'value') e.value = v;
     else if (k === 'style') e.style.cssText = v;
     else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else e.setAttribute(k, v);
+    else e.setAttribute(k, v === true ? '' : v);
   }
   for (const kid of kids) {
     if (kid == null || kid === false) continue;
@@ -296,6 +488,18 @@ const h = (tag, attrs = {}, ...kids) => {
   }
   return e;
 };
+
+// A labelled form field: <label for> + control, with an optional hint wired up for screen readers.
+let fieldSeq = 0;
+function field(label, control, hint = null) {
+  if (!control.id) control.id = `f${++fieldSeq}`;
+  let hintEl = null;
+  if (hint) {
+    hintEl = h('div', { cls: 'form-hint', id: control.id + '-hint' }, ...[].concat(hint));
+    control.setAttribute('aria-describedby', hintEl.id);
+  }
+  return h('div', { cls: 'form-group' }, h('label', { cls: 'form-label', for: control.id }, label), control, hintEl);
+}
 
 // ── Download / Import ──────────────────────────────────────────────────────
 const downloadDeck = deck => {
@@ -306,7 +510,7 @@ const downloadDeck = deck => {
   }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = deck.name.toLowerCase().replace(/\s+/g, '-') + '.json';
+  a.download = (deck.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'deck') + '.json';
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
@@ -320,8 +524,39 @@ const parseImportFile = file => new Promise((res, rej) => {
       res({ name: String(d.name), description: String(d.description || ''), cards: d.cards.map(c => ({ front: String(c?.front || ''), back: String(c?.back || '') })) });
     } catch { rej(new Error('Invalid file')); }
   };
+  r.onerror = () => rej(new Error('Could not read the file'));
   r.readAsText(file);
 });
+
+// One hidden file input, outside #app, so menus and buttons anywhere can open it.
+function importPicker() {
+  let input = document.getElementById('import-file');
+  if (!input) {
+    input = h('input', { type: 'file', id: 'import-file', accept: '.json,application/json', hidden: true });
+    input.addEventListener('change', async () => {
+      const file = input.files?.[0];
+      input.value = '';
+      if (file) await A.importDeck(file);
+    });
+    document.body.appendChild(input);
+  }
+  return input;
+}
+
+const SAMPLE_DECK = {
+  name: 'Getting started with GetFlashed',
+  description: 'A short sample deck. Delete it whenever you like.',
+  cards: [
+    { front: 'What is spaced repetition?', back: 'Reviewing something at growing intervals, just before you would forget it.' },
+    { front: 'Active recall', back: 'Pulling an answer out of memory instead of re-reading it. Try to answer before you flip!' },
+    { front: 'What do the four buttons mean?', back: '**Again**: forgot it\n**Hard**: got it, barely\n**Good**: got it\n**Easy**: no effort at all' },
+    { front: 'Reveal the answer with the keyboard', back: '<kbd>Space</kbd> or <kbd>Enter</kbd>, then grade with <kbd>1</kbd>–<kbd>4</kbd>' },
+    { front: 'Tapped the wrong button?', back: 'Press **Z** (or Undo at the top) to take the last answer back.' },
+    { front: 'Cards understand *Markdown*', back: 'Like **bold**, `code`, and lists:\n- one\n- two' },
+    { front: '…and LaTeX maths', back: '$e^{i\\pi} + 1 = 0$' },
+    { front: 'How many new cards a day?', back: '20 per deck by default. Change it in **Settings**.' },
+  ],
+};
 
 // ── Bulk parse ─────────────────────────────────────────────────────────────
 const SEP_MAP = {
@@ -363,14 +598,14 @@ const A = {
   async login(username, password) {
     state.authError = null;
     try {
-      state.user  = await api.post('/api/auth/login', { username, password });
+      state.user = await api.post('/api/auth/login', { username, password });
       await loadHome();
     } catch (e) { state.authError = e.message; render(); }
   },
   async register(username, password) {
     state.authError = null;
     try {
-      state.user  = await api.post('/api/auth/register', { username, password });
+      state.user = await api.post('/api/auth/register', { username, password });
       state.decks = [];
       state.stats = null;
       await loadHome();
@@ -378,41 +613,38 @@ const A = {
   },
   async logout() {
     try { await api.post('/api/auth/logout'); } catch {}
-    Object.assign(state, { user: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'auth', authMode: 'login', overlay: null, settings: null });
-    try { state.signupOpen = (await api.get('/api/auth/config')).signupOpen; } catch {}
-    render();
+    signedOut();
   },
   async openSettings() {
     try {
       state.settings = await api.get('/api/settings');
     } catch { state.settings = { hasKey: false, provider: 'anthropic', newPerDay: 20 }; }
-    state.modal = { type: 'settings' };
-    render();
+    openModal({ type: 'settings' }, { newPerDay: String(state.settings.newPerDay ?? 20) });
   },
   async saveApiKey(provider, apiKey) {
     try {
       const r = await api.put('/api/settings/api-key', { provider, apiKey });
       state.settings = { ...state.settings, ...r };
-      state.modal = null;
       render();
-      if (r.warning) notify(r.warning);
-    } catch (e) { notify(e.message); }
+      toast(r.warning || 'API key saved.', { type: r.warning ? 'info' : 'success' });
+      return true;
+    } catch (e) { toast(e.message, { type: 'error' }); return false; }
   },
   async removeApiKey() {
-    if (!confirm('Remove your stored API key?')) return;
+    if (!(await ui.confirm({ title: 'Remove your API key?', message: 'You can add one again any time.', confirmLabel: 'Remove', danger: true }))) return;
     try {
       const r = await api.del('/api/settings/api-key');
       state.settings = { ...state.settings, ...r };
       render();
-    } catch (e) { notify(e.message); }
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async saveNewPerDay(n) {
     try {
       const r = await api.put('/api/settings', { newPerDay: n });
       state.settings = { ...state.settings, ...r };
-      await Promise.all([refreshDecks(), refreshStats()]);
+      await refreshCounts(true);
       return true;
-    } catch (e) { notify(e.message); return false; }
+    } catch (e) { toast(e.message, { type: 'error' }); return false; }
   },
   async changePassword(currentPassword, newPassword) {
     await api.post('/api/account/password', { currentPassword, newPassword });
@@ -420,14 +652,23 @@ const A = {
   async signOutOthers() {
     try {
       const r = await api.post('/api/account/sign-out-others');
-      notify(r.signedOut ? `Signed out ${plural(r.signedOut, 'other session')}.` : 'No other sessions were signed in.');
-    } catch (e) { notify(e.message); }
+      toast(r.signedOut ? `Signed out ${plural(r.signedOut, 'other session')}.` : 'No other devices were signed in.');
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async deleteAccount(password) {
-    await api.del('/api/account', { password });
-    Object.assign(state, { user: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'auth', authMode: 'login', overlay: null, settings: null, modal: null });
-    try { state.signupOpen = (await api.get('/api/auth/config')).signupOpen; } catch {}
-    render();
+  async deleteAccount() {
+    const password = await ui.confirm({
+      title: 'Delete your account?',
+      message: 'This permanently deletes every deck, card and exam, and your study history. Enter your password to confirm.',
+      confirmLabel: 'Delete everything', danger: true,
+      input: { type: 'password', placeholder: 'Password', autocomplete: 'current-password', label: 'Password' },
+    });
+    if (!password) return;
+    try {
+      await api.del('/api/account', { password });
+      state.modal = null;
+      signedOut();
+      toast('Your account has been deleted.');
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async generateCards(deckId, mode, input, count) {
     const r = await api.post(`/api/decks/${deckId}/generate`, { mode, input, count });
@@ -472,7 +713,7 @@ const A = {
       state.exams.sort((a, b) => a.examAt - b.examAt);
       state.modal = null;
       render();
-    } catch (err) { alert(err.message); }
+    } catch (err) { toast(err.message, { type: 'error' }); }
   },
   async updateExam(id, data) {
     try {
@@ -482,30 +723,28 @@ const A = {
       state.exams.sort((a, b) => a.examAt - b.examAt);
       state.modal = null;
       render();
-    } catch (err) { alert(err.message); }
+    } catch (err) { toast(err.message, { type: 'error' }); }
   },
-  // Returns true if the exam was deleted.
-  async deleteExam(id) {
-    if (!confirm('Delete this exam?')) return false;
-    try {
-      await api.del(`/api/exams/${id}`);
-      state.exams = state.exams.filter(e => e.id !== id);
-      for (const d of state.decks) if (d.examId === id) d.examId = null;
-      if (state.activeDeck?.examId === id) state.activeDeck.examId = null;
-      render();
-      return true;
-    } catch (err) { notify(err.message); return false; }
-  },
-  openExams() {
-    state.view = 'exams';
-    render();
+  deleteExam(id) {
+    const index = state.exams.findIndex(e => e.id === id);
+    if (index < 0) return;
+    const exam = state.exams[index];
+    const linked = state.decks.filter(d => d.examId === id);
+    deleteWithUndo({
+      ids: [id],
+      message: `Deleted “${exam.name}”.`,
+      apply:  () => { state.exams.splice(index, 1); for (const d of linked) d.examId = null; if (state.activeDeck?.examId === id) state.activeDeck.examId = null; },
+      revert: () => { state.exams.splice(index, 0, exam); for (const d of linked) d.examId = id; if (linked.some(d => d.id === state.activeDeck?.id)) state.activeDeck.examId = id; },
+      commit: keepalive => api.del(`/api/exams/${id}`, undefined, { keepalive }),
+    });
   },
   async createDeck(name, desc, examId) {
     try {
       const deck = await api.post('/api/decks', { name, description: desc, examId: examId || null });
       state.decks.unshift(deck);
-      state.modal = null; render();
-    } catch (e) { alert(e.message); }
+      state.modal = null;
+      go(paths.deck(deck.id));
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async updateDeck(id, name, desc, examId) {
     try {
@@ -514,27 +753,24 @@ const A = {
       if (d) { d.name = name; d.description = desc; d.examId = examId || null; }
       if (state.activeDeck?.id === id) { state.activeDeck.name = name; state.activeDeck.description = desc; state.activeDeck.examId = examId || null; }
       state.modal = null; render();
-    } catch (e) { alert(e.message); }
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async deleteDeck(id) {
-    if (!confirm('Delete this deck? This cannot be undone.')) return;
-    try {
-      await api.del(`/api/decks/${id}`);
-      state.decks = state.decks.filter(d => d.id !== id);
-      if (state.activeDeck?.id === id) { state.activeDeck = null; state.view = 'home'; }
-      refreshStats();
-      render();
-    } catch (e) { alert(e.message); }
-  },
-  async openDeck(deckId) {
-    const info = state.decks.find(d => d.id === deckId);
-    if (!info) return;
-    state.activeDeck = { ...info, cards: null };
-    state.view = 'deck';
-    render();
-    try { state.activeDeck.cards = await api.get(`/api/decks/${deckId}/cards`); }
-    catch { state.activeDeck.cards = []; }
-    render();
+  deleteDeck(id) {
+    const index = state.decks.findIndex(d => d.id === id);
+    if (index < 0) return;
+    const deck = state.decks[index];
+    if (state.activeDeck?.id === id) {
+      state.activeDeck = null;
+      state.view = 'home';
+      history.replaceState(null, '', '#/');
+    }
+    deleteWithUndo({
+      ids: [id],
+      message: `Deleted “${deck.name}” and its ${plural(deck.cardCount, 'card')}.`,
+      apply:  () => { state.decks.splice(index, 1); },
+      revert: () => { state.decks.splice(index, 0, deck); },
+      commit: keepalive => api.del(`/api/decks/${id}`, undefined, { keepalive }),
+    });
   },
   async createCard(deckId, front, back) {
     const card = await api.post(`/api/decks/${deckId}/cards`, { front, back });
@@ -555,22 +791,51 @@ const A = {
   async updateCard(deckId, cardId, front, back) {
     try {
       await api.put(`/api/decks/${deckId}/cards/${cardId}`, { front, back });
-      if (state.activeDeck?.id === deckId && state.activeDeck.cards) {
-        const c = state.activeDeck.cards.find(x => x.id === cardId);
-        if (c) { c.front = front; c.back = back; }
+      for (const c of [state.activeDeck?.cards?.find(x => x.id === cardId), state.study?.current, ...(state.study?.queue || [])]) {
+        if (c?.id === cardId) { c.front = front; c.back = back; }
       }
       state.modal = null; render();
-    } catch (e) { alert(e.message); }
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async deleteCard(deckId, cardId) {
+  // Delete cards from the open deck, with undo.
+  deleteCards(ids) {
+    const deck = state.activeDeck;
+    if (!deck?.cards || !ids.length) return;
+    const removed = deck.cards.map((c, i) => [c, i]).filter(([c]) => ids.includes(c.id));
+    deleteWithUndo({
+      ids,
+      message: removed.length === 1 ? 'Card deleted.' : `${plural(removed.length, 'card')} deleted.`,
+      apply:  () => { deck.cards = deck.cards.filter(c => !ids.includes(c.id)); for (const id of ids) state.cardView?.selected.delete(id); },
+      revert: () => { for (const [c, i] of removed) deck.cards.splice(i, 0, c); },
+      commit: keepalive => api.post('/api/cards/delete', { ids }, { keepalive }),
+    });
+  },
+  async moveCards(ids, toDeckId) {
+    const target = state.decks.find(d => d.id === toDeckId);
     try {
-      await api.del(`/api/decks/${deckId}/cards/${cardId}`);
-      if (state.activeDeck?.id === deckId && state.activeDeck.cards) {
-        state.activeDeck.cards = state.activeDeck.cards.filter(c => c.id !== cardId);
-      }
-      refreshCounts();
+      const r = await api.post('/api/cards/move', { ids, deckId: toDeckId });
+      if (state.activeDeck?.cards) state.activeDeck.cards = state.activeDeck.cards.filter(c => !ids.includes(c.id));
+      state.cardView.selected.clear();
       render();
-    } catch (e) { notify(e.message); }
+      toast(`Moved ${plural(r.moved, 'card')} to “${target?.name}”.`);
+      refreshCounts(true);
+    } catch (e) { toast(e.message, { type: 'error' }); }
+  },
+  async resetCards(ids) {
+    const ok = await ui.confirm({
+      title: `Reset ${plural(ids.length, 'card')}?`,
+      message: 'They become new cards again and will be scheduled from scratch. Your study history is kept.',
+      confirmLabel: 'Reset progress', danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.post('/api/cards/reset', { ids });
+      await reloadActiveDeckCards();
+      state.cardView.selected.clear();
+      render();
+      toast(`Reset ${plural(ids.length, 'card')}.`);
+      refreshCounts(true);
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async importDeck(file) {
     try {
@@ -579,27 +844,37 @@ const A = {
       const r = await api.post('/api/decks/import', data);
       state.decks.unshift(r.deck);
       refreshStats();
-      render();
-      if (r.created < data.cards.length) notify(`Imported ${r.created} of ${data.cards.length} cards (the rest had an empty side).`);
+      toast(r.created < data.cards.length
+        ? `Imported “${r.deck.name}”: ${r.created} of ${data.cards.length} cards (the rest had an empty side).`
+        : `Imported “${r.deck.name}” with ${plural(r.created, 'card')}.`, { type: 'success' });
+      go(paths.deck(r.deck.id));
     } catch (e) {
-      notify(e.message === 'Invalid file' ? 'Could not import. Check the file format.' : e.message);
+      toast(e.message === 'Invalid file' ? 'Could not import. Check the file is a deck exported from GetFlashed.' : e.message, { type: 'error' });
     }
+  },
+  async createSampleDeck() {
+    try {
+      const r = await api.post('/api/decks/import', SAMPLE_DECK);
+      state.decks.unshift(r.deck);
+      refreshStats();
+      go(paths.deck(r.deck.id));
+    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   // Scheduled study for one deck (deckId) or all decks (null). If nothing is due, offer practice.
   async startStudy(deckId) {
     let q;
     try { q = await api.get(deckId ? `/api/decks/${deckId}/study` : '/api/study'); }
-    catch (e) { notify(e.message); return; }
-    if (!q.cards.length) {
-      state.modal = { type: 'nothing-due', deckId, nextDue: q.nextDue };
-      render();
+    catch (e) { toast(e.message, { type: 'error' }); return; }
+    const hidden = hiddenIds();
+    const cards = q.cards.filter(c => !hidden.has(c.id) && !hidden.has(c.deckId));
+    if (!cards.length) {
+      openModal({ type: 'nothing-due', deckId, nextDue: q.nextDue });
       return;
     }
     // Learning cards in due order, then today's reviews shuffled, then new cards in the order they were added.
-    const learning = q.cards.filter(Scheduler.isLearning).sort((a, b) => a.due - b.due);
-    const reviews  = shuffle(q.cards.filter(c => c.state === 'review'));
-    const fresh    = q.cards.filter(c => c.state === 'new');
-    if (!deckId) state.activeDeck = null;
+    const learning = cards.filter(Scheduler.isLearning).sort((a, b) => a.due - b.due);
+    const reviews  = shuffle(cards.filter(c => c.state === 'review'));
+    const fresh    = cards.filter(c => c.state === 'new');
     beginSession({ deckId, cards: [...learning, ...reviews, ...fresh], practice: false, truncated: q.truncated });
   },
   // Practice (cram, reverse, retry missed): answers are logged but the schedule is left alone.
@@ -607,7 +882,7 @@ const A = {
     let pool = cards;
     if (!pool) {
       try { pool = state.activeDeck?.id === deckId && state.activeDeck.cards ? state.activeDeck.cards : await api.get(`/api/decks/${deckId}/cards`); }
-      catch (e) { notify(e.message); return; }
+      catch (e) { toast(e.message, { type: 'error' }); return; }
     }
     if (!pool.length) return;
     state.modal = null;
@@ -619,9 +894,12 @@ const A = {
     const inner = document.querySelector('.card-flip-inner');
     const acts  = document.querySelector('.rating-buttons');
     const hint  = document.querySelector('.card-hint');
+    const box   = document.querySelector('.card-flip-container');
     if (inner) inner.classList.toggle('flipped', state.study.isFlipped);
     if (acts)  acts.classList.toggle('hidden', !state.study.isFlipped);
     if (hint)  hint.style.opacity = state.study.isFlipped ? '0' : '1';
+    if (box)   box.setAttribute('aria-label', state.study.isFlipped ? 'Answer shown. Click to see the question' : 'Show the answer');
+    document.querySelectorAll('.rating-btn').forEach(b => { b.tabIndex = state.study.isFlipped ? 0 : -1; });
   },
   rateCard(rating) {
     const s = state.study;
@@ -653,6 +931,38 @@ const A = {
     if (s.current) render();
     else finishSession();
   },
+  // Take back the most recent answer: the card returns, flipped, ready to be graded again.
+  async undoAnswer() {
+    const s = state.study;
+    const last = s?.history[s.history.length - 1];
+    if (!last || s.undoing) return;
+    s.undoing = true;
+    try {
+      if (!reviewSync.remove(last.clientId)) {
+        await reviewSync.flush(5000);   // it may be on its way to the server right now
+        await api.post(`/api/reviews/${last.clientId}/undo`);
+      }
+    } catch (e) {
+      s.undoing = false;
+      toast(`Couldn't undo: ${e.message}`, { type: 'error' });
+      return;
+    }
+    s.undoing = false;
+    s.history.pop();
+    for (const k of Object.keys(last.card)) if (!(k in last.before)) delete last.card[k];
+    Object.assign(last.card, last.before);
+    Object.assign(s, { queue: last.queue, done: last.done, answers: last.answers, ratings: last.ratings, missed: last.missed });
+    s.current = last.card;
+    s.isFlipped = true;
+    if (s.finished) { s.finished = false; s.saved = undefined; }
+    state.view = 'study';
+    render();
+  },
+  editCurrentCard() {
+    const card = state.study?.current;
+    if (!card) return;
+    openModal({ type: 'card', deckId: card.deckId, editId: card.id }, { front: card.front, back: card.back });
+  },
 };
 
 // The server accepts at most 2000 cards per request; send big imports in chunks.
@@ -663,6 +973,14 @@ async function postCardsInBatches(deckId, cards, batchSize = 500) {
     created.push(...(r.created || []));
   }
   return created;
+}
+
+function signedOut() {
+  reviewSync.unload();
+  Object.assign(state, { user: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'auth',
+    authMode: 'login', overlay: null, settings: null, modal: null, menuOpen: false });
+  history.replaceState(null, '', '#/');
+  api.get('/api/auth/config').then(c => { state.signupOpen = c.signupOpen; render(); }).catch(() => render());
 }
 
 // ── Study sessions ─────────────────────────────────────────────────────────
@@ -685,7 +1003,9 @@ function beginSession({ deckId, cards, practice, reverse = false, truncated = fa
   };
   state.study.current = pickNext(state.study);
   state.view = 'study';
-  render();
+  const path = paths.study(deckId);
+  if (location.hash === '#' + path) render();
+  else location.hash = path;
 }
 
 // Learning cards as soon as they're due; otherwise the next review or new card; if only
@@ -713,34 +1033,39 @@ async function finishSession() {
   s.current = null;
   state.view = 'results';
   render();
+  document.querySelector('.results-actions .btn')?.focus();
   s.saved = await reviewSync.flush();
   await Promise.all([refreshStats(), refreshDecks(), state.activeDeck ? reloadActiveDeckCards() : null]);
   if (state.view === 'results' && state.study === s) render();
 }
 
+// ── Loading data ───────────────────────────────────────────────────────────
 async function loadHome() {
   state.view = 'loading';
   render();
   try {
-    reviewSync.load(state.user.id);
+    reviewSync.load(state.user.id);   // send any answers saved while offline last time
     const [decks, stats, exams, settings] = await Promise.all([
       api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'),
       api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic', newPerDay: 20 })),
     ]);
-    state.decks = decks;
-    state.stats = stats;
-    state.exams = exams;
-    state.settings = settings;
+    Object.assign(state, { decks, stats, exams, settings });
     state.view = 'home';
-  } catch { state.view = 'auth'; }
-  render();
+    await route();
+  } catch (e) {
+    if (e.status === 401) { state.user = null; state.view = 'auth'; render(); return; }
+    state.view = 'error';
+    state.loadError = e.message;
+    render();
+  }
 }
 async function refreshStats() {
   try { state.stats = await api.get('/api/stats'); } catch {}
 }
 async function refreshDecks() {
   try {
-    const decks = await api.get('/api/decks');
+    const hidden = hiddenIds();
+    const decks = (await api.get('/api/decks')).filter(d => !hidden.has(d.id));
     // Preserve order/identity, just update fields
     const map = Object.fromEntries(decks.map(d => [d.id, d]));
     state.decks = state.decks.map(d => map[d.id] || d).filter(d => map[d.id]);
@@ -751,18 +1076,28 @@ async function refreshDecks() {
     }
   } catch {}
 }
-// Counts change after adding or deleting cards; fetch them quietly, shown on the next render.
-function refreshCounts() { refreshDecks(); refreshStats(); }
 async function reloadActiveDeckCards() {
   if (!state.activeDeck) return;
   try {
-    state.activeDeck.cards = await api.get(`/api/decks/${state.activeDeck.id}/cards`);
-  } catch {}
+    const hidden = hiddenIds();
+    state.activeDeck.cards = (await api.get(`/api/decks/${state.activeDeck.id}/cards`)).filter(c => !hidden.has(c.id));
+  } catch (e) {
+    if (state.activeDeck.cards === null) state.activeDeck.cards = [];
+    toast(`Couldn't load cards: ${e.message}`, { type: 'error' });
+  }
+}
+// Counts change after adding, moving or deleting cards. Fetch them quietly; they show
+// on the next render, or straight away with `andRender`.
+async function refreshCounts(andRender = false) {
+  await Promise.all([refreshDecks(), refreshStats()]);
+  if (andRender) render();
 }
 
 // ── Search ─────────────────────────────────────────────────────────────────
+let searchSeq = 0;
 async function runSearch(q) {
   state.searchQuery = q;
+  const seq = ++searchSeq;
   if (!q.trim()) {
     state.searchResults = { decks: [], cards: [] };
     state.searchIndex = 0;
@@ -773,11 +1108,12 @@ async function runSearch(q) {
   state.searchLoading = true;
   try {
     const r = await api.get('/api/search?q=' + encodeURIComponent(q));
-    state.searchResults = r;
+    if (seq !== searchSeq) return;   // a newer search has started; ignore this answer
+    const hidden = hiddenIds();
+    state.searchResults = { decks: r.decks.filter(d => !hidden.has(d.id)), cards: r.cards.filter(c => !hidden.has(c.id) && !hidden.has(c.deckId)) };
     state.searchIndex = 0;
-    state.searchLoading = false;
-    renderSearchResults();
-  } catch { state.searchLoading = false; renderSearchResults(); }
+  } catch {}
+  if (seq === searchSeq) { state.searchLoading = false; renderSearchResults(); }
 }
 function searchItems() {
   return [
@@ -787,14 +1123,15 @@ function searchItems() {
 }
 function selectSearchResult(item) {
   state.overlay = null;
-  if (item.type === 'deck') A.openDeck(item.deck.id);
-  else if (item.type === 'card') A.openDeck(item.card.deckId);
+  if (item.type === 'card') state.focusCardId = item.card.id;
+  go(paths.deck(item.type === 'deck' ? item.deck.id : item.card.deckId));
 }
 function renderSearchResults() {
   const box = document.getElementById('search-results');
   if (!box) return;
   box.innerHTML = '';
   const items = searchItems();
+  const input = document.getElementById('search-input');
   if (!state.searchQuery.trim()) {
     box.appendChild(h('div', { cls: 'search-empty' }, 'Start typing to search decks and cards'));
     return;
@@ -807,119 +1144,135 @@ function renderSearchResults() {
     box.appendChild(h('div', { cls: 'search-empty' }, 'No results'));
     return;
   }
+  const option = (idx, onclick, title, sub) => h('button', {
+    cls: `search-result${idx === state.searchIndex ? ' active' : ''}`,
+    id: `search-opt-${idx}`, role: 'option', 'aria-selected': String(idx === state.searchIndex), tabindex: '-1', onclick,
+  },
+    h('span', { cls: 'search-result-title' }, title),
+    h('span', { cls: 'search-result-sub' }, sub),
+  );
   if (state.searchResults.decks.length > 0) {
     box.appendChild(h('div', { cls: 'search-section-label' }, 'Decks'));
-    state.searchResults.decks.forEach((d, i) => {
-      const idx = i;
-      box.appendChild(h('div', {
-        cls: `search-result${idx === state.searchIndex ? ' active' : ''}`,
-        onclick: () => selectSearchResult({ type: 'deck', deck: d }),
-      },
-        h('div', { cls: 'search-result-title' }, d.name),
-        h('div', { cls: 'search-result-sub' }, `${d.cardCount} card${d.cardCount !== 1 ? 's' : ''}${d.description ? ' · ' + d.description : ''}`),
-      ));
-    });
+    state.searchResults.decks.forEach((d, i) => box.appendChild(option(i, () => selectSearchResult({ type: 'deck', deck: d }),
+      d.name, d.description || 'Deck')));
   }
   if (state.searchResults.cards.length > 0) {
     box.appendChild(h('div', { cls: 'search-section-label' }, 'Cards'));
     const off = state.searchResults.decks.length;
-    state.searchResults.cards.forEach((c, i) => {
-      const idx = off + i;
-      box.appendChild(h('div', {
-        cls: `search-result${idx === state.searchIndex ? ' active' : ''}`,
-        onclick: () => selectSearchResult({ type: 'card', card: c }),
-      },
-        h('div', { cls: 'search-result-title' }, c.front),
-        h('div', { cls: 'search-result-sub' }, `${c.deckName} · ${c.back}`),
-      ));
-    });
+    state.searchResults.cards.forEach((c, i) => box.appendChild(option(off + i, () => selectSearchResult({ type: 'card', card: c }),
+      c.front, `${c.deckName} · ${c.back}`)));
   }
+  input?.setAttribute('aria-activedescendant', `search-opt-${state.searchIndex}`);
+  document.getElementById(`search-opt-${state.searchIndex}`)?.scrollIntoView({ block: 'nearest' });
 }
 
 // ── Views ──────────────────────────────────────────────────────────────────
-function viewLoading() { return h('div', { cls: 'loading-view' }, 'Loading…'); }
+function viewLoading() { return h('div', { cls: 'loading-view', role: 'status' }, 'Loading…'); }
+
+function viewError() {
+  return h('div', { cls: 'loading-view' },
+    h('div', { cls: 'empty-state' },
+      h('h2', {}, 'Couldn’t reach the server'),
+      h('p', {}, state.loadError || 'Check your connection and try again.'),
+      h('button', { cls: 'btn btn-primary', onclick: () => loadHome() }, 'Try again'),
+    ));
+}
 
 function viewAuth() {
   if (!state.signupOpen) state.authMode = 'login';
   const isLogin = state.authMode === 'login';
-  const usernameIn = h('input', { cls: 'form-input', type: 'text',     placeholder: 'Username', autocomplete: 'username' });
-  const passwordIn = h('input', { cls: 'form-input', type: 'password', placeholder: 'Password', autocomplete: isLogin ? 'current-password' : 'new-password' });
+  const usernameIn = h('input', { cls: 'form-input', type: 'text', name: 'username', autocomplete: 'username', required: true, 'data-key': 'auth-user' });
+  const passwordIn = h('input', { cls: 'form-input', type: 'password', name: 'password', autocomplete: isLogin ? 'current-password' : 'new-password', required: true, 'data-key': 'auth-pass' });
 
-  const submit = () => {
+  // A real <form>, so password managers recognise it and Enter submits.
+  const form = h('form', { cls: 'auth-box', 'aria-labelledby': 'auth-title', onsubmit: e => {
+    e.preventDefault();
     const u = usernameIn.value.trim();
     const p = passwordIn.value;
     if (!u) { usernameIn.focus(); return; }
     if (!p) { passwordIn.focus(); return; }
     if (isLogin) A.login(u, p);
     else         A.register(u, p);
-  };
-  usernameIn.addEventListener('keydown', e => { if (e.key === 'Enter') passwordIn.focus(); });
-  passwordIn.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
-
-  const box = h('div', { cls: 'auth-box' },
-    h('div', { cls: 'auth-logo' }, 'Get', h('span', {}, 'Flashed')),
+  } },
+    h('h1', { cls: 'auth-logo', id: 'auth-title' }, 'Get', h('span', {}, 'Flashed')),
     h('div', { cls: 'auth-tagline' }, 'a study notebook'),
-    state.signupOpen ? h('div', { cls: 'auth-tabs' },
-      h('button', { cls: `auth-tab${isLogin  ? ' active' : ''}`, onclick: () => { state.authMode = 'login';    state.authError = null; render(); } }, 'Sign in'),
-      h('button', { cls: `auth-tab${!isLogin ? ' active' : ''}`, onclick: () => { state.authMode = 'register'; state.authError = null; render(); } }, 'Create account'),
+    state.signupOpen ? h('div', { cls: 'auth-tabs', role: 'tablist' },
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(isLogin), cls: `auth-tab${isLogin  ? ' active' : ''}`, onclick: () => { state.authMode = 'login';    state.authError = null; render(); } }, 'Sign in'),
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(!isLogin), cls: `auth-tab${!isLogin ? ' active' : ''}`, onclick: () => { state.authMode = 'register'; state.authError = null; render(); } }, 'Create account'),
     ) : null,
-    state.authError ? h('div', { cls: 'auth-error' }, state.authError) : null,
-    h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Username'), usernameIn),
-    h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Password'), passwordIn,
-      isLogin ? null : h('div', { cls: 'form-hint' }, 'At least 10 characters.')),
-    h('button', { cls: 'btn btn-primary auth-submit', onclick: submit }, isLogin ? 'Sign in' : 'Create account'),
+    state.authError ? h('div', { cls: 'auth-error', role: 'alert' }, state.authError) : null,
+    field('Username', usernameIn, isLogin ? null : '3–32 letters, numbers, dots, dashes or underscores.'),
+    field('Password', passwordIn, isLogin ? null : 'At least 10 characters.'),
+    h('button', { type: 'submit', cls: 'btn btn-primary auth-submit' }, isLogin ? 'Sign in' : 'Create account'),
   );
-  setTimeout(() => usernameIn.focus(), 40);
-  return h('div', { cls: 'auth-view' }, box);
+  setTimeout(() => { if (!document.activeElement || document.activeElement === document.body) usernameIn.focus(); }, 40);
+  return h('main', { cls: 'auth-view' }, form);
 }
 
 function buildHeader() {
-  const fileInput = h('input', { type: 'file', accept: '.json', style: 'display:none' });
-  fileInput.addEventListener('change', async e => {
-    const file = e.target.files?.[0]; if (!file) return;
-    await A.importDeck(file);
-    fileInput.value = '';
-  });
-  const importLbl = h('label', { cls: 'btn btn-ghost', style: 'cursor:pointer' },
-    h('span', { html: I.upload }), 'Import', fileInput);
-
+  const onExams = state.view === 'exams';
   return h('header', { cls: 'header' },
-    h('div', { cls: 'logo', onclick: () => { if (state.view !== 'home') { state.view = 'home'; render(); } } },
-      h('span', { cls: 'logo-mark', html: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4 6 Q 4 4, 6 4 L 18 4 Q 20 4, 20 6 L 20 18 Q 20 20, 18 20 L 6 20 Q 4 20, 4 18 Z" stroke="currentColor" stroke-width="1.4" fill="rgba(74,143,98,0.08)"/><path d="M8 9 L 15 9 M 8 12 L 16 12 M 8 15 L 13 15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.75"/><circle cx="6.5" cy="6.5" r="0.9" fill="#c8533a"/></svg>` }),
+    h('a', { cls: 'logo', href: '#/', 'aria-label': 'GetFlashed: all decks' },
+      h('span', { cls: 'logo-mark', html: LOGO_MARK }),
       h('span', { cls: 'logo-text' }, 'Get', h('span', {}, 'Flashed'))),
-    h('div', { cls: 'header-right' },
-      h('button', {
-        cls: 'header-search-trigger',
-        onclick: () => openSearch(),
-        title: 'Search',
-      },
+    h('nav', { cls: 'header-right', 'aria-label': 'Main' },
+      h('button', { cls: 'header-search-trigger', onclick: () => openSearch(), 'aria-label': 'Search decks and cards', 'data-key': 'btn-search' },
         h('span', { html: I.search }),
         h('span', { cls: 'search-label' }, 'Search decks and cards…'),
-        h('span', { cls: 'kbd-hint' }, `${cmdKey}K`),
+        h('kbd', { cls: 'kbd-hint' }, `${cmdKey} K`),
       ),
-      h('button', {
-        cls: `btn btn-ghost${state.view === 'exams' ? ' btn-disabled' : ''}`,
-        onclick: () => A.openExams(),
-        title: 'Exams',
-      }, h('span', { html: I.calendar }), 'Exams'),
-      importLbl,
-      h('button', { cls: 'btn btn-primary', onclick: () => { state.modal = { type: 'deck', editId: null }; render(); } },
-        h('span', { html: I.plus }), 'New Deck'),
-      h('button', { cls: 'btn btn-ghost btn-icon', title: 'Settings', onclick: () => A.openSettings() },
-        h('span', { html: I.settings })),
-      h('button', { cls: 'btn btn-ghost btn-icon', title: 'Keyboard shortcuts (?)', onclick: () => { state.overlay = 'shortcuts'; render(); } },
-        h('span', { html: I.keyboard })),
-      h('button', { cls: 'btn btn-ghost btn-icon', title: 'Sign out', onclick: () => A.logout() },
-        h('span', { html: I.logout })),
+      h('a', { cls: `btn btn-ghost${onExams ? ' current' : ''}`, href: '#/exams', 'aria-current': onExams ? 'page' : null, 'aria-label': 'Exams' },
+        h('span', { html: I.calendar }), h('span', { cls: 'btn-label' }, 'Exams')),
+      h('button', { cls: 'btn btn-primary', 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
+        h('span', { html: I.plus }), h('span', { cls: 'btn-label' }, 'New deck')),
+      buildMenu(),
     ),
   );
 }
+
+function buildMenu() {
+  const item = (icon, label, run) => h('button', { cls: 'menu-item', role: 'menuitem', tabindex: '-1', onclick: () => { state.menuOpen = false; run(); } },
+    h('span', { html: icon }), label);
+  const toggle = e => {
+    e.stopPropagation();
+    state.menuOpen = !state.menuOpen;
+    render();
+    if (state.menuOpen) document.querySelector('.menu .menu-item')?.focus();
+  };
+  return h('div', { cls: 'menu-wrap' },
+    h('button', { cls: 'btn btn-ghost btn-icon menu-button', 'aria-label': 'More options', 'aria-haspopup': 'menu',
+      'aria-expanded': String(state.menuOpen), 'data-key': 'btn-menu', onclick: toggle }, h('span', { html: I.more })),
+    state.menuOpen ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More options', onkeydown: menuKeys },
+      h('div', { cls: 'menu-user' }, `Signed in as ${state.user?.username ?? ''}`),
+      item(I.upload,   'Import a deck…',     () => { render(); importPicker().click(); }),
+      item(I.settings, 'Settings',           () => A.openSettings()),
+      item(I.keyboard, 'Keyboard shortcuts', () => { state.overlay = 'shortcuts'; render(); }),
+      item(I.logout,   'Sign out',           () => A.logout()),
+    ) : null,
+  );
+}
+function menuKeys(e) {
+  const items = [...document.querySelectorAll('.menu .menu-item')];
+  const i = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length]?.focus(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length]?.focus(); }
+  else if (e.key === 'Tab') closeMenu(false);
+}
+function closeMenu(refocus = true) {
+  if (!state.menuOpen) return;
+  state.menuOpen = false;
+  render();
+  if (refocus) document.querySelector('.menu-button')?.focus();
+}
+document.addEventListener('click', e => {
+  if (state.menuOpen && !e.target.closest?.('.menu-wrap')) closeMenu(false);
+});
 
 function statsStrip() {
   const s = state.stats;
   if (!s) return null;
   const sparkline = buildSparkline(s.sparkline || []);
-  return h('div', { cls: 'stats-strip' },
+  return h('section', { cls: 'stats-strip', 'aria-label': 'Your progress' },
     h('div', { cls: 'stat-cell' },
       h('div', { cls: 'stat-cell-label' }, 'Streak'),
       h('div', { cls: 'stat-cell-value accent' }, String(s.streak)),
@@ -959,52 +1312,67 @@ function buildSparkline(values) {
   const max = Math.max(1, ...values);
   const step = W / Math.max(1, values.length - 1);
   const points = values.map((v, i) => `${(i * step).toFixed(1)},${(H - (v / max) * (H - 2) - 1).toFixed(1)}`).join(' ');
-  const svg = `<svg class="sparkline" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><polyline fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" points="${points}"/></svg>`;
+  const svg = `<svg class="sparkline" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Answers per day, last 14 days"><polyline fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" points="${points}"/></svg>`;
   const wrap = document.createElement('span');
   wrap.innerHTML = svg;
   return wrap.firstChild;
 }
 
+function examBadge(exam, extraCls = '') {
+  const c = examCountdown(exam);
+  return h('div', { cls: `deck-card-exam ${c.past ? 'past' : `u${c.urgency}`} ${extraCls}`, ...countdownAttrs(exam) },
+    h('span', { html: I.calendar }),
+    h('span', { cls: 'deck-card-exam-name' }, exam.name),
+    h('span', { cls: 'deck-card-exam-count' }, c.main),
+  );
+}
+
 function viewHome() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
-  const main = h('div', { cls: 'main' });
+  const main = h('main', { cls: 'main', id: 'main' });
+  const decks = state.decks;
 
-  if (state.decks.length === 0) {
-    main.appendChild(h('div', { cls: 'empty-state' },
-      h('div', { cls: 'empty-state-icon', html: `<svg width="44" height="44" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="3.5" y="3.5" width="17" height="17" rx="2" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M7.5 9 L 16 9 M 7.5 12 L 16.5 12 M 7.5 15 L 14 15" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity="0.7"/></svg>` }),
-      h('h2', {}, 'No decks yet'),
-      h('p', {}, 'Create a deck to start studying'),
-      h('button', { cls: 'btn btn-primary btn-lg', onclick: () => { state.modal = { type: 'deck', editId: null }; render(); } },
-        h('span', { html: I.plus }), 'Create a deck'),
+  if (decks.length === 0) {
+    main.appendChild(h('section', { cls: 'onboarding' },
+      h('h1', {}, 'Welcome to GetFlashed'),
+      h('p', { cls: 'onboarding-lead' }, 'Flashcards that come back just before you’d forget them.'),
+      h('ol', { cls: 'onboarding-steps' },
+        h('li', {}, h('strong', {}, 'Make a deck'), ' for a subject or an exam.'),
+        h('li', {}, h('strong', {}, 'Add cards'), ' one at a time, paste a whole list, or generate them from your notes with AI.'),
+        h('li', {}, h('strong', {}, 'Study a little each day. '), 'Cards you know come back less often; ones you miss come back sooner.'),
+      ),
+      h('div', { cls: 'onboarding-actions' },
+        h('button', { cls: 'btn btn-primary btn-lg', 'data-key': 'btn-first-deck', onclick: () => openDeckModal(null) },
+          h('span', { html: I.plus }), 'Create a deck'),
+        h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => A.createSampleDeck() },
+          h('span', { html: I.book }), 'Try a sample deck'),
+        h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => importPicker().click() },
+          h('span', { html: I.upload }), 'Import a deck file'),
+      ),
     ));
     wrap.appendChild(main);
     return wrap;
   }
 
+  main.appendChild(h('h1', { cls: 'visually-hidden' }, 'Your decks'));
   const strip = statsStrip();
   if (strip) main.appendChild(strip);
 
   const nextExam = nextUpcomingExam();
   if (nextExam) {
-    const c = fmtCountdown(nextExam.examAt);
-    const urgent = c.urgency === 1 || c.past;
-    main.appendChild(h('div', {
-      cls: `exam-banner${urgent ? ' urgent' : ''}`,
-      onclick: () => A.openExams(),
-      title: 'View all exams',
-    },
+    const c = examCountdown(nextExam);
+    main.appendChild(h('a', { cls: `exam-banner${c.urgency === 1 ? ' urgent' : ''}`, href: '#/exams' },
       h('div', { cls: 'exam-banner-left' },
-        h('div', { cls: 'exam-banner-icon', html: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.5"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>` }),
+        h('div', { cls: 'exam-banner-icon', html: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.5"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>` }),
         h('div', { cls: 'exam-banner-text' },
-          h('div', { cls: 'exam-banner-name' }, `Next: ${nextExam.name}`),
+          h('div', { cls: 'exam-banner-name' }, `${c.live ? 'Happening now' : 'Next'}: ${nextExam.name}`),
           h('div', { cls: 'exam-banner-sub' },
-            fmtExamWhen(nextExam.examAt) + (nextExam.location ? ' · ' + nextExam.location : '')),
+            (c.live ? `Ends ${fmtTime(examEnd(nextExam))}` : fmtExamWhen(nextExam.examAt)) + (nextExam.location ? ' · ' + nextExam.location : '')),
         ),
       ),
-      h('div', { cls: 'exam-banner-count', 'data-countdown': String(nextExam.examAt) },
+      h('div', { cls: 'exam-banner-count', ...countdownAttrs(nextExam) },
         h('span', { cls: 'countdown-main' }, c.main),
-        h('span', { cls: 'countdown-sub', style: 'display:none' }, c.sub),
       ),
     ));
   }
@@ -1026,27 +1394,16 @@ function viewHome() {
   }
 
   main.appendChild(h('div', { cls: 'page-title' },
-    h('h1', {}, 'Your Decks'),
-    h('p', {}, `${state.decks.length} deck${state.decks.length !== 1 ? 's' : ''}`),
+    h('h2', {}, 'Your Decks'),
+    h('p', {}, plural(decks.length, 'deck')),
   ));
 
   const grid = h('div', { cls: 'decks-grid' });
-  for (const deck of state.decks) {
-    const dueCls = deck.dueCount > 0 ? ' has-due' : '';
-    const linkedExam = deck.examId ? (state.exams || []).find(e => e.id === deck.examId) : null;
-    let examBadge = null;
-    if (linkedExam) {
-      const c = fmtCountdown(linkedExam.examAt);
-      const cls = c.past ? 'past' : `u${c.urgency}`;
-      examBadge = h('div', { cls: `deck-card-exam ${cls}`, 'data-countdown': String(linkedExam.examAt) },
-        h('span', { html: I.calendar }),
-        h('span', { cls: 'deck-card-exam-name' }, linkedExam.name),
-        h('span', { cls: 'deck-card-exam-count' }, c.main),
-      );
-    }
-    grid.appendChild(h('div', { cls: 'deck-card' + dueCls, onclick: () => A.openDeck(deck.id) },
+  for (const deck of decks) {
+    const linkedExam = deck.examId ? state.exams.find(e => e.id === deck.examId) : null;
+    grid.appendChild(h('a', { cls: 'deck-card', href: '#' + paths.deck(deck.id) },
       deck.dueCount > 0 ? h('span', { cls: 'deck-due-dot', title: 'Cards due' }) : null,
-      h('div', { cls: 'deck-card-name' }, deck.name),
+      h('h3', { cls: 'deck-card-name' }, deck.name),
       deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
       h('div', { cls: 'deck-card-meta' },
         h('div', { cls: 'deck-card-counts' },
@@ -1055,7 +1412,7 @@ function viewHome() {
         ),
         h('span', {}, deck.lastStudied ? fmtDate(deck.lastStudied) : 'Not studied'),
       ),
-      examBadge,
+      linkedExam ? examBadge(linkedExam) : null,
     ));
   }
   main.appendChild(grid);
@@ -1063,130 +1420,211 @@ function viewHome() {
   return wrap;
 }
 
-function viewDeck() {
-  const deck = state.activeDeck;
-  if (!deck) { state.view = 'home'; return viewHome(); }
+// ── Deck view and its card list ────────────────────────────────────────────
+const CARD_PAGE = 200;
+const newCardView = () => ({ q: '', status: 'all', sort: 'added', limit: CARD_PAGE, selected: new Set() });
 
-  const wrap = h('div', { cls: 'fade-in' });
+// Plain-language status for the card list.
+function cardStatus(c) {
+  const t = now();
+  const detail = c.state === 'new' ? 'Not studied yet'
+    : `Next ${c.due <= t ? 'due now' : fmtUntil(c.due)} · interval ${plural(c.interval, 'day')} · ease ${(c.ease ?? 2.5).toFixed(2)} · ${plural(c.reviews, 'review')} · ${plural(c.lapses, 'lapse')}`;
+  if (c.state === 'new')        return { label: 'New', cls: 'chip-new', detail };
+  if (c.lapses >= 6)            return { label: 'Leech', cls: 'chip-leech', detail: `Forgotten ${c.lapses} times; consider rewriting or splitting it. ${detail}` };
+  if (Scheduler.isLearning(c))  return { label: 'Learning', cls: 'chip-learning', detail };
+  if (c.due <= t)               return { label: 'Due', cls: 'chip-due', detail };
+  return { label: fmtUntil(c.due).replace(/^in /, ''), cls: 'chip-later', detail };
+}
 
-  wrap.appendChild(h('header', { cls: 'header' },
-    h('div', { cls: 'logo', onclick: () => { state.view = 'home'; render(); } },
-      h('span', { cls: 'logo-mark', html: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4 6 Q 4 4, 6 4 L 18 4 Q 20 4, 20 6 L 20 18 Q 20 20, 18 20 L 6 20 Q 4 20, 4 18 Z" stroke="currentColor" stroke-width="1.4" fill="rgba(74,143,98,0.08)"/><path d="M8 9 L 15 9 M 8 12 L 16 12 M 8 15 L 13 15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.75"/><circle cx="6.5" cy="6.5" r="0.9" fill="#c8533a"/></svg>` }),
-      h('span', { cls: 'logo-text' }, 'Get', h('span', {}, 'Flashed'))),
-    h('button', { cls: 'back-btn', onclick: () => { state.view = 'home'; render(); } },
-      h('span', { html: I.left }), 'All Decks'),
+function visibleCards(deck) {
+  const cv = state.cardView;
+  const t = now();
+  const q = foldText(cv.q.trim());
+  let cards = deck.cards;
+  if (q) cards = cards.filter(c => foldText(c.front + '\n' + c.back).includes(q));
+  const byStatus = {
+    new:        c => c.state === 'new',
+    learning:   c => Scheduler.isLearning(c),
+    due:        c => c.state !== 'new' && c.due <= t,
+    struggling: c => c.lapses >= 3,
+  };
+  if (byStatus[cv.status]) cards = cards.filter(byStatus[cv.status]);
+  const dueKey = c => c.state === 'new' ? Infinity : c.due;
+  const sorters = {
+    due:    (a, b) => dueKey(a) - dueKey(b),
+    lapses: (a, b) => b.lapses - a.lapses || a.ease - b.ease,
+    alpha:  (a, b) => a.front.localeCompare(b.front, undefined, { sensitivity: 'base' }),
+  };
+  return sorters[cv.sort] ? cards.slice().sort(sorters[cv.sort]) : cards;
+}
+
+// Rebuilds just the card list (not the whole page), e.g. while typing in the filter.
+let cardListTimer = null;
+function updateCardList({ debounce = false } = {}) {
+  clearTimeout(cardListTimer);
+  const run = () => {
+    const region = document.getElementById('card-list-region');
+    if (region && state.activeDeck?.cards) region.replaceWith(buildCardListRegion(state.activeDeck));
+  };
+  if (debounce) cardListTimer = setTimeout(run, 150); else run();
+}
+
+function buildCardListRegion(deck) {
+  const cv = state.cardView;
+  const cards = visibleCards(deck);
+  const shown = cards.slice(0, cv.limit);
+  const numbers = new Map(deck.cards.map((c, i) => [c.id, i + 1]));
+  const selected = [...cv.selected].filter(id => numbers.has(id));
+  const region = h('div', { id: 'card-list-region' });
+
+  const allShownSelected = shown.length > 0 && shown.every(c => cv.selected.has(c.id));
+  const selectAll = h('input', { type: 'checkbox', cls: 'card-check', 'aria-label': 'Select all cards shown' });
+  selectAll.checked = allShownSelected;
+  selectAll.addEventListener('change', () => {
+    for (const c of shown) selectAll.checked ? cv.selected.add(c.id) : cv.selected.delete(c.id);
+    updateCardList();
+  });
+  region.appendChild(h('div', { cls: 'card-list-summary' },
+    selectAll,
+    h('span', {}, cards.length === deck.cards.length ? plural(cards.length, 'card') : `${cards.length} of ${plural(deck.cards.length, 'card')}`),
   ));
 
-  const main = h('div', { cls: 'main' });
+  if (selected.length) {
+    const others = state.decks.filter(d => d.id !== deck.id);
+    const moveSel = h('select', { cls: 'form-input bulk-move', 'aria-label': 'Move selected cards to deck' },
+      h('option', { value: '' }, 'Move to…'),
+      ...others.map(d => h('option', { value: d.id }, d.name)));
+    moveSel.addEventListener('change', () => { if (moveSel.value) A.moveCards(selected, moveSel.value); });
+    region.appendChild(h('div', { cls: 'bulk-bar', role: 'region', 'aria-label': 'Selected cards' },
+      h('strong', {}, `${selected.length} selected`),
+      others.length ? moveSel : null,
+      h('button', { cls: 'btn btn-ghost', onclick: () => A.resetCards(selected) }, 'Reset progress'),
+      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteCards(selected) }, h('span', { html: I.trash }), 'Delete'),
+      h('button', { cls: 'btn btn-ghost', onclick: () => { cv.selected.clear(); updateCardList(); } }, 'Clear'),
+    ));
+  }
+
+  const list = h('div', { cls: 'cards-list' });
+  if (deck.cards.length === 0) {
+    list.appendChild(h('div', { cls: 'cards-loading' }, 'No cards yet. Add one above, paste many at once with Bulk add, or generate them with AI.'));
+  } else if (cards.length === 0) {
+    list.appendChild(h('div', { cls: 'cards-loading' }, 'No cards match.'));
+  }
+  for (const card of shown) list.appendChild(cardRow(card, numbers.get(card.id), deck));
+  region.appendChild(list);
+  if (cards.length > shown.length) {
+    region.appendChild(h('button', { cls: 'btn btn-ghost show-more', onclick: () => { cv.limit += CARD_PAGE; updateCardList(); } },
+      `Show ${Math.min(CARD_PAGE, cards.length - shown.length)} more`));
+  }
+  return region;
+}
+
+function cardRow(card, number, deck) {
+  const cv = state.cardView;
+  const selected = cv.selected.has(card.id);
+  const check = h('input', { type: 'checkbox', cls: 'card-check', 'aria-label': `Select card ${number}` });
+  check.checked = selected;
+  check.addEventListener('change', () => { check.checked ? cv.selected.add(card.id) : cv.selected.delete(card.id); updateCardList(); });
+  const status = cardStatus(card);
+  const front = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), card.front);
+  const back  = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), card.back);
+  const edit = () => openModal({ type: 'card', deckId: deck.id, editId: card.id }, { front: card.front, back: card.back });
+  return h('div', { cls: `card-item${selected ? ' selected' : ''}`, 'data-card-id': card.id },
+    check,
+    h('div', { cls: 'card-item-number', 'aria-hidden': 'true' }, String(number)),
+    h('div', { cls: 'card-item-content', ondblclick: edit },
+      h('div', {}, h('div', { cls: 'card-item-label' }, 'Front'), front),
+      h('div', {}, h('div', { cls: 'card-item-label' }, 'Back'), back),
+    ),
+    h('span', { cls: `count-chip card-status ${status.cls}`, title: status.detail }, status.label),
+    h('div', { cls: 'card-item-actions' },
+      h('button', { cls: 'btn btn-icon', 'aria-label': `Edit card ${number}`, title: 'Edit', 'data-key': `edit-${card.id}`, onclick: edit }, h('span', { html: I.edit })),
+      h('button', { cls: 'btn btn-icon', 'aria-label': `Delete card ${number}`, title: 'Delete', onclick: () => A.deleteCards([card.id]) }, h('span', { html: I.trash })),
+    ),
+  );
+}
+
+function viewDeck() {
+  const deck = state.activeDeck;
+  if (!deck) return viewLoading();
+  const wrap = h('div', { cls: 'fade-in' });
+  wrap.appendChild(buildHeader());
+  const main = h('main', { cls: 'main', id: 'main' });
+  main.appendChild(h('a', { cls: 'back-link', href: '#/' }, h('span', { html: I.left }), 'All decks'));
+
   const cardCount = deck.cards?.length ?? deck.cardCount ?? 0;
   const readyCount = (deck.dueCount ?? 0) + (deck.newCount ?? 0);
   const hasCards = (deck.cards?.length ?? 0) > 0;
+  const linkedExam = deck.examId ? state.exams.find(e => e.id === deck.examId) : null;
 
-  const linkedExam = deck.examId ? (state.exams || []).find(e => e.id === deck.examId) : null;
-  let headerExamBadge = null;
-  if (linkedExam) {
-    const c = fmtCountdown(linkedExam.examAt);
-    const cls = c.past ? 'past' : `u${c.urgency}`;
-    headerExamBadge = h('div', {
-      cls: `deck-card-exam ${cls}`,
-      'data-countdown': String(linkedExam.examAt),
-      style: 'cursor: pointer; margin: 8px 0 0; max-width: 380px;',
-      onclick: () => { state.view = 'exams'; render(); },
-      title: 'Open Exams',
-    },
-      h('span', { html: I.calendar }),
-      h('span', { cls: 'deck-card-exam-name' }, linkedExam.name),
-      h('span', { cls: 'deck-card-exam-count' }, c.main),
-    );
-  }
   main.appendChild(h('div', { cls: 'deck-header' },
     h('div', { cls: 'deck-header-left' },
       h('h1', {}, deck.name),
       deck.description ? h('p', {}, deck.description) : null,
-      headerExamBadge,
+      linkedExam ? h('a', { href: '#/exams', cls: 'deck-exam-link', 'aria-label': `Exam: ${linkedExam.name}` }, examBadge(linkedExam)) : null,
     ),
     h('div', { cls: 'deck-actions' },
-      hasCards ? h('button', { cls: 'btn btn-primary', onclick: () => A.startStudy(deck.id) },
+      hasCards ? h('button', { cls: 'btn btn-primary', 'data-key': 'btn-study', onclick: () => A.startStudy(deck.id) },
         h('span', { html: I.play }), `Study${readyCount > 0 ? ` (${readyCount})` : ''}`) : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Go through every card. Doesn’t change your schedule.', onclick: () => A.practice(deck.id) }, 'Practice all') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Answer → question practice. Doesn’t change your schedule.', onclick: () => A.practice(deck.id, { reverse: true }) },
         h('span', { html: I.swap }), 'Reverse') : null,
-      deck.cards ? h('button', { cls: 'btn btn-ghost', onclick: () => downloadDeck(deck) }, h('span', { html: I.download }), 'Export') : null,
-      h('button', { cls: 'btn btn-ghost', onclick: () => { state.modal = { type: 'deck', editId: deck.id }; render(); } }, h('span', { html: I.edit }), 'Edit'),
+      hasCards ? h('button', { cls: 'btn btn-ghost', onclick: () => downloadDeck(deck) }, h('span', { html: I.download }), 'Export') : null,
+      h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-edit-deck', onclick: () => openDeckModal(deck) }, h('span', { html: I.edit }), 'Edit'),
       h('button', { cls: 'btn btn-danger', onclick: () => A.deleteDeck(deck.id) }, h('span', { html: I.trash }), 'Delete'),
     ),
   ));
 
   main.appendChild(h('div', { cls: 'stats-bar' },
-    h('div', {},
-      h('div', { cls: 'stat-value' }, String(cardCount)),
-      h('div', { cls: 'stat-label' }, 'Cards'),
-    ),
-    h('div', {},
-      h('div', { cls: `stat-value${deck.reviewCount > 0 ? ' accent' : ''}` }, String(deck.reviewCount ?? 0)),
-      h('div', { cls: 'stat-label' }, 'Due'),
-    ),
-    h('div', {},
-      h('div', { cls: 'stat-value' }, String(deck.learningCount ?? 0)),
-      h('div', { cls: 'stat-label' }, 'Learning'),
-    ),
-    h('div', {},
-      h('div', { cls: 'stat-value' }, String(deck.newCount ?? 0)),
-      h('div', { cls: 'stat-label', title: `New cards you can start today (${deck.newTotal ?? 0} not yet studied in total)` }, 'New today'),
-    ),
-    h('div', {},
-      h('div', { cls: 'stat-value' }, deck.lastStudied ? fmtDate(deck.lastStudied) : '·'),
-      h('div', { cls: 'stat-label' }, 'Last Studied'),
-    ),
+    h('div', {}, h('div', { cls: 'stat-value' }, String(cardCount)), h('div', { cls: 'stat-label' }, 'Cards')),
+    h('div', {}, h('div', { cls: `stat-value${deck.reviewCount > 0 ? ' accent' : ''}` }, String(deck.reviewCount ?? 0)), h('div', { cls: 'stat-label' }, 'Due')),
+    h('div', {}, h('div', { cls: 'stat-value' }, String(deck.learningCount ?? 0)), h('div', { cls: 'stat-label' }, 'Learning')),
+    h('div', {}, h('div', { cls: 'stat-value' }, String(deck.newCount ?? 0)),
+      h('div', { cls: 'stat-label', title: `New cards you can start today (${deck.newTotal ?? 0} not yet studied in total)` }, 'New today')),
+    h('div', {}, h('div', { cls: 'stat-value' }, deck.lastStudied ? fmtDate(deck.lastStudied) : '·'), h('div', { cls: 'stat-label' }, 'Last Studied')),
   ));
 
   main.appendChild(h('div', { cls: 'add-bar' },
-    h('button', { cls: 'btn btn-ghost', onclick: () => { state.modal = { type: 'card', deckId: deck.id, editId: null }; render(); } },
-      h('span', { html: I.plus }), 'Add Card'),
-    h('button', { cls: 'btn btn-ghost', onclick: () => { state.modal = { type: 'bulk', deckId: deck.id }; render(); } },
-      h('span', { html: I.rows }), 'Bulk Add'),
-    h('button', { cls: 'btn btn-ghost', onclick: () => { state.modal = { type: 'generate', deckId: deck.id, step: 'input', input: '', mode: 'notes', count: 15, cards: [], busy: false, error: null }; render(); } },
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-add-card', onclick: () => openModal({ type: 'card', deckId: deck.id, editId: null }, { front: '', back: '' }) },
+      h('span', { html: I.plus }), 'Add card'),
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-bulk', onclick: () => openModal({ type: 'bulk', deckId: deck.id }, { text: '', sep: 'auto' }) },
+      h('span', { html: I.rows }), 'Bulk add'),
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-generate', onclick: () => openModal({ type: 'generate', deckId: deck.id, step: 'input', mode: 'notes', cards: [], error: null }, { input: '', count: '15' }) },
       h('span', { html: I.sparkles }), 'Generate with AI'),
   ));
 
-  const list = h('div', { cls: 'cards-list' });
   if (deck.cards === null) {
-    list.appendChild(h('div', { cls: 'cards-loading' }, 'Loading cards…'));
-  } else if (deck.cards.length === 0) {
-    list.appendChild(h('div', { style: 'text-align:center;padding:44px;color:var(--text-3);font-size:13.5px;border:1px dashed var(--border);border-radius:var(--r)' },
-      'No cards yet. Add one above, or paste many at once with Bulk Add.'));
+    main.appendChild(h('div', { cls: 'cards-loading', role: 'status' }, 'Loading cards…'));
   } else {
-    deck.cards.forEach((card, i) => {
-      list.appendChild(h('div', { cls: 'card-item' },
-        h('div', { cls: 'card-item-number' }, String(i + 1)),
-        h('div', { cls: 'card-item-content' },
-          h('div', {},
-            h('div', { cls: 'card-item-label' }, 'Front'),
-            h('div', { cls: 'card-item-text' }, card.front),
-          ),
-          h('div', {},
-            h('div', { cls: 'card-item-label' }, 'Back'),
-            h('div', { cls: 'card-item-text' }, card.back),
-          ),
-        ),
-        h('div', { cls: 'card-item-actions' },
-          h('button', { cls: 'btn btn-icon', title: 'Edit',   onclick: e => { e.stopPropagation(); state.modal = { type: 'card', deckId: deck.id, editId: card.id }; render(); } }, h('span', { html: I.edit })),
-          h('button', { cls: 'btn btn-icon', title: 'Delete', onclick: e => { e.stopPropagation(); if (confirm('Delete this card?')) A.deleteCard(deck.id, card.id); } }, h('span', { html: I.trash })),
-        ),
-      ));
-    });
+    const cv = state.cardView;
+    const filterIn = h('input', { cls: 'form-input card-filter', type: 'search', placeholder: 'Filter cards…', 'aria-label': 'Filter cards', 'data-key': 'card-filter', value: cv.q });
+    filterIn.addEventListener('input', () => { cv.q = filterIn.value; cv.limit = CARD_PAGE; updateCardList({ debounce: true }); });
+    const select = (label, key, options, value, onchange) => {
+      const el = h('select', { cls: 'form-input', 'aria-label': label, 'data-key': key },
+        ...options.map(([v, text]) => h('option', { value: v }, text)));
+      el.value = value;
+      el.addEventListener('change', () => { onchange(el.value); updateCardList(); });
+      return el;
+    };
+    main.appendChild(h('div', { cls: 'card-toolbar' },
+      filterIn,
+      select('Show', 'card-status', [['all', 'All cards'], ['new', 'New'], ['learning', 'Learning'], ['due', 'Due now'], ['struggling', 'Often forgotten']],
+        cv.status, v => { cv.status = v; cv.limit = CARD_PAGE; }),
+      select('Sort by', 'card-sort', [['added', 'Order added'], ['due', 'Due soonest'], ['lapses', 'Most forgotten'], ['alpha', 'A → Z']],
+        cv.sort, v => { cv.sort = v; }),
+    ));
+    main.appendChild(buildCardListRegion(deck));
   }
-  main.appendChild(list);
   wrap.appendChild(main);
   return wrap;
 }
 
 function viewStudy() {
   const s = state.study;
-  if (!s?.current) { state.view = 'home'; return viewHome(); }
+  if (!s?.current) return viewLoading();
   const card = s.current;
   const mixed = !s.deckId;
-  const deckName = state.activeDeck?.name || card.deckName;
+  const deckName = mixed ? card.deckName : (state.decks.find(d => d.id === s.deckId)?.name || card.deckName);
   const frontText = s.reverse ? card.back  : card.front;
   const backText  = s.reverse ? card.front : card.back;
   const remaining = new Set([card.id, ...s.queue.map(c => c.id)]).size;
@@ -1194,40 +1632,44 @@ function viewStudy() {
   const answeredAt = Date.now();
 
   const wrap = h('div', { cls: 'study-view fade-in' });
-  const leave = () => { state.view = state.activeDeck ? 'deck' : 'home'; state.study = null; refreshCounts(); render(); };
-
-  wrap.appendChild(h('div', { cls: 'study-header' },
-    h('button', { cls: 'back-btn', onclick: leave },
+  wrap.appendChild(h('header', { cls: 'study-header' },
+    h('a', { cls: 'back-btn', href: '#' + (mixed ? paths.home : paths.deck(s.deckId)) },
       h('span', { html: I.left }), mixed ? 'All decks' : (deckName || 'Back')),
     h('div', { cls: 'study-header-mid' },
       s.practice ? h('span', { cls: 'study-mode-badge', title: 'Answers don’t change your schedule' }, 'Practice') : null,
       s.reverse ? h('span', { cls: 'study-mode-badge' }, 'Reverse') : null,
       mixed ? h('span', { cls: 'study-mode-badge' }, 'All decks') : null,
-      h('span', { cls: 'study-progress-label' }, `${remaining} left`),
+      h('span', { cls: 'study-progress-label', 'aria-live': 'polite' }, `${remaining} left`),
     ),
-    h('span', { id: 'sync-status', cls: 'sync-status', role: 'status' }),
+    h('div', { cls: 'study-header-right' },
+      h('span', { id: 'sync-status', cls: 'sync-status', role: 'status' }),
+      h('button', { cls: 'btn btn-ghost btn-sm', title: 'Edit this card (E)', 'data-key': 'study-edit', onclick: () => A.editCurrentCard() },
+        h('span', { html: I.edit }), h('span', { cls: 'btn-label' }, 'Edit')),
+      h('button', { cls: 'btn btn-ghost btn-sm', title: 'Undo last answer (Z)', 'data-key': 'study-undo', disabled: !s.history.length, onclick: () => A.undoAnswer() },
+        h('span', { html: I.undo }), h('span', { cls: 'btn-label' }, 'Undo')),
+    ),
   ));
-  wrap.appendChild(h('div', { cls: 'progress-bar-container' },
+  wrap.appendChild(h('div', { cls: 'progress-bar-container', role: 'progressbar', 'aria-label': 'Session progress',
+    'aria-valuemin': '0', 'aria-valuemax': String(s.total), 'aria-valuenow': String(s.done) },
     h('div', { cls: 'progress-bar-fill', style: `width:${pct}%` }),
   ));
 
-  const frontFace = h('div', { cls: 'card-face' },
+  const frontFace = h('div', { cls: 'card-face', 'aria-hidden': String(s.isFlipped) },
     mixed && deckName ? h('div', { cls: 'card-deck-chip' }, deckName) : null,
     h('div', { cls: 'card-face-label' }, s.reverse ? 'Back' : 'Front'),
+    renderRich(h('div', { cls: 'card-face-text' }), frontText),
   );
-  const frontTextEl = h('div', { cls: 'card-face-text' });
-  renderRich(frontTextEl, frontText);
-  frontFace.appendChild(frontTextEl);
-
-  const backFace = h('div', { cls: 'card-face card-face-back' },
+  // The answer side repeats the question, so you can check yourself against it.
+  const backFace = h('div', { cls: 'card-face card-face-back', 'aria-hidden': String(!s.isFlipped) },
+    renderRich(h('div', { cls: 'card-face-question' }), frontText),
+    h('div', { cls: 'card-face-divider' }),
     h('div', { cls: 'card-face-label' }, s.reverse ? 'Front' : 'Back'),
+    renderRich(h('div', { cls: 'card-face-text' }), backText),
   );
-  const backTextEl = h('div', { cls: 'card-face-text' });
-  renderRich(backTextEl, backText);
-  backFace.appendChild(backTextEl);
 
   const flipInner = h('div', { cls: `card-flip-inner${s.isFlipped ? ' flipped' : ''}` }, frontFace, backFace);
-  const flipWrap  = h('div', { cls: 'card-flip-container', onclick: () => A.flipCard() }, flipInner);
+  const flipWrap  = h('div', { cls: 'card-flip-container', role: 'button', tabindex: '0', 'data-key': 'study-card',
+    'aria-label': s.isFlipped ? 'Answer shown. Click to see the question' : 'Show the answer', onclick: () => A.flipCard() }, flipInner);
 
   const hint = h('div', { cls: 'card-hint', style: s.isFlipped ? 'opacity:0' : '' },
     'Click card or press', h('kbd', {}, 'Space'), 'to reveal');
@@ -1237,28 +1679,28 @@ function viewStudy() {
     ? (n === 1 ? 'see again soon' : 'practice')
     : Scheduler.formatInterval(Scheduler.preview(card, n, answeredAt, TZ), answeredAt);
   const ratingBtn = (n, label) => h('button', {
-    cls: `rating-btn rating-${n}`,
+    cls: `rating-btn rating-${n}`, 'aria-label': `${label}: next ${nextLabel(n)} (${n})`, tabindex: s.isFlipped ? null : '-1',
     onclick: () => A.rateCard(n),
   },
-    h('div', { cls: 'rating-label' }, label, h('span', { cls: 'rating-key' }, String(n))),
-    h('div', { cls: 'rating-interval' }, nextLabel(n)),
+    h('div', { cls: 'rating-label' }, label, h('span', { cls: 'rating-key', 'aria-hidden': 'true' }, String(n))),
+    h('div', { cls: 'rating-interval', 'aria-hidden': 'true' }, nextLabel(n)),
   );
 
-  const acts = h('div', { cls: `rating-buttons${s.isFlipped ? '' : ' hidden'}` },
+  const acts = h('div', { cls: `rating-buttons${s.isFlipped ? '' : ' hidden'}`, role: 'group', 'aria-label': 'How well did you know it?' },
     ratingBtn(1, 'Again'),
     ratingBtn(2, 'Hard'),
     ratingBtn(3, 'Good'),
     ratingBtn(4, 'Easy'),
   );
 
-  wrap.appendChild(h('div', { cls: 'study-content' }, flipWrap, hint, acts));
+  wrap.appendChild(h('main', { cls: 'study-content' }, flipWrap, hint, acts));
   setTimeout(updateSyncStatus, 0);
   return wrap;
 }
 
 function viewResults() {
   const s = state.study;
-  if (!s) { state.view = 'home'; return viewHome(); }
+  if (!s) return viewLoading();
   // Same rule as "Accuracy (7d)" on the home page: answers not marked Again.
   const pct   = s.answers ? Math.round(100 * (s.answers - s.ratings[1]) / s.answers) : 0;
   const title = pct === 100 ? 'Perfect.' : pct >= 80 ? 'Great work.' : pct >= 50 ? 'Keep going.' : 'Keep practicing.';
@@ -1267,6 +1709,7 @@ function viewResults() {
   const elapsedStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
   const learningLater = s.queue.filter(Scheduler.isLearning);
   const backSoon = learningLater.length ? Math.min(...learningLater.map(c => c.due)) : null;
+  const back = s.deckId ? paths.deck(s.deckId) : paths.home;
 
   const acts = h('div', { cls: 'results-actions' });
   if (s.missed.size > 0) {
@@ -1274,12 +1717,11 @@ function viewResults() {
       onclick: () => A.practice(s.deckId, { reverse: s.reverse, cards: [...s.missed.values()] }) },
       h('span', { html: I.shuffle }), `Retry ${s.missed.size} missed`));
   }
-  if (state.activeDeck) {
-    acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => { state.view = 'deck'; state.study = null; render(); } },
-      h('span', { html: I.left }), 'Back to deck'));
-  } else {
-    acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => { state.view = 'home'; state.study = null; render(); } },
-      h('span', { html: I.left }), 'Back to home'));
+  acts.appendChild(h('a', { cls: `btn ${s.missed.size ? 'btn-ghost' : 'btn-primary'} btn-lg`, href: '#' + back },
+    h('span', { html: I.left }), s.deckId ? 'Back to deck' : 'Back to home'));
+  if (s.history.length) {
+    acts.appendChild(h('button', { cls: 'btn btn-ghost btn-lg', title: 'Undo last answer (Z)', onclick: () => A.undoAnswer() },
+      h('span', { html: I.undo }), 'Undo last answer'));
   }
 
   const notes = [];
@@ -1287,29 +1729,16 @@ function viewResults() {
   if (backSoon) notes.push(`${plural(learningLater.length, 'card')} you're learning will be ready again ${fmtUntil(backSoon)}.`);
   if (s.saved === false) notes.push('Some answers are still waiting to be saved. They’ll be sent as soon as the connection is back.');
 
-  return h('div', { cls: 'results-view fade-in' },
+  const cell = (n, label) => h('div', { cls: `results-breakdown-cell r${n}` },
+    h('div', { cls: 'results-breakdown-value' }, String(s.ratings[n])),
+    h('div', { cls: 'results-breakdown-label' }, label),
+  );
+  return h('main', { cls: 'results-view fade-in' },
     h('div', { cls: 'results-circle', title: 'Answers not marked Again' }, h('div', { cls: 'results-percent' }, `${pct}%`)),
     h('h1',  { cls: 'results-h1' }, title),
     h('p',   { cls: 'results-sub' },
       `${plural(s.total, 'card')} · ${plural(s.answers, 'answer')} · ${elapsedStr}${s.practice ? ' · practice' : ''}`),
-    h('div', { cls: 'results-breakdown' },
-      h('div', { cls: 'results-breakdown-cell r1' },
-        h('div', { cls: 'results-breakdown-value' }, String(s.ratings[1])),
-        h('div', { cls: 'results-breakdown-label' }, 'Again'),
-      ),
-      h('div', { cls: 'results-breakdown-cell r2' },
-        h('div', { cls: 'results-breakdown-value' }, String(s.ratings[2])),
-        h('div', { cls: 'results-breakdown-label' }, 'Hard'),
-      ),
-      h('div', { cls: 'results-breakdown-cell r3' },
-        h('div', { cls: 'results-breakdown-value' }, String(s.ratings[3])),
-        h('div', { cls: 'results-breakdown-label' }, 'Good'),
-      ),
-      h('div', { cls: 'results-breakdown-cell r4' },
-        h('div', { cls: 'results-breakdown-value' }, String(s.ratings[4])),
-        h('div', { cls: 'results-breakdown-label' }, 'Easy'),
-      ),
-    ),
+    h('div', { cls: 'results-breakdown' }, cell(1, 'Again'), cell(2, 'Hard'), cell(3, 'Good'), cell(4, 'Easy')),
     notes.length ? h('div', { cls: 'results-notes' }, ...notes.map(n => h('p', {}, n))) : null,
     acts,
   );
@@ -1318,322 +1747,338 @@ function viewResults() {
 function viewExams() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
-  const main = h('div', { cls: 'main' });
+  const main = h('main', { cls: 'main', id: 'main' });
+  const newExam = () => openModal({ type: 'exam', editId: null }, { name: '', when: defaultExamInput(), dur: '', loc: '', notes: '' });
 
   main.appendChild(h('div', { cls: 'page-title' },
     h('div', {},
       h('h1', {}, 'Exams'),
       h('p', {}, state.exams.length === 0
         ? 'Track exam dates and watch the countdowns'
-        : `${state.exams.length} exam${state.exams.length !== 1 ? 's' : ''} tracked`),
+        : plural(state.exams.length, 'exam') + ' tracked'),
     ),
-    h('button', { cls: 'btn btn-primary', onclick: () => { state.modal = { type: 'exam', editId: null }; render(); } },
-      h('span', { html: I.plus }), 'New Exam'),
+    h('button', { cls: 'btn btn-primary', 'data-key': 'btn-new-exam', onclick: newExam },
+      h('span', { html: I.plus }), 'New exam'),
   ));
 
   if (state.exams.length === 0) {
     main.appendChild(h('div', { cls: 'empty-state' },
-      h('div', { cls: 'empty-state-icon', html: `<svg width="44" height="44" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.4"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>` }),
+      h('div', { cls: 'empty-state-icon', html: `<svg width="44" height="44" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.4"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>` }),
       h('h2', {}, 'No exams yet'),
-      h('p', {}, 'Add an exam to see a live countdown to the date'),
-      h('button', { cls: 'btn btn-primary btn-lg', onclick: () => { state.modal = { type: 'exam', editId: null }; render(); } },
-        h('span', { html: I.plus }), 'Add an exam'),
+      h('p', {}, 'Add an exam to see a live countdown, and link decks to it'),
+      h('button', { cls: 'btn btn-primary btn-lg', onclick: newExam }, h('span', { html: I.plus }), 'Add an exam'),
     ));
     wrap.appendChild(main);
     return wrap;
   }
 
-  const now = Date.now();
-  const upcoming = state.exams.filter(e => e.examAt >= now);
-  const past     = state.exams.filter(e => e.examAt <  now).slice().reverse();
+  const t = Date.now();
+  const upcoming = state.exams.filter(e => examEnd(e) > t);
+  const past     = state.exams.filter(e => examEnd(e) <= t).slice().reverse();
 
   const renderExamCard = exam => {
-    const c = fmtCountdown(exam.examAt);
+    const c = examCountdown(exam);
     const cls = `exam-card${c.past ? ' past' : c.urgency ? ' ' + urgencyClass(c.urgency) : ''}`;
+    const decks = state.decks.filter(d => d.examId === exam.id);
     const metaRows = [
       h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.clock }),
         h('span', {}, fmtExamWhen(exam.examAt) + (exam.durationMin ? ` · ${exam.durationMin} min` : ''))),
     ];
     if (exam.location) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.pin }), h('span', {}, exam.location)));
+    if (decks.length) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.book }),
+      ...decks.flatMap((d, i) => [i ? ', ' : null, h('a', { href: '#' + paths.deck(d.id) }, d.name)]).filter(Boolean)));
 
     const left = h('div', { cls: 'exam-card-left' },
-      h('div', { cls: 'exam-card-name' }, exam.name),
+      h('h3', { cls: 'exam-card-name' }, exam.name),
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
     );
-    const countdownEl = h('div', { cls: 'exam-countdown', 'data-countdown': String(exam.examAt) },
+    const countdownEl = h('div', { cls: 'exam-countdown', ...countdownAttrs(exam) },
       h('div', { cls: 'countdown-main' }, c.main),
       h('div', { cls: 'countdown-sub'  }, c.sub),
     );
     const actions = h('div', { cls: 'exam-card-actions' },
-      h('button', { cls: 'btn btn-icon', title: 'Edit',   onclick: () => { state.modal = { type: 'exam', editId: exam.id }; render(); } }, h('span', { html: I.edit })),
-      h('button', { cls: 'btn btn-icon', title: 'Delete', onclick: () => A.deleteExam(exam.id) }, h('span', { html: I.trash })),
+      h('button', { cls: 'btn btn-icon', 'aria-label': `Edit ${exam.name}`, title: 'Edit', 'data-key': `edit-exam-${exam.id}`,
+        onclick: () => openModal({ type: 'exam', editId: exam.id }, {
+          name: exam.name, when: dateToInput(exam.examAt), dur: exam.durationMin == null ? '' : String(exam.durationMin),
+          loc: exam.location ?? '', notes: exam.notes ?? '' }) }, h('span', { html: I.edit })),
+      h('button', { cls: 'btn btn-icon', 'aria-label': `Delete ${exam.name}`, title: 'Delete', onclick: () => A.deleteExam(exam.id) }, h('span', { html: I.trash })),
     );
     return h('div', { cls }, left, countdownEl, actions);
   };
 
   if (upcoming.length > 0) {
-    main.appendChild(h('div', { cls: 'exams-section-label' }, 'Upcoming'));
+    main.appendChild(h('h2', { cls: 'exams-section-label' }, 'Upcoming'));
     const list = h('div', { cls: 'exams-list' });
     upcoming.forEach(e => list.appendChild(renderExamCard(e)));
     main.appendChild(list);
   }
   if (past.length > 0) {
-    main.appendChild(h('div', { cls: 'exams-section-label' }, 'Past'));
-    const list = h('div', { cls: 'exams-list' });
-    past.forEach(e => list.appendChild(renderExamCard(e)));
-    main.appendChild(list);
+    main.appendChild(h('button', { cls: 'exams-past-toggle', 'aria-expanded': String(state.showPastExams),
+      onclick: () => { state.showPastExams = !state.showPastExams; render(); } },
+      state.showPastExams ? `Hide ${plural(past.length, 'past exam')}` : `Show ${plural(past.length, 'past exam')}`));
+    if (state.showPastExams) {
+      const list = h('div', { cls: 'exams-list' });
+      past.forEach(e => list.appendChild(renderExamCard(e)));
+      main.appendChild(list);
+    }
   }
   wrap.appendChild(main);
   return wrap;
 }
 
+// ── Modals ─────────────────────────────────────────────────────────────────
+// Each modal keeps what's typed in modal.draft (bound with bindDraft), so it survives
+// re-renders, and asks before discarding changes.
+function openModal(modal, draft = {}) {
+  state.menuOpen = false;
+  state.modal = { ...modal, draft: { ...draft }, initial: { ...draft },
+    returnFocus: document.activeElement?.dataset?.key || null };
+  render();
+}
+const modalDirty = m => !!m && (m.dirty || Object.keys(m.draft || {}).some(k => (m.draft[k] ?? '') !== (m.initial?.[k] ?? '')));
+async function closeModal({ force = false } = {}) {
+  const m = state.modal;
+  if (!m) return;
+  if (!force && modalDirty(m)) {
+    const discard = await ui.confirm({ title: 'Discard changes?', message: 'What you’ve entered in this dialog will be lost.',
+      confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true });
+    if (!discard || state.modal !== m) return;
+  }
+  state.modal = null;
+  render();
+  if (m.returnFocus) document.querySelector(`[data-key="${CSS.escape(m.returnFocus)}"]`)?.focus();
+}
+function bindDraft(modal, el, key) {
+  el.dataset.key = `modal-${key}`;
+  el.value = modal.draft[key] ?? '';
+  const sync = () => { modal.draft[key] = el.value; };
+  el.addEventListener('input', sync);
+  el.addEventListener('change', sync);
+  return el;
+}
+function openDeckModal(deck) {
+  openModal({ type: 'deck', editId: deck?.id ?? null },
+    { name: deck?.name ?? '', desc: deck?.description ?? '', examId: deck?.examId ?? '' });
+}
+
 function viewModal() {
   const modal = state.modal;
   if (!modal) return null;
-  const close = () => { state.modal = null; render(); };
-  const overlay = h('div', { cls: 'modal-overlay fade-in-fast', onclick: e => { if (e.target === overlay) close(); } });
-  const box = h('div', { cls: ['bulk', 'generate', 'settings'].includes(modal.type) ? 'modal modal-wide' : 'modal' });
+  const close = () => closeModal();
+  let downOnBackdrop = false;
+  const overlay = h('div', { cls: 'modal-overlay fade-in-fast',
+    // Only a click that starts and ends on the backdrop closes the dialog, so selecting
+    // text and releasing the mouse outside doesn't.
+    onpointerdown: e => { downOnBackdrop = e.target === overlay; },
+    onclick: e => { if (e.target === overlay && downOnBackdrop) close(); },
+    onkeydown: e => trapTab(e, box),
+  });
+  const titleId = `modal-title-${modal.type}`;
+  const box = h('div', { cls: ['bulk', 'generate', 'settings', 'card'].includes(modal.type) ? 'modal modal-wide' : 'modal',
+    role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId });
+  const title = text => h('h2', { id: titleId }, text);
+  const d = modal.draft;
+  modal.submit = null;
 
   if (modal.type === 'deck') {
-    const existing = modal.editId ? (state.decks.find(d => d.id === modal.editId) ?? state.activeDeck) : null;
-    const nameIn = h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Biology Chapter 4' });
-    const descIn = h('textarea', { cls: 'form-textarea', placeholder: 'Optional description' });
+    const existing = modal.editId ? (state.decks.find(x => x.id === modal.editId) ?? state.activeDeck) : null;
+    const nameIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Biology Chapter 4', maxlength: '100' }), 'name');
+    const descIn = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Optional description', maxlength: '1000' }), 'desc');
     // Upcoming exams, plus whichever one the deck is already linked to.
-    const linkable = (state.exams || [])
+    const linkable = state.exams
       .filter(ex => examEnd(ex) > Date.now() || ex.id === existing?.examId)
       .sort((a, b) => a.examAt - b.examAt);
-    const examIn = h('select', { cls: 'form-input', style: 'cursor: pointer;' },
+    const examIn = h('select', { cls: 'form-input' },
       h('option', { value: '' }, 'No exam'),
       ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} — ${fmtExamWhen(ex.examAt)}`)),
     );
-    if (existing) {
-      nameIn.value = existing.name;
-      descIn.value = existing.description || '';
-      examIn.value = existing.examId || '';
-    }
+    bindDraft(modal, examIn, 'examId');
 
     const submit = () => {
-      const name = nameIn.value.trim();
+      const name = d.name.trim();
       if (!name) { nameIn.focus(); return; }
-      const examId = examIn.value || null;
-      if (existing) A.updateDeck(existing.id, name, descIn.value.trim(), examId);
-      else          A.createDeck(name, descIn.value.trim(), examId);
+      if (existing) A.updateDeck(existing.id, name, d.desc.trim(), d.examId || null);
+      else          A.createDeck(name, d.desc.trim(), d.examId || null);
     };
-    nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+    modal.submit = submit;
+    nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
 
-    box.appendChild(h('h2', {}, existing ? 'Edit Deck' : 'New Deck'));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Name'), nameIn));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Description'), descIn));
-    box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, 'Linked exam'),
-      examIn,
-      h('div', { cls: 'form-hint' }, (state.exams || []).length
-        ? 'Pick the exam this deck is studying for. Shows a countdown on the deck card.'
-        : 'No exams yet. Add one in the Exams page to link it here.'),
-    ));
+    box.appendChild(title(existing ? 'Edit deck' : 'New deck'));
+    box.appendChild(field('Name', nameIn));
+    box.appendChild(field('Description', descIn));
+    box.appendChild(field('Linked exam', examIn, state.exams.length
+      ? 'Pick the exam this deck is for. Its countdown shows on the deck.'
+      : 'No exams yet. Add one on the Exams page to link it here.'));
     box.appendChild(h('div', { cls: 'form-actions' },
       h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Cancel'),
-      h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Create Deck'),
+      h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Create deck'),
     ));
-    setTimeout(() => nameIn.focus(), 40);
 
   } else if (modal.type === 'card') {
     const existing = modal.editId
-      ? state.activeDeck?.cards?.find(c => c.id === modal.editId)
+      ? (state.activeDeck?.cards?.find(c => c.id === modal.editId) || (state.study?.current?.id === modal.editId ? state.study.current : null))
       : null;
-    const frontIn = h('textarea', { cls: 'form-textarea', placeholder: 'Question, term, or concept… (Markdown + $LaTeX$ supported)' });
-    const backIn  = h('textarea', { cls: 'form-textarea', placeholder: 'Answer or definition…' });
-    if (existing) { frontIn.value = existing.front; backIn.value = existing.back; }
+    const frontIn = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Question, term, or concept…' }), 'front');
+    const backIn  = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Answer or definition…' }), 'back');
 
     const submit = async (keepOpen = false) => {
-      const front = frontIn.value.trim(), back = backIn.value.trim();
+      const front = d.front.trim(), back = d.back.trim();
       if (!front) { frontIn.focus(); return; }
       if (!back)  { backIn.focus();  return; }
+      if (existing) { await A.updateCard(modal.deckId, existing.id, front, back); return; }
       try {
-        if (existing) { await A.updateCard(modal.deckId, existing.id, front, back); return; }
         await A.createCard(modal.deckId, front, back);
-        if (keepOpen) { frontIn.value = ''; backIn.value = ''; render(); setTimeout(() => document.querySelectorAll('.modal textarea')[0]?.focus(), 40); return; }
-        state.modal = null; render();
-      } catch (e) { alert(e.message); }
+      } catch (e) { toast(e.message, { type: 'error' }); return; }
+      if (keepOpen) {
+        modal.draft = { front: '', back: '' };
+        modal.initial = { front: '', back: '' };
+        render();
+        document.querySelector('[data-key="modal-front"]')?.focus();
+        toast('Card added.', { type: 'success', duration: 1800 });
+        return;
+      }
+      state.modal = null; render();
     };
+    modal.submit = () => submit(false);
 
-    box.appendChild(h('h2', {}, existing ? 'Edit Card' : 'New Card'));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Front'), frontIn,
-      h('div', { cls: 'form-hint' }, 'Markdown & LaTeX supported: **bold**, *italic*, `code`, $x^2$, $$\\int_0^1$$')));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Back'), backIn));
-    const formActs = h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel'));
-    if (!existing) formActs.appendChild(h('button', { cls: 'btn btn-ghost', onclick: () => submit(true) }, 'Add & Continue'));
-    formActs.appendChild(h('button', { cls: 'btn btn-primary', onclick: () => submit(false) }, existing ? 'Save' : 'Add Card'));
+    box.appendChild(title(existing ? 'Edit card' : 'New card'));
+    box.appendChild(field('Front', frontIn, 'Markdown & LaTeX supported: **bold**, *italic*, `code`, $x^2$, $$\\int_0^1$$'));
+    box.appendChild(field('Back', backIn));
+    const formActs = h('div', { cls: 'form-actions' },
+      h('span', { cls: 'form-shortcut' }, h('kbd', {}, cmdKey), h('kbd', {}, 'Enter'), ' to save'),
+      h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel'));
+    if (!existing) formActs.appendChild(h('button', { cls: 'btn btn-ghost', onclick: () => submit(true) }, 'Add & continue'));
+    formActs.appendChild(h('button', { cls: 'btn btn-primary', onclick: () => submit(false) }, existing ? 'Save' : 'Add card'));
     box.appendChild(formActs);
-    setTimeout(() => frontIn.focus(), 40);
 
   } else if (modal.type === 'exam') {
     const existing = modal.editId ? state.exams.find(e => e.id === modal.editId) : null;
-    const nameIn = h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. CS101 Final Exam' });
-    const whenIn = h('input', { cls: 'form-input', type: 'datetime-local' });
-    const durIn  = h('input', { cls: 'form-input', type: 'number', min: '0', max: '1440', placeholder: 'e.g. 120' });
-    const locIn  = h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Hall B, Building 4' });
-    const notesIn = h('textarea', { cls: 'form-textarea', placeholder: 'Optional notes (topics to focus on, materials allowed…)' });
-    if (existing) {
-      nameIn.value  = existing.name;
-      whenIn.value  = dateToInput(existing.examAt);
-      durIn.value   = existing.durationMin ?? '';
-      locIn.value   = existing.location ?? '';
-      notesIn.value = existing.notes ?? '';
-    } else {
-      whenIn.value = defaultExamInput();
-    }
+    const nameIn  = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. CS101 Final Exam', maxlength: '200' }), 'name');
+    const whenIn  = bindDraft(modal, h('input', { cls: 'form-input', type: 'datetime-local' }), 'when');
+    const durIn   = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '0', max: '1440', placeholder: 'e.g. 120' }), 'dur');
+    const locIn   = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Hall B, Building 4', maxlength: '200' }), 'loc');
+    const notesIn = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Optional notes (topics to focus on, materials allowed…)', maxlength: '2000' }), 'notes');
 
     const submit = () => {
-      const name = nameIn.value.trim();
+      const name = d.name.trim();
       if (!name) { nameIn.focus(); return; }
-      const ts = inputToTs(whenIn.value);
+      const ts = inputToTs(d.when);
       if (!Number.isFinite(ts)) { whenIn.focus(); return; }
       const data = {
         name,
         examAt: ts,
-        location: locIn.value.trim(),
-        notes:    notesIn.value.trim(),
-        durationMin: durIn.value ? parseInt(durIn.value, 10) : null,
+        location: d.loc.trim(),
+        notes:    d.notes.trim(),
+        durationMin: d.dur ? parseInt(d.dur, 10) : null,
       };
       if (existing) A.updateExam(existing.id, data);
       else          A.createExam(data);
     };
-    nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') whenIn.focus(); });
+    modal.submit = submit;
+    nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); whenIn.focus(); } });
 
-    box.appendChild(h('h2', {}, existing ? 'Edit Exam' : 'New Exam'));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Name'), nameIn));
-    box.appendChild(h('div', { cls: 'form-group' },
-      h('div', { cls: 'exam-form-row' },
-        h('div', {}, h('label', { cls: 'form-label' }, 'Date & time'), whenIn),
-        h('div', {}, h('label', { cls: 'form-label' }, 'Duration (min)'), durIn),
-      ),
-    ));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Location'), locIn));
-    box.appendChild(h('div', { cls: 'form-group' }, h('label', { cls: 'form-label' }, 'Notes'), notesIn));
+    box.appendChild(title(existing ? 'Edit exam' : 'New exam'));
+    box.appendChild(field('Name', nameIn));
+    box.appendChild(h('div', { cls: 'exam-form-row' }, field('Date & time', whenIn), field('Duration (minutes)', durIn)));
+    box.appendChild(field('Location', locIn));
+    box.appendChild(field('Notes', notesIn));
     box.appendChild(h('div', { cls: 'form-actions' },
-      existing ? h('button', { cls: 'btn btn-danger', onclick: async () => { if (await A.deleteExam(existing.id)) { state.modal = null; render(); } } }, 'Delete') : null,
+      existing ? h('button', { cls: 'btn btn-danger', onclick: () => { state.modal = null; A.deleteExam(existing.id); } }, 'Delete') : null,
       h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Cancel'),
-      h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Add Exam'),
+      h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Add exam'),
     ));
-    setTimeout(() => nameIn.focus(), 40);
 
   } else if (modal.type === 'settings') {
-    const s = state.settings || { hasKey: false, provider: 'anthropic' };
-    let chosenProv = s.provider || 'anthropic';
-
-    const provRow = h('div', { cls: 'bulk-sep-select' });
-    const provOpts = [['anthropic', 'Anthropic (Claude)'], ['openai', 'OpenAI (GPT)']];
-    provOpts.forEach(([k, label]) => {
-      const opt = h('button', {
-        cls: `bulk-sep-option${k === chosenProv ? ' active' : ''}`,
-        onclick: () => {
-          chosenProv = k;
-          provRow.querySelectorAll('.bulk-sep-option').forEach(o => o.classList.remove('active'));
-          opt.classList.add('active');
-          keyIn.placeholder = k === 'anthropic' ? 'sk-ant-...' : 'sk-...';
-        },
-      }, label);
-      provRow.appendChild(opt);
-    });
-
-    const keyIn = h('input', {
-      cls: 'form-input', type: 'password', autocomplete: 'off',
-      placeholder: chosenProv === 'anthropic' ? 'sk-ant-...' : 'sk-...',
-    });
-
-    const submit = async () => {
-      const k = keyIn.value.trim();
-      if (!k) { keyIn.focus(); return; }
-      await A.saveApiKey(chosenProv, k);
-    };
-    keyIn.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
-
-    box.appendChild(h('h2', {}, 'Settings'));
+    const s = state.settings || { hasKey: false, provider: 'anthropic', newPerDay: 20 };
+    modal.provider = modal.provider || s.provider || 'anthropic';
+    box.appendChild(title('Settings'));
 
     // Studying
-    const perDayIn = h('input', { cls: 'form-input', type: 'number', min: '0', max: '9999', value: String(s.newPerDay ?? 20), style: 'max-width: 110px;' });
-    const perDayStatus = h('span', { cls: 'form-hint', style: 'margin: 0;' });
+    const perDayIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '0', max: '9999', style: 'max-width: 110px;' }), 'newPerDay');
     const savePerDay = async () => {
-      const n = Number(perDayIn.value);
+      const n = Number(d.newPerDay);
       if (!Number.isInteger(n) || n < 0 || n > 9999) { perDayIn.focus(); return; }
-      if (await A.saveNewPerDay(n)) perDayStatus.textContent = 'Saved';
+      if (await A.saveNewPerDay(n)) {
+        modal.initial.newPerDay = d.newPerDay;
+        toast(`New cards per day set to ${n}.`, { type: 'success' });
+      }
     };
-    box.appendChild(h('div', { cls: 'settings-section-label' }, 'Studying'));
+    perDayIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); savePerDay(); } });
+    perDayIn.id = `f${++fieldSeq}`;
+    perDayIn.setAttribute('aria-describedby', perDayIn.id + '-hint');
+    box.appendChild(h('h3', { cls: 'settings-section-label' }, 'Studying'));
     box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, 'New cards per day, per deck'),
-      h('div', { style: 'display: flex; gap: 8px; align-items: center;' },
-        perDayIn, h('button', { cls: 'btn btn-ghost', onclick: savePerDay }, 'Save'), perDayStatus),
-      h('div', { cls: 'form-hint' }, 'How many unseen cards each deck introduces per day. Reviews are never limited.'),
+      h('label', { cls: 'form-label', for: perDayIn.id }, 'New cards per day, per deck'),
+      h('div', { cls: 'inline-field' }, perDayIn, h('button', { cls: 'btn btn-ghost', onclick: savePerDay }, 'Save')),
+      h('div', { cls: 'form-hint', id: perDayIn.id + '-hint' }, 'How many unseen cards each deck introduces per day. Reviews are never limited.'),
     ));
 
-    box.appendChild(h('div', { cls: 'settings-section-label' }, 'AI card generation'));
+    // AI card generation
+    const provRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'AI provider' });
+    const keyIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'off', 'aria-label': 'API key',
+      placeholder: modal.provider === 'anthropic' ? 'sk-ant-...' : 'sk-...' });
+    [['anthropic', 'Anthropic (Claude)'], ['openai', 'OpenAI (GPT)']].forEach(([k, label]) => {
+      provRow.appendChild(h('button', { cls: `bulk-sep-option${k === modal.provider ? ' active' : ''}`, role: 'radio',
+        'aria-checked': String(k === modal.provider), onclick: () => { modal.provider = k; render(); } }, label));
+    });
+    const saveKey = async () => {
+      const k = keyIn.value.trim();
+      if (!k) { keyIn.focus(); return; }
+      if (await A.saveApiKey(modal.provider, k)) keyIn.value = '';
+    };
+    keyIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveKey(); } });
+    box.appendChild(h('h3', { cls: 'settings-section-label' }, 'AI card generation'));
     box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, 'AI provider'),
+      h('div', { cls: 'form-label' }, 'Provider'),
       provRow,
       h('div', { cls: 'form-hint' },
-        'Anthropic keys: ',
-        h('a', { href: 'https://console.anthropic.com/settings/keys', target: '_blank', rel: 'noopener noreferrer', style: 'color: var(--accent); text-decoration: none;' }, 'console.anthropic.com'),
-        ' · OpenAI keys: ',
-        h('a', { href: 'https://platform.openai.com/api-keys', target: '_blank', rel: 'noopener noreferrer', style: 'color: var(--accent); text-decoration: none;' }, 'platform.openai.com'),
-      ),
+        'Get a key from ',
+        h('a', { href: 'https://console.anthropic.com/settings/keys', target: '_blank', rel: 'noopener noreferrer' }, 'console.anthropic.com'),
+        ' or ',
+        h('a', { href: 'https://platform.openai.com/api-keys', target: '_blank', rel: 'noopener noreferrer' }, 'platform.openai.com'),
+        '.'),
     ));
-    box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, s.hasKey ? 'Replace API key' : 'API key'),
-      keyIn,
-      h('div', { cls: 'form-hint' },
-        s.hasKey
-          ? 'A key is currently saved (encrypted at rest). Enter a new one to replace it, or remove the existing one below.'
-          : 'Your key is stored encrypted on the server and only used for generation requests you make.',
-      ),
+    box.appendChild(field(s.hasKey ? 'Replace API key' : 'API key', keyIn,
+      s.hasKey
+        ? 'A key is saved (encrypted). Enter a new one to replace it, or remove it.'
+        : 'Stored encrypted on your server and only used when you generate cards.'));
+    box.appendChild(h('div', { cls: 'settings-row-actions' },
+      s.hasKey ? h('button', { cls: 'btn btn-danger', onclick: () => A.removeApiKey() }, 'Remove key') : null,
+      h('button', { cls: 'btn btn-primary', onclick: saveKey }, 'Save key'),
     ));
-    const keyActs = h('div', { style: 'display: flex; gap: 7px; justify-content: flex-end;' });
-    if (s.hasKey) keyActs.appendChild(h('button', { cls: 'btn btn-danger', onclick: () => A.removeApiKey() }, 'Remove key'));
-    keyActs.appendChild(h('button', { cls: 'btn btn-primary', onclick: submit }, 'Save key'));
-    box.appendChild(keyActs);
 
     // Account
-    const currentIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password', placeholder: 'Current password' });
-    const newIn     = h('input', { cls: 'form-input', type: 'password', autocomplete: 'new-password', placeholder: 'New password (at least 10 characters)' });
-    const pwStatus  = h('div', { cls: 'form-hint' });
+    const currentIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Current password', placeholder: 'Current password' });
+    const newIn     = h('input', { cls: 'form-input', type: 'password', autocomplete: 'new-password', 'aria-label': 'New password', placeholder: 'New password (at least 10 characters)' });
     const changePw = async () => {
       if (!currentIn.value) { currentIn.focus(); return; }
       if (!newIn.value)     { newIn.focus();     return; }
       try {
         await A.changePassword(currentIn.value, newIn.value);
         currentIn.value = newIn.value = '';
-        pwStatus.textContent = 'Password changed. Other devices have been signed out.';
-        pwStatus.style.color = 'var(--accent)';
-      } catch (e) { pwStatus.textContent = e.message; pwStatus.style.color = 'var(--red)'; }
+        toast('Password changed. Other devices have been signed out.', { type: 'success' });
+      } catch (e) { toast(e.message, { type: 'error' }); }
     };
-    const deleteAcct = async () => {
-      const password = prompt('This permanently deletes your account, every deck, card and exam, and your study history.\n\nType your password to confirm:');
-      if (!password) return;
-      try { await A.deleteAccount(password); } catch (e) { notify(e.message); }
-    };
-    box.appendChild(h('div', { cls: 'settings-section-label' }, 'Account'));
+    box.appendChild(h('h3', { cls: 'settings-section-label' }, 'Account'));
     box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, 'Change password'),
-      h('div', { style: 'display: grid; gap: 6px;' }, currentIn, newIn),
-      pwStatus,
-      h('div', { style: 'display: flex; gap: 7px; justify-content: flex-end; margin-top: 8px;' },
-        h('button', { cls: 'btn btn-ghost', onclick: changePw }, 'Change password')),
+      h('div', { cls: 'form-label' }, `Signed in as ${state.user?.username ?? ''}`),
+      h('div', { cls: 'stacked-fields' }, currentIn, newIn),
+      h('div', { cls: 'settings-row-actions' }, h('button', { cls: 'btn btn-ghost', onclick: changePw }, 'Change password')),
     ));
-    box.appendChild(h('div', { style: 'display: flex; gap: 7px; flex-wrap: wrap; justify-content: space-between; align-items: center;' },
+    box.appendChild(h('div', { cls: 'settings-row-actions spread' },
       h('button', { cls: 'btn btn-ghost', onclick: () => A.signOutOthers() }, 'Sign out other devices'),
-      h('button', { cls: 'btn btn-danger', onclick: deleteAcct }, 'Delete account…'),
+      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteAccount() }, 'Delete account…'),
     ));
-
     box.appendChild(h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close')));
 
   } else if (modal.type === 'nothing-due') {
-    box.appendChild(h('h2', {}, 'Nothing to study right now'));
-    box.appendChild(h('p', { style: 'color: var(--text-2); font-size: 13.5px; line-height: 1.55; margin-bottom: 6px;' },
+    box.appendChild(title('Nothing to study right now'));
+    box.appendChild(h('p', { cls: 'dialog-message' },
       modal.nextDue
         ? `You're all caught up. The next card is due ${fmtUntil(modal.nextDue)}.`
         : 'You’re all caught up, and today’s new cards are done.'));
-    box.appendChild(h('p', { style: 'color: var(--text-2); font-size: 13.5px; line-height: 1.55;' },
+    box.appendChild(h('p', { cls: 'dialog-message' },
       modal.deckId
         ? 'You can practise the whole deck anyway; practice doesn’t change when cards are due.'
         : 'Open a deck to practise it, or add more cards.'));
@@ -1643,205 +2088,15 @@ function viewModal() {
     ));
 
   } else if (modal.type === 'generate') {
-    const hasKey = state.settings?.hasKey;
-
-    if (!hasKey) {
-      box.appendChild(h('h2', {}, 'Generate with AI'));
-      box.appendChild(h('p', { style: 'color: var(--text-2); font-size: 13.5px; line-height: 1.5; margin-bottom: 18px;' },
-        'You need to add an API key first. Open Settings, paste an Anthropic or OpenAI key, then come back here.'));
-      box.appendChild(h('div', { cls: 'form-actions' },
-        h('button', { cls: 'btn btn-ghost',   onclick: close }, 'Cancel'),
-        h('button', { cls: 'btn btn-primary', onclick: () => A.openSettings() }, 'Open Settings'),
-      ));
-    } else if (modal.step === 'input') {
-      const modeRow = h('div', { cls: 'bulk-sep-select' });
-      const modes = [['notes', 'From notes'], ['topic', 'From topic']];
-      modes.forEach(([k, label]) => {
-        const opt = h('button', {
-          cls: `bulk-sep-option${k === modal.mode ? ' active' : ''}`,
-          onclick: () => {
-            modal.mode = k;
-            modeRow.querySelectorAll('.bulk-sep-option').forEach(o => o.classList.remove('active'));
-            opt.classList.add('active');
-            input.placeholder = k === 'topic'
-              ? 'e.g. The Krebs cycle, or French Revolution causes'
-              : 'Paste your notes here. Lectures, readings, summaries — anything you want flashcards from.';
-          },
-        }, label);
-        modeRow.appendChild(opt);
-      });
-
-      const input = h('textarea', {
-        cls: 'form-textarea bulk-textarea',
-        placeholder: modal.mode === 'topic'
-          ? 'e.g. The Krebs cycle, or French Revolution causes'
-          : 'Paste your notes here, or drop a PDF / DOCX / TXT file below.',
-      });
-      input.value = modal.input || '';
-
-      const fileStatus = h('div', { style: 'font-size: 11.5px; color: var(--text-3); min-height: 14px;' });
-      const fileInput  = h('input', { type: 'file', accept: '.pdf,.docx,.txt,.md,.markdown,application/pdf,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document', style: 'display: none;' });
-
-      const handleFile = async (file) => {
-        if (!file) return;
-        fileStatus.textContent = `Reading ${file.name}…`;
-        fileStatus.style.color = 'var(--text-2)';
-        try {
-          const text = await A.extractFileText(file);
-          if (!text.trim()) throw new Error('No text could be extracted from that file.');
-          const trimmed = text.length > 120000 ? text.slice(0, 120000) : text;
-          input.value = trimmed;
-          modal.input = trimmed;
-          const kb = (file.size / 1024).toFixed(0);
-          const chars = trimmed.length.toLocaleString();
-          fileStatus.textContent = `Loaded ${file.name} (${kb} KB, ${chars} chars)${text.length > 120000 ? ' · truncated to 120k chars' : ''}`;
-          fileStatus.style.color = 'var(--accent)';
-        } catch (e) {
-          fileStatus.textContent = e.message || 'Failed to read file';
-          fileStatus.style.color = 'var(--red)';
-        }
-      };
-      fileInput.addEventListener('change', e => handleFile(e.target.files[0]));
-
-      const dropZone = h('div', {
-        style: 'border: 1px dashed var(--border); border-radius: var(--r-sm); padding: 14px; text-align: center; cursor: pointer; transition: all 0.15s; font-size: 12.5px; color: var(--text-2);',
-        onclick: () => fileInput.click(),
-      },
-        h('div', { style: 'display: flex; align-items: center; justify-content: center; gap: 8px;' },
-          h('span', { html: I.upload, style: 'opacity: 0.7;' }),
-          h('span', {}, 'Click or drop a file — PDF, DOCX, TXT, or MD'),
-        ),
-        fileInput,
-      );
-      dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.style.borderColor = 'var(--accent)'; dropZone.style.background = 'var(--accent-dim)'; });
-      dropZone.addEventListener('dragleave', () => { dropZone.style.borderColor = 'var(--border)'; dropZone.style.background = 'transparent'; });
-      dropZone.addEventListener('drop', e => {
-        e.preventDefault();
-        dropZone.style.borderColor = 'var(--border)';
-        dropZone.style.background = 'transparent';
-        handleFile(e.dataTransfer.files[0]);
-      });
-
-      const countIn = h('input', { cls: 'form-input', type: 'number', min: '1', max: '40', value: String(modal.count || 15), style: 'max-width: 90px;' });
-
-      const submit = async () => {
-        const text = input.value.trim();
-        if (!text) { input.focus(); return; }
-        modal.input = text;
-        modal.count = Math.max(1, Math.min(40, parseInt(countIn.value, 10) || 15));
-        modal.step = 'loading';
-        modal.error = null;
-        render();
-        try {
-          const cards = await A.generateCards(modal.deckId, modal.mode, modal.input, modal.count);
-          modal.cards = cards.map(c => ({ ...c, keep: true }));
-          modal.step = 'preview';
-        } catch (e) {
-          modal.step = 'input';
-          modal.error = e.message || 'Generation failed';
-        }
-        render();
-      };
-
-      box.appendChild(h('h2', {}, 'Generate with AI'));
-      if (modal.error) box.appendChild(h('div', { cls: 'auth-error' }, modal.error));
-      box.appendChild(h('div', { cls: 'form-group' },
-        h('label', { cls: 'form-label' }, 'Source'),
-        modeRow,
-      ));
-      box.appendChild(h('div', { cls: 'form-group' },
-        h('label', { cls: 'form-label' }, modal.mode === 'topic' ? 'Topic' : 'Notes'),
-        input,
-        modal.mode === 'notes' ? h('div', { style: 'margin-top: 8px; display: flex; flex-direction: column; gap: 6px;' }, dropZone, fileStatus) : null,
-      ));
-      box.appendChild(h('div', { cls: 'form-group', style: 'display: flex; align-items: center; gap: 10px;' },
-        h('label', { cls: 'form-label', style: 'margin: 0;' }, 'How many cards?'),
-        countIn,
-        h('span', { style: 'font-size: 11.5px; color: var(--text-3);' }, '(1–40)'),
-      ));
-      box.appendChild(h('div', { cls: 'form-actions' },
-        h('button', { cls: 'btn btn-ghost',   onclick: close }, 'Cancel'),
-        h('button', { cls: 'btn btn-primary', onclick: submit }, 'Generate'),
-      ));
-      setTimeout(() => input.focus(), 40);
-
-    } else if (modal.step === 'loading') {
-      box.appendChild(h('h2', {}, 'Generating…'));
-      box.appendChild(h('div', { style: 'padding: 32px 12px; text-align: center; color: var(--text-2); font-size: 13.5px;' },
-        'Asking the model for ', String(modal.count), ' cards. This usually takes 5–15 seconds.'));
-
-    } else if (modal.step === 'preview') {
-      const kept = () => modal.cards.filter(c => c.keep).length;
-      const countEl = h('strong', { style: 'color: var(--accent);' }, String(kept()));
-      const info = h('div', { cls: 'bulk-info' }, h('span', {}, countEl, ' of ', String(modal.cards.length), ' cards selected'));
-
-      const list = h('div', { style: 'max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--r-sm); padding: 4px;' });
-      modal.cards.forEach((c, idx) => {
-        const frontEl = h('textarea', { cls: 'form-textarea', style: 'min-height: 38px; font-size: 13px;' });
-        frontEl.value = c.front;
-        frontEl.addEventListener('input', () => { c.front = frontEl.value; });
-        const backEl  = h('textarea', { cls: 'form-textarea', style: 'min-height: 38px; font-size: 13px;' });
-        backEl.value = c.back;
-        backEl.addEventListener('input', () => { c.back = backEl.value; });
-
-        const toggle = h('input', { type: 'checkbox', style: 'cursor: pointer; accent-color: var(--accent);' });
-        toggle.checked = c.keep;
-        toggle.addEventListener('change', () => {
-          c.keep = toggle.checked;
-          row.style.opacity = c.keep ? '1' : '0.4';
-          countEl.textContent = String(kept());
-        });
-
-        const row = h('div', {
-          style: `display: grid; grid-template-columns: 28px 1fr 1fr; gap: 8px; padding: 8px; border-bottom: 1px solid var(--border); opacity: ${c.keep ? '1' : '0.4'};`,
-        },
-          h('div', { style: 'display: flex; flex-direction: column; align-items: center; gap: 6px; padding-top: 6px;' },
-            toggle,
-            h('span', { style: 'font-size: 10.5px; color: var(--text-3); font-family: var(--mono);' }, String(idx + 1)),
-          ),
-          frontEl,
-          backEl,
-        );
-        list.appendChild(row);
-      });
-
-      const addAll = async () => {
-        const toSave = modal.cards.filter(c => c.keep && c.front.trim() && c.back.trim())
-                                  .map(c => ({ front: c.front.trim(), back: c.back.trim() }));
-        if (!toSave.length) { alert('Nothing to add. Tick at least one card.'); return; }
-        try {
-          const n = await A.bulkAddCards(modal.deckId, toSave);
-          state.modal = null; render();
-          if (n < toSave.length) alert(`Added ${n} of ${toSave.length} cards.`);
-        } catch (e) { alert(e.message); }
-      };
-
-      const regenerate = () => {
-        modal.step = 'input';
-        modal.cards = [];
-        render();
-      };
-
-      box.appendChild(h('h2', {}, 'Review generated cards'));
-      box.appendChild(h('p', { style: 'color: var(--text-2); font-size: 12.5px; margin-bottom: 12px;' },
-        'Uncheck any you don\'t want. Edit fronts or backs in place. Then add them to the deck.'));
-      box.appendChild(info);
-      box.appendChild(list);
-      box.appendChild(h('div', { cls: 'form-actions' },
-        h('button', { cls: 'btn btn-ghost',   onclick: regenerate }, 'Start over'),
-        h('button', { cls: 'btn btn-ghost',   onclick: close      }, 'Cancel'),
-        h('button', { cls: 'btn btn-primary', onclick: addAll     }, 'Add to deck'),
-      ));
-    }
+    buildGenerateModal(modal, box, title, close);
 
   } else if (modal.type === 'bulk') {
-    let chosenSep = 'auto';
-    const textarea = h('textarea', { cls: 'form-textarea bulk-textarea', placeholder:
-      'Paste one card per line. Common formats auto-detected:\n\nphotosynthesis: process by which plants convert light into energy\nmitosis - cell division producing two identical daughter cells\nDNA\tdeoxyribonucleic acid\n\nUse a tab, " - ", ": ", " = " or " | " between term and definition.' });
-    const info       = h('div', { cls: 'bulk-info' });
-    const preview    = h('div', { cls: 'bulk-preview' });
+    const textarea = bindDraft(modal, h('textarea', { cls: 'form-textarea bulk-textarea', placeholder:
+      'Paste one card per line. Common formats are detected automatically:\n\nphotosynthesis: process by which plants convert light into energy\nmitosis - cell division producing two identical daughter cells\nDNA\tdeoxyribonucleic acid\n\nUse a tab, " - ", ": ", " = " or " | " between term and definition.' }), 'text');
+    const info    = h('div', { cls: 'bulk-info', 'aria-live': 'polite' });
+    const preview = h('div', { cls: 'bulk-preview' });
     const refresh = () => {
-      const cards = parseBulk(textarea.value, chosenSep);
+      const cards = parseBulk(d.text, d.sep);
       info.innerHTML = '';
       info.appendChild(h('span', {}, 'Detected ', h('strong', {}, String(cards.length)), ` card${cards.length !== 1 ? 's' : ''}`));
       preview.innerHTML = '';
@@ -1854,62 +2109,201 @@ function viewModal() {
     };
     textarea.addEventListener('input', refresh);
 
-    const sepRow = h('div', { cls: 'bulk-sep-select' });
-    const sepOpts = [['auto', 'Auto'], ['tab', 'Tab'], ['dash', '- dash'], ['colon', ': colon'], ['equals', '= equals'], ['pipe', '| pipe']];
-    sepOpts.forEach(([k, label]) => {
-      const opt = h('button', {
-        cls: `bulk-sep-option${k === 'auto' ? ' active' : ''}`,
-        onclick: () => {
-          chosenSep = k;
-          sepRow.querySelectorAll('.bulk-sep-option').forEach(o => o.classList.remove('active'));
-          opt.classList.add('active');
-          refresh();
-        },
-      }, label);
-      sepRow.appendChild(opt);
+    const sepRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Separator' });
+    [['auto', 'Auto'], ['tab', 'Tab'], ['dash', '- dash'], ['colon', ': colon'], ['equals', '= equals'], ['pipe', '| pipe']].forEach(([k, label]) => {
+      sepRow.appendChild(h('button', { cls: `bulk-sep-option${k === d.sep ? ' active' : ''}`, role: 'radio', 'aria-checked': String(k === d.sep),
+        onclick: () => { d.sep = k; render(); } }, label));
     });
 
     const submit = async () => {
-      const cards = parseBulk(textarea.value, chosenSep);
-      if (cards.length === 0) { alert('No cards detected. Check the separator.'); return; }
+      const cards = parseBulk(d.text, d.sep);
+      if (cards.length === 0) { toast('No cards detected. Check the separator.', { type: 'error' }); return; }
       try {
         const n = await A.bulkAddCards(modal.deckId, cards);
         state.modal = null;
         render();
-        if (n < cards.length) alert(`Added ${n} of ${cards.length} cards (some had empty fields)`);
-      } catch (e) { alert(e.message); }
+        toast(n < cards.length ? `Added ${n} of ${cards.length} cards (some had empty fields).` : `Added ${plural(n, 'card')}.`, { type: 'success' });
+      } catch (e) { toast(e.message, { type: 'error' }); }
     };
+    modal.submit = submit;
 
-    box.appendChild(h('h2', {}, 'Bulk Add Cards'));
-    box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, 'Separator'),
-      sepRow,
-    ));
-    box.appendChild(h('div', { cls: 'form-group' },
-      h('label', { cls: 'form-label' }, 'Paste cards'),
-      textarea,
-    ));
+    box.appendChild(title('Bulk add cards'));
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Separator'), sepRow));
+    box.appendChild(field('Paste cards', textarea));
     box.appendChild(info);
     box.appendChild(preview);
     box.appendChild(h('div', { cls: 'form-actions' },
       h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel'),
-      h('button', { cls: 'btn btn-primary', onclick: submit }, 'Add Cards'),
+      h('button', { cls: 'btn btn-primary', onclick: submit }, 'Add cards'),
     ));
-    setTimeout(() => { textarea.focus(); refresh(); }, 40);
+    refresh();
   }
 
   overlay.appendChild(box);
+  // Focus the first field once, when the dialog opens (not on every re-render).
+  if (!modal.focused) {
+    modal.focused = true;
+    setTimeout(() => box.querySelector('input:not([type="checkbox"]), textarea, select, .btn-primary')?.focus(), 30);
+  }
   return overlay;
+}
+
+function buildGenerateModal(modal, box, title, close) {
+  const d = modal.draft;
+  if (!state.settings?.hasKey) {
+    box.appendChild(title('Generate with AI'));
+    box.appendChild(h('p', { cls: 'dialog-message' },
+      'You need to add an API key first. Open Settings, paste an Anthropic or OpenAI key, then come back here.'));
+    box.appendChild(h('div', { cls: 'form-actions' },
+      h('button', { cls: 'btn btn-ghost',   onclick: close }, 'Cancel'),
+      h('button', { cls: 'btn btn-primary', onclick: () => A.openSettings() }, 'Open Settings'),
+    ));
+    return;
+  }
+
+  if (modal.step === 'input') {
+    const modeRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Source' });
+    [['notes', 'From notes'], ['topic', 'From topic']].forEach(([k, label]) => {
+      modeRow.appendChild(h('button', { cls: `bulk-sep-option${k === modal.mode ? ' active' : ''}`, role: 'radio', 'aria-checked': String(k === modal.mode),
+        onclick: () => { modal.mode = k; render(); } }, label));
+    });
+    const input = bindDraft(modal, h('textarea', {
+      cls: 'form-textarea bulk-textarea',
+      placeholder: modal.mode === 'topic'
+        ? 'e.g. The Krebs cycle, or French Revolution causes'
+        : 'Paste your notes here, or drop a PDF / DOCX / TXT file below.',
+    }), 'input');
+
+    const fileStatus = h('div', { cls: 'file-status', role: 'status' }, modal.fileStatus?.text || '');
+    if (modal.fileStatus) fileStatus.style.color = modal.fileStatus.color;
+    const fileInput  = h('input', { type: 'file', hidden: true, accept: '.pdf,.docx,.txt,.md,.markdown,application/pdf,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    const handleFile = async file => {
+      if (!file) return;
+      modal.fileStatus = { text: `Reading ${file.name}…`, color: 'var(--text-2)' };
+      render();
+      try {
+        const text = await A.extractFileText(file);
+        if (!text.trim()) throw new Error('No text could be extracted from that file.');
+        const trimmed = text.length > 120000 ? text.slice(0, 120000) : text;
+        d.input = trimmed;
+        const kb = (file.size / 1024).toFixed(0);
+        modal.fileStatus = { text: `Loaded ${file.name} (${kb} KB, ${trimmed.length.toLocaleString()} chars)${text.length > 120000 ? ' · truncated to 120k chars' : ''}`, color: 'var(--accent)' };
+      } catch (e) {
+        modal.fileStatus = { text: e.message || 'Failed to read file', color: 'var(--red)' };
+      }
+      render();
+    };
+    fileInput.addEventListener('change', e => handleFile(e.target.files[0]));
+    const dropZone = h('button', { cls: 'drop-zone', type: 'button', onclick: () => fileInput.click() },
+      h('span', { html: I.upload }), h('span', {}, 'Click or drop a file: PDF, DOCX, TXT or MD'));
+    dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragging'); });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragging'));
+    dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('dragging'); handleFile(e.dataTransfer.files[0]); });
+
+    const countIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '1', max: '40', style: 'max-width: 90px;' }), 'count');
+
+    const submit = async () => {
+      const text = d.input.trim();
+      if (!text) { input.focus(); return; }
+      const count = Math.max(1, Math.min(40, parseInt(d.count, 10) || 15));
+      modal.step = 'loading';
+      modal.error = null;
+      modal.count = count;
+      render();
+      try {
+        const cards = await A.generateCards(modal.deckId, modal.mode, text, count);
+        if (state.modal !== modal) return;   // closed while waiting
+        modal.cards = cards.map(c => ({ ...c, keep: true }));
+        modal.step = 'preview';
+        modal.dirty = true;
+      } catch (e) {
+        if (state.modal !== modal) return;
+        modal.step = 'input';
+        modal.error = e.message || 'Generation failed';
+      }
+      render();
+    };
+    modal.submit = submit;
+
+    box.appendChild(title('Generate with AI'));
+    if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error));
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Source'), modeRow));
+    box.appendChild(field(modal.mode === 'topic' ? 'Topic' : 'Notes', input));
+    if (modal.mode === 'notes') box.appendChild(h('div', { cls: 'drop-wrap' }, dropZone, fileInput, fileStatus));
+    box.appendChild(h('div', { cls: 'form-group inline-field' },
+      h('label', { cls: 'form-label', for: countIn.id = countIn.id || `f${++fieldSeq}`, style: 'margin: 0;' }, 'How many cards?'),
+      countIn,
+      h('span', { cls: 'form-hint', style: 'margin: 0;' }, '(1–40)'),
+    ));
+    box.appendChild(h('div', { cls: 'form-actions' },
+      h('button', { cls: 'btn btn-ghost',   onclick: close }, 'Cancel'),
+      h('button', { cls: 'btn btn-primary', onclick: submit }, 'Generate'),
+    ));
+
+  } else if (modal.step === 'loading') {
+    box.appendChild(title('Generating…'));
+    box.appendChild(h('div', { cls: 'generate-wait', role: 'status' },
+      `Asking the model for ${modal.count} cards. This usually takes 5–15 seconds.`));
+    box.appendChild(h('div', { cls: 'form-actions' },
+      h('button', { cls: 'btn btn-ghost', onclick: () => { modal.step = 'input'; modal.error = 'Cancelled.'; render(); } }, 'Cancel')));
+
+  } else if (modal.step === 'preview') {
+    const kept = () => modal.cards.filter(c => c.keep).length;
+    const countEl = h('strong', {}, String(kept()));
+    const list = h('div', { cls: 'generate-list' });
+    modal.cards.forEach((c, idx) => {
+      const frontEl = h('textarea', { cls: 'form-textarea', 'aria-label': `Card ${idx + 1} front`, 'data-key': `gen-front-${idx}` });
+      frontEl.value = c.front;
+      frontEl.addEventListener('input', () => { c.front = frontEl.value; });
+      const backEl  = h('textarea', { cls: 'form-textarea', 'aria-label': `Card ${idx + 1} back`, 'data-key': `gen-back-${idx}` });
+      backEl.value = c.back;
+      backEl.addEventListener('input', () => { c.back = backEl.value; });
+      const toggle = h('input', { type: 'checkbox', 'aria-label': `Keep card ${idx + 1}` });
+      toggle.checked = c.keep;
+      const row = h('div', { cls: `generate-row${c.keep ? '' : ' discarded'}` },
+        h('div', { cls: 'generate-row-check' }, toggle, h('span', {}, String(idx + 1))),
+        frontEl, backEl);
+      toggle.addEventListener('change', () => {
+        c.keep = toggle.checked;
+        row.classList.toggle('discarded', !c.keep);
+        countEl.textContent = String(kept());
+      });
+      list.appendChild(row);
+    });
+
+    const addAll = async () => {
+      const toSave = modal.cards.filter(c => c.keep && c.front.trim() && c.back.trim())
+        .map(c => ({ front: c.front.trim(), back: c.back.trim() }));
+      if (!toSave.length) { toast('Nothing to add. Tick at least one card.', { type: 'error' }); return; }
+      try {
+        const n = await A.bulkAddCards(modal.deckId, toSave);
+        state.modal = null; render();
+        toast(`Added ${plural(n, 'card')}.`, { type: 'success' });
+      } catch (e) { toast(e.message, { type: 'error' }); }
+    };
+    modal.submit = addAll;
+
+    box.appendChild(title('Review generated cards'));
+    box.appendChild(h('p', { cls: 'dialog-message' }, 'Untick any you don’t want and edit the rest in place, then add them to the deck.'));
+    box.appendChild(h('div', { cls: 'bulk-info' }, h('span', {}, countEl, ' of ', String(modal.cards.length), ' cards selected')));
+    box.appendChild(list);
+    box.appendChild(h('div', { cls: 'form-actions' },
+      h('button', { cls: 'btn btn-ghost',   onclick: () => { modal.step = 'input'; modal.cards = []; modal.dirty = false; render(); } }, 'Start over'),
+      h('button', { cls: 'btn btn-ghost',   onclick: () => closeModal() }, 'Cancel'),
+      h('button', { cls: 'btn btn-primary', onclick: addAll }, 'Add to deck'),
+    ));
+  }
 }
 
 // ── Overlays: Search & Shortcuts ───────────────────────────────────────────
 function openSearch() {
   state.overlay = 'search';
+  state.menuOpen = false;
   state.searchQuery = '';
   state.searchResults = { decks: [], cards: [] };
   state.searchIndex = 0;
   render();
-  setTimeout(() => document.getElementById('search-input')?.focus(), 40);
+  setTimeout(() => document.getElementById('search-input')?.focus(), 30);
 }
 
 function viewSearchOverlay() {
@@ -1921,6 +2315,8 @@ function viewSearchOverlay() {
     type: 'text',
     placeholder: 'Search decks and cards…',
     autocomplete: 'off',
+    role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'search-results', 'aria-label': 'Search decks and cards',
+    'data-key': 'search-input',
   });
   input.value = state.searchQuery;
   input.addEventListener('input', () => {
@@ -1936,9 +2332,8 @@ function viewSearchOverlay() {
     else if (e.key === 'Enter') { e.preventDefault(); if (items.length) selectSearchResult(items[state.searchIndex]); }
   });
 
-  const results = h('div', { cls: 'search-results', id: 'search-results' });
-
-  const box = h('div', { cls: 'search-box' },
+  const results = h('div', { cls: 'search-results', id: 'search-results', role: 'listbox', 'aria-label': 'Results' });
+  const box = h('div', { cls: 'search-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Search' },
     h('div', { cls: 'search-input-wrap' }, h('span', { html: I.search }), input),
     results,
     h('div', { cls: 'search-hint' },
@@ -1960,8 +2355,8 @@ function viewShortcutsOverlay() {
     h('span', {}, label),
     h('div', { cls: 'shortcut-keys' }, ...keys),
   );
-  const box = h('div', { cls: 'modal shortcuts-modal' },
-    h('h2', {}, 'Keyboard Shortcuts'),
+  const box = h('div', { cls: 'modal shortcuts-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'shortcuts-title' },
+    h('h2', { id: 'shortcuts-title' }, 'Keyboard shortcuts'),
     h('div', { cls: 'shortcuts-grid' },
       h('div', { cls: 'shortcuts-section' },
         h('h3', {}, 'Anywhere'),
@@ -1971,16 +2366,16 @@ function viewShortcutsOverlay() {
           row('Close / cancel',  kbd('Esc')),
           row('Go home',         kbd('g'), kbd('h')),
           row('Go to exams',     kbd('g'), kbd('e')),
+          row('Save a dialog',   kbd(cmdKey), kbd('Enter')),
         ),
       ),
       h('div', { cls: 'shortcuts-section' },
         h('h3', {}, 'Studying'),
         h('div', { cls: 'shortcuts-list' },
-          row('Flip card',       kbd('Space'), h('span', {style:'color:var(--text-3);font-size:11px'}, 'or'), kbd('↵')),
-          row('Again',           kbd('1')),
-          row('Hard',            kbd('2')),
-          row('Good',            kbd('3')),
-          row('Easy',            kbd('4')),
+          row('Flip card',       kbd('Space'), h('span', { cls: 'shortcut-or' }, 'or'), kbd('↵')),
+          row('Again · Hard · Good · Easy', kbd('1'), kbd('2'), kbd('3'), kbd('4')),
+          row('Undo last answer', kbd('Z')),
+          row('Edit this card',  kbd('E')),
         ),
       ),
       h('div', { cls: 'shortcuts-section' },
@@ -1990,6 +2385,7 @@ function viewShortcutsOverlay() {
           row('Add card',        kbd('a')),
           row('Bulk add',        kbd('b')),
           row('Study deck',      kbd('s')),
+          row('Filter cards',    kbd('/')),
         ),
       ),
       h('div', { cls: 'shortcuts-section' },
@@ -2008,14 +2404,24 @@ function viewShortcutsOverlay() {
     ),
   );
   overlay.appendChild(box);
+  overlay.addEventListener('keydown', e => trapTab(e, box));
+  setTimeout(() => box.querySelector('.btn')?.focus(), 30);
   return overlay;
 }
 
 // ── Render ─────────────────────────────────────────────────────────────────
+// Rebuilds the page from state. Focus, caret position and dialog scroll survive,
+// so a re-render while you type doesn't interrupt you.
 function render() {
   const app = document.getElementById('app');
+  const active = document.activeElement;
+  const focusKey = active && app.contains(active) ? active.dataset?.key : null;
+  let selection = null;
+  try { if (focusKey && typeof active.selectionStart === 'number') selection = [active.selectionStart, active.selectionEnd]; } catch {}
+  const modalScroll = app.querySelector('.modal')?.scrollTop ?? null;
+
   app.innerHTML = '';
-  const views = { loading: viewLoading, auth: viewAuth, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams };
+  const views = { loading: viewLoading, error: viewError, auth: viewAuth, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams };
   app.appendChild((views[state.view] || viewHome)());
   const modal = viewModal();
   if (modal) app.appendChild(modal);
@@ -2023,6 +2429,18 @@ function render() {
   if (so) app.appendChild(so);
   const sh = viewShortcutsOverlay();
   if (sh) app.appendChild(sh);
+
+  if (focusKey) {
+    const el = app.querySelector(`[data-key="${CSS.escape(focusKey)}"]`);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (selection) try { el.setSelectionRange(...selection); } catch {}
+    }
+  }
+  if (modalScroll != null) { const m = app.querySelector('.modal'); if (m) m.scrollTop = modalScroll; }
+
+  const titles = { deck: state.activeDeck?.name, exams: 'Exams', study: 'Studying', results: 'Session complete' };
+  document.title = titles[state.view] ? `${titles[state.view]} · GetFlashed` : 'GetFlashed, a study notebook';
 
   // Live countdown ticker: only when something on screen needs it
   if (document.querySelector('[data-countdown]')) startCountdownTicker();
@@ -2032,7 +2450,8 @@ function render() {
 // ── Keyboard ───────────────────────────────────────────────────────────────
 let gPending = false;
 document.addEventListener('keydown', e => {
-  const inField = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+  if (ui.isOpen()) return;   // a confirmation dialog handles its own keys
+  const inField = e.target.matches?.('input, textarea, select, [contenteditable="true"]');
   // Cmd/Ctrl+K works anywhere
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
@@ -2041,43 +2460,51 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape') {
-    if (state.overlay)     { state.overlay = null; render(); return; }
-    if (state.modal)       { state.modal = null;  render(); return; }
+    if (state.menuOpen) { closeMenu(); return; }
+    if (state.overlay)  { state.overlay = null; render(); return; }
+    if (state.modal)    { e.preventDefault(); closeModal(); return; }
   }
-  if (inField || state.modal) return;
+  // Cmd/Ctrl+Enter saves the open dialog
+  if (state.modal && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && state.modal.submit) {
+    e.preventDefault();
+    state.modal.submit();
+    return;
+  }
+  if (inField || state.modal || state.overlay === 'search') return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;   // leave browser shortcuts (Ctrl+N, Cmd+A, …) alone
-  if (state.overlay === 'search') return; // search handles its own keys
 
   if (state.overlay === 'shortcuts') {
-    if (e.key === '?' || e.key === 'Escape') { state.overlay = null; render(); }
+    if (e.key === '?') { state.overlay = null; render(); }
     return;
   }
   if (e.key === '?') { state.overlay = 'shortcuts'; render(); return; }
 
-  // "g h" → go home
+  // "g h" → go home, "g e" → exams
   if (e.key === 'g' && !gPending) { gPending = true; setTimeout(() => { gPending = false; }, 700); return; }
-  if (gPending && e.key === 'h') { gPending = false; state.view = 'home'; state.activeDeck = null; render(); return; }
-  if (gPending && e.key === 'e') { gPending = false; A.openExams(); return; }
+  if (gPending && e.key === 'h') { gPending = false; go(paths.home); return; }
+  if (gPending && e.key === 'e') { gPending = false; go(paths.exams); return; }
   gPending = false;
 
-  if (state.view === 'exams' && e.key === 'n') { state.modal = { type: 'exam', editId: null }; render(); return; }
-
-  if (state.view === 'study' && state.study) {
-    if ((e.key === ' ' || e.key === 'Enter') && !state.study.isFlipped) { e.preventDefault(); A.flipCard(); return; }
-    if (state.study.isFlipped) {
-      if (['1','2','3','4'].includes(e.key)) { e.preventDefault(); A.rateCard(parseInt(e.key, 10)); return; }
-    }
+  if (state.view === 'study' && state.study?.current) {
+    // Space/Enter on a focused button should press it, not flip the card.
+    const onButton = e.target.matches?.('button, a');
+    if ((e.key === ' ' || e.key === 'Enter') && !onButton && !state.study.isFlipped) { e.preventDefault(); A.flipCard(); return; }
+    if (state.study.isFlipped && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); A.rateCard(parseInt(e.key, 10)); return; }
+    if (e.key === 'z' || e.key === 'Z') { e.preventDefault(); A.undoAnswer(); return; }
+    if (e.key === 'e' || e.key === 'E') { e.preventDefault(); A.editCurrentCard(); return; }
     return;
   }
+  if (state.view === 'results' && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); A.undoAnswer(); return; }
 
-  if (state.view === 'home') {
-    if (e.key === 'n') { state.modal = { type: 'deck', editId: null }; render(); }
-  } else if (state.view === 'deck' && state.activeDeck) {
-    if (e.key === 'a')      { state.modal = { type: 'card', deckId: state.activeDeck.id, editId: null }; render(); }
-    else if (e.key === 'b') { state.modal = { type: 'bulk', deckId: state.activeDeck.id }; render(); }
-    else if (e.key === 's' && state.activeDeck.cards?.length) {
-      A.startStudy(state.activeDeck.id);
-    }
+  if (state.view === 'exams' && e.key === 'n') { document.querySelector('[data-key="btn-new-exam"]')?.click(); return; }
+  if (state.view === 'home' && e.key === 'n') { openDeckModal(null); return; }
+  if (state.view === 'deck' && state.activeDeck) {
+    const deck = state.activeDeck;
+    if (e.key === 'n') openDeckModal(null);
+    else if (e.key === 'a') openModal({ type: 'card', deckId: deck.id, editId: null }, { front: '', back: '' });
+    else if (e.key === 'b') openModal({ type: 'bulk', deckId: deck.id }, { text: '', sep: 'auto' });
+    else if (e.key === 's' && deck.cards?.length) A.startStudy(deck.id);
+    else if (e.key === '/') { e.preventDefault(); document.querySelector('[data-key="card-filter"]')?.focus(); }
   }
 });
 
@@ -2086,19 +2513,12 @@ render();
 (async () => {
   try {
     state.user = await api.get('/api/auth/me');
-    reviewSync.load(state.user.id);   // send any answers saved while offline last time
-    const [decks, stats, exams, settings] = await Promise.all([
-      api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'),
-      api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic', newPerDay: 20 })),
-    ]);
-    state.decks = decks;
-    state.stats = stats;
-    state.exams = exams;
-    state.settings = settings;
-    state.view = 'home';
-  } catch {
+  } catch (e) {
+    if (e.status !== 401) { state.view = 'error'; state.loadError = e.message; render(); return; }
     state.view = 'auth';
     try { state.signupOpen = (await api.get('/api/auth/config')).signupOpen; } catch {}
+    render();
+    return;
   }
-  render();
+  await loadHome();
 })();

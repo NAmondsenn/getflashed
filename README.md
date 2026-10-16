@@ -32,6 +32,8 @@ Your existing password still works and is upgraded to a stronger hash the first 
 - A **study day** starts at 04:00 in your own time zone, so late-night sessions count towards the right day and your streak.
 - **Practice** (Practice all, Reverse, Retry missed) lets you go over cards without changing when they're due.
 - Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.
+- While studying, **Z** undoes the last answer and **E** edits the current card. Press **?** anywhere for all keyboard shortcuts.
+- Deleting decks, cards or exams can be undone for a few seconds from the message that appears.
 
 ## Configuration
 
