@@ -187,6 +187,38 @@ function updateCountdownsInDom() {
   });
 }
 
+// ── Deck tree ──────────────────────────────────────────────────────────────
+// Decks can sit inside other decks. The server sends each deck's own counts; these add up a
+// deck and everything inside it.
+const deckById = id => state.decks.find(d => d.id === id) || null;
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+const childDecks = id => state.decks.filter(d => d.parentId === id).sort(byName);
+// Top-level decks (and any whose parent is gone), newest first as the server sends them.
+const topDecks = () => state.decks.filter(d => !d.parentId || !deckById(d.parentId));
+function subtreeOf(deck) {
+  const out = [deck];
+  for (let i = 0; i < out.length && out.length < 10000; i++) out.push(...childDecks(out[i].id));
+  return out;
+}
+// The decks above `deck`, outermost first.
+function ancestorsOf(deck) {
+  const out = [];
+  for (let d = deckById(deck.parentId); d && out.length < 100 && !out.includes(d); d = deckById(d.parentId)) out.unshift(d);
+  return out;
+}
+const deckPath = deck => [...ancestorsOf(deck), deck].map(d => d.name).join(' › ');
+function deckTotals(deck) {
+  const all = subtreeOf(deck);
+  const sum = key => all.reduce((n, d) => n + (d[key] ?? 0), 0);
+  return {
+    cardCount: sum('cardCount'), newCount: sum('newCount'), newTotal: sum('newTotal'), learningCount: sum('learningCount'),
+    reviewCount: sum('reviewCount'), dueCount: sum('dueCount'),
+    lastStudied: Math.max(0, ...all.map(d => d.lastStudied ?? 0)) || null,
+  };
+}
+// The exam a deck studies for: its own, or the nearest parent's.
+const examOf = deck => deck?.effectiveExamId ? state.exams.find(e => e.id === deck.effectiveExamId) || null : null;
+
 // ── Saving answers ─────────────────────────────────────────────────────────
 // Answers are queued and sent in order, retrying with backoff while offline. The
 // queue survives a reload (localStorage), and each answer carries a client id so a
@@ -823,37 +855,43 @@ const A = {
       commit: keepalive => api.del(`/api/exams/${id}`, undefined, { keepalive }),
     });
   },
-  async createDeck(name, desc, examId) {
+  async createDeck(name, desc, examId, parentId = null) {
     try {
-      const deck = await api.post('/api/decks', { name, description: desc, examId: examId || null });
+      const deck = await api.post('/api/decks', { name, description: desc, examId: examId || null, parentId: parentId || null });
       state.decks.unshift(deck);
       state.modal = null;
       go(paths.deck(deck.id));
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async updateDeck(id, name, desc, examId) {
+  async updateDeck(id, name, desc, examId, parentId = null) {
     try {
-      await api.put(`/api/decks/${id}`, { name, description: desc, examId: examId || null });
-      const d = state.decks.find(x => x.id === id);
-      if (d) { d.name = name; d.description = desc; d.examId = examId || null; }
-      if (state.activeDeck?.id === id) { state.activeDeck.name = name; state.activeDeck.description = desc; state.activeDeck.examId = examId || null; }
+      await api.put(`/api/decks/${id}`, { name, description: desc, examId: examId || null, parentId: parentId || null });
+      for (const d of [deckById(id), state.activeDeck?.id === id ? state.activeDeck : null]) {
+        if (d) Object.assign(d, { name, description: desc, examId: examId || null, parentId: parentId || null });
+      }
       state.modal = null; render();
+      refreshCounts(true);   // inherited exams and pacing may have changed
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
+  // Deletes a deck and every deck inside it, with undo.
   deleteDeck(id) {
-    const index = state.decks.findIndex(d => d.id === id);
-    if (index < 0) return;
-    const deck = state.decks[index];
-    if (state.activeDeck?.id === id) {
+    const deck = deckById(id);
+    if (!deck) return;
+    const gone = subtreeOf(deck);
+    const goneIds = new Set(gone.map(d => d.id));
+    const cards = gone.reduce((n, d) => n + d.cardCount, 0);
+    if (goneIds.has(state.activeDeck?.id)) {
       state.activeDeck = null;
       state.view = 'home';
       history.replaceState(null, '', '#/');
     }
     deleteWithUndo({
-      ids: [id],
-      message: `Deleted “${deck.name}” and its ${plural(deck.cardCount, 'card')}.`,
-      apply:  () => { state.decks.splice(index, 1); },
-      revert: () => { state.decks.splice(index, 0, deck); },
+      ids: [...goneIds],
+      message: gone.length > 1
+        ? `Deleted “${deck.name}”, ${plural(gone.length - 1, 'sub-deck')} and ${plural(cards, 'card')}.`
+        : `Deleted “${deck.name}” and its ${plural(cards, 'card')}.`,
+      apply:  () => { state.decks = state.decks.filter(d => !goneIds.has(d.id)); },
+      revert: () => { state.decks = [...state.decks, ...gone].sort((a, b) => b.createdAt - a.createdAt); },
       commit: keepalive => api.del(`/api/decks/${id}`, undefined, { keepalive }),
     });
   },
@@ -989,7 +1027,9 @@ const A = {
   async practice(deckId, { reverse = false, cards = null } = {}) {
     let pool = cards;
     if (!pool) {
-      try { pool = state.activeDeck?.id === deckId && state.activeDeck.cards ? state.activeDeck.cards : await api.get(`/api/decks/${deckId}/cards`); }
+      // The whole deck, including the decks inside it.
+      const own = state.activeDeck?.id === deckId && state.activeDeck.cards && !childDecks(deckId).length;
+      try { pool = own ? state.activeDeck.cards : await api.get(`/api/decks/${deckId}/cards?subdecks=1`); }
       catch (e) { toast(e.message, { type: 'error' }); return; }
       pool = pool.filter(c => !c.suspended);
     }
@@ -1117,6 +1157,53 @@ function openNoteEditor(deckId, card = null) {
     { front: card?.front ?? '', back: card?.back ?? '', template: card?.template ?? last.template, tags: card ? (card.tags || []).join(' ') : last.tags });
 }
 
+// ── Images in cards ────────────────────────────────────────────────────────
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+// Uploads an image file and returns its URL. The server checks the type and size again.
+async function uploadImage(file) {
+  if (!IMAGE_TYPES.includes(file.type)) throw new Error(`“${file.name || 'That file'}” isn’t a PNG, JPEG, GIF or WebP image.`);
+  if (file.size > 5 * 1024 * 1024) throw new Error(`“${file.name || 'That image'}” is ${(file.size / 1048576).toFixed(1)} MB; images can be at most 5 MB.`);
+  const r = await fetch('/api/media', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': file.type, 'X-Timezone': TZ }, body: file });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(data?.error || `Couldn’t add the image (${r.status})`);
+  return data.url;
+}
+// Uploads images and inserts them as Markdown at the caret of a note editor field. The dialog
+// may have been redrawn while they uploaded, so the field is looked up again afterwards.
+async function addImages(files, modal, key) {
+  for (const file of files) {
+    let url;
+    try { url = await uploadImage(file); } catch (e) { toast(e.message, { type: 'error' }); continue; }
+    if (state.modal !== modal) return;
+    const el = document.querySelector(`[data-key="modal-${key}"]`);
+    const text = `![](${url})`;
+    const value = modal.draft[key] ?? '';
+    const at = el && document.activeElement === el ? el.selectionStart : value.length;
+    const end = el && document.activeElement === el ? el.selectionEnd : at;
+    modal.draft[key] = value.slice(0, at) + text + value.slice(end);
+    if (el) {
+      el.value = modal.draft[key];
+      el.setSelectionRange(at + text.length, at + text.length);
+      el.dispatchEvent(new Event('input'));
+    }
+  }
+}
+// Lets a note editor field take pasted or dropped images.
+function acceptImages(el, modal, key) {
+  const images = list => [...(list || [])].filter(f => f.type.startsWith('image/'));
+  el.addEventListener('focus', () => { modal.imageField = key; });
+  el.addEventListener('paste', e => {
+    const files = images(e.clipboardData?.files);
+    if (files.length) { e.preventDefault(); addImages(files, modal, key); }
+  });
+  el.addEventListener('dragover', e => { if ([...(e.dataTransfer?.items || [])].some(i => i.kind === 'file')) e.preventDefault(); });
+  el.addEventListener('drop', e => {
+    const files = images(e.dataTransfer?.files);
+    if (files.length) { e.preventDefault(); el.focus(); addImages(files, modal, key); }
+  });
+  return el;
+}
+
 // Wraps the selected text of the note's front in the next cloze, {{cN::…}} (the same number
 // as the last cloze with `same`), and switches the note to a cloze note.
 function wrapCloze(el, modal, same = false) {
@@ -1156,10 +1243,9 @@ function signedOut() {
 // ── Study sessions ─────────────────────────────────────────────────────────
 const LEARN_AHEAD = Scheduler.CONFIG.learnAheadMinutes * 60000;
 
-// The exam a deck is studying for, if it's still ahead.
+// The exam a deck is studying for (its own or a parent's), if it's still ahead.
 function upcomingExamFor(deckId) {
-  const deck = state.decks.find(d => d.id === deckId);
-  const exam = deck?.examId ? state.exams.find(e => e.id === deck.examId) : null;
+  const exam = examOf(deckById(deckId));
   return exam && exam.examAt > Date.now() ? exam : null;
 }
 
@@ -1522,6 +1608,46 @@ function examBadge(exam, extraCls = '') {
   );
 }
 
+// A top-level deck on the home page, with counts for everything inside it and its sub-decks
+// listed underneath. With sub-decks the card can't itself be a link (links can't nest), so
+// a link covers it and the sub-deck links sit on top.
+function deckCard(deck) {
+  const totals = deckTotals(deck);
+  const exam = examOf(deck);
+  const kids = childDecks(deck.id);
+  const href = '#' + paths.deck(deck.id);
+  const body = [
+    totals.dueCount > 0 ? h('span', { cls: 'deck-due-dot', title: 'Cards due' }) : null,
+    h('h3', { cls: 'deck-card-name' }, deck.name),
+    deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
+    h('div', { cls: 'deck-card-meta' },
+      h('div', { cls: 'deck-card-counts' },
+        h('span', { cls: 'deck-card-count' }, plural(totals.cardCount, 'card')),
+        ...countChips(totals),
+      ),
+      h('span', {}, totals.lastStudied ? fmtDate(totals.lastStudied) : 'Not studied'),
+    ),
+    exam ? examBadge(exam) : null,
+  ];
+  if (!kids.length) return h('a', { cls: 'deck-card', href }, ...body);
+  return h('div', { cls: 'deck-card has-subdecks' },
+    h('a', { cls: 'deck-card-cover', href, 'aria-label': deck.name }),
+    ...body,
+    h('ul', { cls: 'subdeck-list', 'aria-label': `Decks inside ${deck.name}` }, ...kids.map(subdeckItem)),
+  );
+}
+
+// A sub-deck as a row with its counts (including its own sub-decks), and those nested below.
+function subdeckItem(deck) {
+  const kids = childDecks(deck.id);
+  return h('li', {},
+    h('a', { cls: 'subdeck-link', href: '#' + paths.deck(deck.id) },
+      h('span', { cls: 'subdeck-name' }, deck.name),
+      h('span', { cls: 'subdeck-counts' }, ...countChips(deckTotals(deck)))),
+    kids.length ? h('ul', { cls: 'subdeck-list' }, ...kids.map(subdeckItem)) : null,
+  );
+}
+
 function viewHome() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
@@ -1594,22 +1720,7 @@ function viewHome() {
   ));
 
   const grid = h('div', { cls: 'decks-grid' });
-  for (const deck of decks) {
-    const linkedExam = deck.examId ? state.exams.find(e => e.id === deck.examId) : null;
-    grid.appendChild(h('a', { cls: 'deck-card', href: '#' + paths.deck(deck.id) },
-      deck.dueCount > 0 ? h('span', { cls: 'deck-due-dot', title: 'Cards due' }) : null,
-      h('h3', { cls: 'deck-card-name' }, deck.name),
-      deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
-      h('div', { cls: 'deck-card-meta' },
-        h('div', { cls: 'deck-card-counts' },
-          h('span', { cls: 'deck-card-count' }, plural(deck.cardCount, 'card')),
-          ...countChips(deck),
-        ),
-        h('span', {}, deck.lastStudied ? fmtDate(deck.lastStudied) : 'Not studied'),
-      ),
-      linkedExam ? examBadge(linkedExam) : null,
-    ));
-  }
+  for (const deck of topDecks()) grid.appendChild(deckCard(deck));
   main.appendChild(grid);
   wrap.appendChild(main);
   return wrap;
@@ -1711,10 +1822,10 @@ function buildCardListRegion(deck) {
     const ids = cards.map(c => c.id);
     const allSuspended = cards.every(c => c.suspended);
     const allBuried = cards.every(c => c.buriedUntil > now());
-    const others = state.decks.filter(d => d.id !== deck.id);
+    const others = state.decks.filter(d => d.id !== deck.id).map(d => [d.id, deckPath(d)]).sort((a, b) => a[1].localeCompare(b[1]));
     const moveSel = h('select', { cls: 'form-input bulk-move', 'aria-label': 'Move selected cards to deck' },
       h('option', { value: '' }, 'Move to…'),
-      ...others.map(d => h('option', { value: d.id }, d.name)));
+      ...others.map(([id, label]) => h('option', { value: id }, label)));
     moveSel.addEventListener('change', () => { if (moveSel.value) A.moveCards(ids, moveSel.value); });
     region.appendChild(h('div', { cls: 'bulk-bar', role: 'region', 'aria-label': 'Selected cards' },
       h('strong', {}, `${selectedNotes.length} selected`),
@@ -1796,12 +1907,19 @@ function viewDeck() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
   const main = h('main', { cls: 'main', id: 'main' });
-  main.appendChild(h('a', { cls: 'back-link', href: '#/' }, h('span', { html: I.left }), 'All decks'));
+  main.appendChild(h('nav', { cls: 'breadcrumbs', 'aria-label': 'Decks above this one' },
+    h('a', { cls: 'back-link', href: '#/' }, h('span', { html: I.left }), 'All decks'),
+    ...ancestorsOf(deck).flatMap(a => [h('span', { cls: 'crumb-sep', 'aria-hidden': 'true' }, '›'),
+      h('a', { cls: 'back-link', href: '#' + paths.deck(a.id) }, a.name)]),
+  ));
 
-  const cardCount = deck.cards?.length ?? deck.cardCount ?? 0;
-  const readyCount = (deck.dueCount ?? 0) + (deck.newCount ?? 0);
-  const hasCards = (deck.cards?.length ?? 0) > 0;
-  const linkedExam = deck.examId ? state.exams.find(e => e.id === deck.examId) : null;
+  // Counts, studying and practice cover the decks inside this one too.
+  const kids = childDecks(deck.id);
+  const totals = deckTotals(deckById(deck.id) || deck);
+  const cardCount = kids.length ? totals.cardCount : (deck.cards?.length ?? deck.cardCount ?? 0);
+  const readyCount = totals.dueCount + totals.newCount;
+  const hasCards = cardCount > 0;
+  const linkedExam = examOf(deck);
 
   main.appendChild(h('div', { cls: 'deck-header' },
     h('div', { cls: 'deck-header-left' },
@@ -1823,14 +1941,20 @@ function viewDeck() {
     ),
   ));
 
-  main.appendChild(h('div', { cls: 'stats-bar' },
+  main.appendChild(h('div', { cls: 'stats-bar', title: kids.length ? 'Including the decks inside this one' : null },
     h('div', {}, h('div', { cls: 'stat-value' }, String(cardCount)), h('div', { cls: 'stat-label' }, 'Cards')),
-    h('div', {}, h('div', { cls: `stat-value${deck.reviewCount > 0 ? ' accent' : ''}` }, String(deck.reviewCount ?? 0)), h('div', { cls: 'stat-label' }, 'Due')),
-    h('div', {}, h('div', { cls: 'stat-value' }, String(deck.learningCount ?? 0)), h('div', { cls: 'stat-label' }, 'Learning')),
-    h('div', {}, h('div', { cls: 'stat-value' }, String(deck.newCount ?? 0)),
-      h('div', { cls: 'stat-label', title: `New cards you can start today (${deck.newTotal ?? 0} not yet studied in total)` }, 'New today')),
-    h('div', {}, h('div', { cls: 'stat-value' }, deck.lastStudied ? fmtDate(deck.lastStudied) : '·'), h('div', { cls: 'stat-label' }, 'Last Studied')),
+    h('div', {}, h('div', { cls: `stat-value${totals.reviewCount > 0 ? ' accent' : ''}` }, String(totals.reviewCount)), h('div', { cls: 'stat-label' }, 'Due')),
+    h('div', {}, h('div', { cls: 'stat-value' }, String(totals.learningCount)), h('div', { cls: 'stat-label' }, 'Learning')),
+    h('div', {}, h('div', { cls: 'stat-value' }, String(totals.newCount)),
+      h('div', { cls: 'stat-label', title: `New cards you can start today (${totals.newTotal} not yet studied in total)` }, 'New today')),
+    h('div', {}, h('div', { cls: 'stat-value' }, totals.lastStudied ? fmtDate(totals.lastStudied) : '·'), h('div', { cls: 'stat-label' }, 'Last Studied')),
   ));
+  if (kids.length) {
+    main.appendChild(h('section', { cls: 'subdecks', 'aria-label': 'Decks inside this one' },
+      h('h2', { cls: 'subdecks-title' }, 'Inside this deck'),
+      h('ul', { cls: 'subdeck-list' }, ...kids.map(subdeckItem)),
+    ));
+  }
   if (deck.examPace) {
     const pace = deck.examPace;
     main.appendChild(h('p', { cls: 'pace-note' },
@@ -1849,7 +1973,10 @@ function viewDeck() {
       h('span', { html: I.rows }), 'Bulk add'),
     h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-generate', onclick: () => openModal({ type: 'generate', deckId: deck.id, step: 'input', mode: 'notes', cards: [], error: null }, { input: '', count: '15' }) },
       h('span', { html: I.sparkles }), 'Generate with AI'),
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-subdeck', title: 'A deck inside this one', onclick: () => openDeckModal(null, deck.id) },
+      h('span', { html: I.plus }), 'Sub-deck'),
   ));
+  if (kids.length && deck.cards) main.appendChild(h('p', { cls: 'subdeck-note' }, 'The cards below are this deck’s own; open a sub-deck to see its cards.'));
 
   if (deck.cards === null) {
     main.appendChild(h('div', { cls: 'cards-loading', role: 'status' }, 'Loading cards…'));
@@ -2056,7 +2183,9 @@ function viewExams() {
     if (exam.location) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.pin }), h('span', {}, exam.location)));
     if (decks.length) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.book }),
       ...decks.flatMap((d, i) => [i ? ', ' : null, h('a', { href: '#' + paths.deck(d.id) }, d.name)]).filter(Boolean)));
-    const paced = decks.filter(d => d.examPace?.examId === exam.id);
+    // Pacing and prep cover sub-decks that inherit the exam too.
+    const studying = state.decks.filter(d => d.effectiveExamId === exam.id);
+    const paced = studying.filter(d => d.examPace?.examId === exam.id);
     const perDay = paced.reduce((n, d) => n + d.examPace.perDay, 0);
 
     const left = h('div', { cls: 'exam-card-left' },
@@ -2064,7 +2193,7 @@ function viewExams() {
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
       perDay ? h('div', { cls: 'exam-card-pace' }, paceText({ perDay, examAt: exam.examAt }) + (paced.length > 1 ? `, across ${plural(paced.length, 'deck')}` : '')) : null,
-      prepOpen(exam) && decks.some(d => d.cardCount > 0) ? h('div', {},
+      prepOpen(exam) && studying.some(d => d.cardCount > 0) ? h('div', {},
         h('button', { cls: 'btn btn-ghost btn-sm', title: 'The cards you’re least likely to remember on the day, weakest first. Doesn’t change your schedule.',
           onclick: () => A.examPrep(exam.id) }, h('span', { html: I.play }), 'Exam prep')) : null,
     );
@@ -2132,9 +2261,10 @@ function bindDraft(modal, el, key) {
   el.addEventListener('change', sync);
   return el;
 }
-function openDeckModal(deck) {
+// Edit `deck`, or create a new one (inside `parentId`, if given).
+function openDeckModal(deck, parentId = null) {
   openModal({ type: 'deck', editId: deck?.id ?? null },
-    { name: deck?.name ?? '', desc: deck?.description ?? '', examId: deck?.examId ?? '' });
+    { name: deck?.name ?? '', desc: deck?.description ?? '', examId: deck?.examId ?? '', parentId: deck?.parentId ?? parentId ?? '' });
 }
 
 function viewModal() {
@@ -2169,22 +2299,36 @@ function viewModal() {
       ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} — ${fmtExamWhen(ex.examAt)}`)),
     );
     bindDraft(modal, examIn, 'examId');
+    // Any deck except this one and those inside it, shown with its path.
+    const blocked = new Set(existing ? subtreeOf(existing).map(x => x.id) : []);
+    const parents = state.decks.filter(x => !blocked.has(x.id)).map(x => [x.id, deckPath(x)]).sort((a, b) => a[1].localeCompare(b[1]));
+    const parentIn = h('select', { cls: 'form-input' },
+      h('option', { value: '' }, 'Nothing (a top-level deck)'),
+      ...parents.map(([id, label]) => h('option', { value: id }, label)));
+    bindDraft(modal, parentIn, 'parentId');
+    parentIn.addEventListener('change', () => render());   // the exam hint depends on it
+    const inherited = !d.examId && d.parentId ? examOf(deckById(d.parentId)) : null;
 
     const submit = () => {
       const name = d.name.trim();
       if (!name) { nameIn.focus(); return; }
-      if (existing) A.updateDeck(existing.id, name, d.desc.trim(), d.examId || null);
-      else          A.createDeck(name, d.desc.trim(), d.examId || null);
+      if (existing) A.updateDeck(existing.id, name, d.desc.trim(), d.examId || null, d.parentId || null);
+      else          A.createDeck(name, d.desc.trim(), d.examId || null, d.parentId || null);
     };
     modal.submit = submit;
     nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
 
-    box.appendChild(title(existing ? 'Edit deck' : 'New deck'));
+    box.appendChild(title(existing ? 'Edit deck' : d.parentId ? 'New sub-deck' : 'New deck'));
     box.appendChild(field('Name', nameIn));
     box.appendChild(field('Description', descIn));
-    box.appendChild(field('Linked exam', examIn, state.exams.length
-      ? 'Pick the exam this deck is for. Its countdown shows on the deck.'
-      : 'No exams yet. Add one on the Exams page to link it here.'));
+    if (state.decks.length) {
+      box.appendChild(field('Inside', parentIn, 'Studying a deck includes the decks inside it.'));
+    }
+    box.appendChild(field('Linked exam', examIn, inherited
+      ? `Uses “${inherited.name}” from the deck it’s inside, unless you pick another here.`
+      : state.exams.length
+        ? 'Pick the exam this deck is for. Its countdown shows on the deck, and decks inside it use it too.'
+        : 'No exams yet. Add one on the Exams page to link it here.'));
     box.appendChild(h('div', { cls: 'form-actions' },
       h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Cancel'),
       h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Create deck'),
@@ -2218,6 +2362,12 @@ function viewModal() {
     });
     const clozeBtn = h('button', { cls: 'btn btn-ghost btn-sm', type: 'button', title: `Hide the selected text in a new cloze (${cmdKey}+Shift+C; add Alt for the same number)`,
       onclick: () => wrapCloze(frontIn, modal) }, '{{c…}} Cloze selection');
+    acceptImages(frontIn, modal, 'front');
+    acceptImages(backIn, modal, 'back');
+    const imageIn = h('input', { type: 'file', hidden: true, multiple: true, accept: IMAGE_TYPES.join(',') });
+    imageIn.addEventListener('change', () => { const files = [...imageIn.files]; imageIn.value = ''; addImages(files, modal, modal.imageField || 'front'); });
+    const imageBtn = h('button', { cls: 'btn btn-ghost btn-sm', type: 'button', title: 'Add a picture to the side you were last typing in. You can also paste or drop one.',
+      onclick: () => imageIn.click() }, 'Image…');
 
     const submit = async (keepOpen = false) => {
       const note = { template: d.template, front: d.front.trim(), back: d.back.trim(), tags: Notes.parseTags(d.tags) };
@@ -2251,9 +2401,9 @@ function viewModal() {
     box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Card type'), typeRow));
     box.appendChild(field(cloze ? 'Text' : 'Front', frontIn, [
       cloze ? 'Wrap each answer in {{c1::answer}}, or {{c1::answer::hint}}. ' : '',
-      'Markdown & LaTeX supported: **bold**, *italic*, `code`, $x^2$, $$\\int_0^1$$',
+      'Markdown & LaTeX supported: **bold**, *italic*, `code`, $x^2$, $$\\int_0^1$$. Paste or drop pictures.',
     ]));
-    box.appendChild(h('div', { cls: 'note-editor-tools' }, clozeBtn, makes));
+    box.appendChild(h('div', { cls: 'note-editor-tools' }, clozeBtn, imageBtn, imageIn, makes));
     box.appendChild(field(cloze ? 'Extra (optional)' : 'Back', backIn));
     box.appendChild(field('Tags', tagsIn, 'Separate tags with spaces. Filter by them in the card list.'));
     const formActs = h('div', { cls: 'form-actions' },

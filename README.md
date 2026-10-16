@@ -46,6 +46,11 @@ What you write is a *note*; the cards made from it are what you study, each with
 - **Tags** (space-separated) can be filtered in the card list and found by search.
 - In the card list, each note is one row with a status for each of its cards. Select notes to practise just those, move, **suspend** (left out of studying until unsuspended), **bury** (hidden until tomorrow), reset or delete them.
 - Bulk add treats any line containing a cloze as a cloze note; the other lines can be basic or basic + reverse.
+- **Pictures:** paste or drop an image into a card (or use *Image…* in the editor). PNG, JPEG, GIF and WebP up to 5 MB each, within a per-account quota (`MEDIA_QUOTA_MB`). They're stored in the database, so backups include them, and only you can see them. Images no card uses any more are deleted after a day.
+
+## Decks inside decks
+
+A deck can sit inside another (*Sub-deck* on a deck page, or *Inside* when editing a deck). Studying or practising a deck includes everything inside it, and its counts add up its sub-decks. A sub-deck studies for its parent's exam unless it has its own. Deleting a deck deletes the decks inside it. The home page shows the tree.
 
 ## How studying works
 
@@ -75,6 +80,7 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `ALLOW_SIGNUP` | *(unset)* | Unset: only the first account can be created. `true`: anyone can sign up. `false`: nobody can. |
 | `BACKUP_DIR` | `data/backups` | Where automatic and manual backups go. |
 | `BACKUP_KEEP` | `14` | Daily backups to keep. `0` turns automatic backups off. |
+| `MEDIA_QUOTA_MB` | `200` | Space each account's pictures may take up. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI". |
 | `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
 

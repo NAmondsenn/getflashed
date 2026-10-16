@@ -758,3 +758,31 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 @media (max-width: 700px) {
   .card-statuses { flex-direction: row; flex-wrap: wrap; align-items: center; }
 }
+
+/* ── Sub-decks ────────────────────────────────────────────────────────── */
+.breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 14px; }
+.breadcrumbs .back-link { margin-bottom: 0; }
+.crumb-sep { color: var(--text-3); font-size: 13px; }
+/* A deck with sub-decks: one link covers the card; the sub-deck links sit above it. */
+.deck-card.has-subdecks { position: relative; }
+.deck-card-cover { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
+.deck-card-cover:focus-visible { outline-offset: -2px; }
+.subdeck-list { list-style: none; position: relative; z-index: 2; display: grid; gap: 2px; }
+.deck-card .subdeck-list { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--border-hover); }
+.subdeck-list .subdeck-list { margin: 2px 0 0 14px; padding: 0 0 0 10px; border-top: none; border-left: 1px solid var(--border); }
+.subdeck-link {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; margin: 0 -6px;
+  border-radius: var(--r-sm); color: var(--text-2); text-decoration: none; font-size: 13px;
+}
+.subdeck-link:hover { background: var(--surface-3); color: var(--text); }
+.subdeck-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subdeck-counts { display: flex; gap: 4px; flex-shrink: 0; }
+.subdeck-counts .count-chip { font-size: 10.5px; padding: 1px 7px; }
+.subdecks { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 12px 18px 14px; margin-bottom: 22px; }
+.subdecks-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-3); font-weight: 600; margin-bottom: 6px; }
+.subdeck-note { font-size: 12.5px; color: var(--text-3); margin: -2px 0 8px; }
+
+/* ── Pictures in cards ────────────────────────────────────────────────── */
+.rich-text img { max-width: 100%; height: auto; max-height: 260px; border-radius: var(--r-sm); vertical-align: middle; }
+.rich-clamp img { max-height: 3.6em; }
+.card-face-question img { max-height: 70px; }

@@ -31,6 +31,7 @@ const ANTHROPIC_MODEL   = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
 const OPENAI_MODEL      = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
 const ANTHROPIC_API_URL = (process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
 const OPENAI_API_URL    = (process.env.OPENAI_API_URL    || 'https://api.openai.com').replace(/\/+$/, '');
+const MEDIA_QUOTA_MB    = Number.isFinite(parseFloat(process.env.MEDIA_QUOTA_MB)) ? parseFloat(process.env.MEDIA_QUOTA_MB) : 200;
 const AI_TIMEOUT_MS     = 90 * 1000;
 const DAY_MS            = 86400000;
 const MINUTE_MS         = 60 * 1000;
@@ -60,6 +61,7 @@ const LIMITS = {
   apiKey:        500,
   generateInput: 120000,
   searchQuery:   200,
+  imageBytes:    5 * 1024 * 1024,
 };
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -277,6 +279,25 @@ const MIGRATIONS = [
       ALTER TABLE cards ADD COLUMN buried_until INTEGER NOT NULL DEFAULT 0;
       UPDATE cards SET note_id = id;
       CREATE UNIQUE INDEX idx_cards_note ON cards(note_id, ord);
+    `);
+  },
+
+  // 5: sub-decks (deleting a deck deletes the decks inside it), and images pasted into
+  //    cards, kept in the database so a backup holds everything.
+  () => {
+    db.exec(`
+      ALTER TABLE decks ADD COLUMN parent_id TEXT REFERENCES decks(id) ON DELETE CASCADE;
+      CREATE INDEX idx_decks_parent ON decks(parent_id);
+      CREATE TABLE media (
+        id         TEXT    PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        mime       TEXT    NOT NULL,
+        size       INTEGER NOT NULL,
+        sha256     TEXT    NOT NULL,
+        data       BLOB    NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX idx_media_user_hash ON media(user_id, sha256);
     `);
   },
 ];
@@ -567,16 +588,48 @@ function checkNewPassword(password) {
 // ── Mappers ───────────────────────────────────────────────────────────────────
 const newPerDay = userId => db.prepare('SELECT new_per_day FROM users WHERE id = ?').get(userId)?.new_per_day ?? 20;
 
-// The exam a deck is studying for, if it's still ahead.
-function upcomingExam(deckId, now = Date.now()) {
-  const exam = db.prepare('SELECT e.* FROM decks d JOIN exams e ON e.id = d.exam_id WHERE d.id = ?').get(deckId);
-  return exam && exam.exam_at > now ? exam : null;
+// ── Deck tree ─────────────────────────────────────────────────────────────────
+// A deck and every deck inside it, at any depth.
+function subtree(userId, deckId) {
+  return db.prepare(`WITH RECURSIVE sub(id, depth) AS (
+      SELECT id, 0 FROM decks WHERE id = ? AND user_id = ?
+      UNION ALL SELECT d.id, sub.depth + 1 FROM decks d JOIN sub ON d.parent_id = sub.id WHERE sub.depth < 100)
+    SELECT id FROM sub`).all(deckId, userId).map(r => r.id);
 }
-// Reviews in a deck linked to an upcoming exam are brought forward so they land no later
+
+// The exam a deck is studying for: its own, or else its nearest parent's (sub-decks inherit it).
+function deckExam(deckId) {
+  return db.prepare(`WITH RECURSIVE up(id, parent_id, exam_id, depth) AS (
+      SELECT id, parent_id, exam_id, 0 FROM decks WHERE id = ?
+      UNION ALL SELECT d.id, d.parent_id, d.exam_id, up.depth + 1 FROM decks d JOIN up ON d.id = up.parent_id WHERE up.depth < 100)
+    SELECT e.* FROM up JOIN exams e ON e.id = up.exam_id ORDER BY up.depth LIMIT 1`).get(deckId) ?? null;
+}
+// The same for all of a user's decks at once: Map deck id → exam row or null.
+function deckExams(userId) {
+  const decks = new Map(db.prepare('SELECT id, parent_id, exam_id FROM decks WHERE user_id = ?').all(userId).map(d => [d.id, d]));
+  const exams = new Map(db.prepare('SELECT * FROM exams WHERE user_id = ?').all(userId).map(e => [e.id, e]));
+  const out = new Map();
+  for (const d of decks.values()) {
+    let at = d;
+    for (let depth = 0; at && !at.exam_id && depth < 100; depth++) at = decks.get(at.parent_id);
+    out.set(d.id, (at?.exam_id && exams.get(at.exam_id)) || null);
+  }
+  return out;
+}
+
+// Reviews in a deck studying for an upcoming exam are brought forward so they land no later
 // than the day before it. Returns the start of that day, or null.
 function examDueBy(deckId, tz) {
-  const exam = upcomingExam(deckId);
-  return exam ? Scheduler.addStudyDays(exam.exam_at, -1, tz) : null;
+  const exam = deckExam(deckId);
+  return exam && exam.exam_at > Date.now() ? Scheduler.addStudyDays(exam.exam_at, -1, tz) : null;
+}
+
+// The deck a deck may go inside: one of the user's own, and not the deck itself or one inside it.
+function resolveParentId(userId, parentId, deckId = null) {
+  if (parentId == null || parentId === '') return null;
+  if (typeof parentId !== 'string' || !ownedDeck(parentId, userId)) fail(404, 'Parent deck not found');
+  if (deckId && subtree(userId, deckId).includes(parentId)) fail(400, 'A deck can’t go inside itself or one of its own sub-decks');
+  return parentId;
 }
 
 // The learner's scheduling preferences: FSRS parameters (null = defaults) and target recall.
@@ -594,7 +647,7 @@ function examPace(d, now, tz) {
   const left = (d.new_total ?? 0) + (d.new_today ?? 0);
   if (!left) return null;
   const days = Math.max(1, Scheduler.studyDaysBetween(now, d.exam_at, tz));
-  return { perDay: Math.ceil(left / days), days, examId: d.exam_id, examAt: d.exam_at };
+  return { perDay: Math.ceil(left / days), days, examId: d.effective_exam_id ?? d.exam_id, examAt: d.exam_at };
 }
 
 // d is a decks row, optionally with the counts that deckSummaries() selects. A deck with an
@@ -609,7 +662,9 @@ const mapDeck = (d, limit = 0, now = null, tz = null) => {
     description:   d.description,
     createdAt:     d.created_at,
     lastStudied:   d.last_studied ?? null,
-    examId:        d.exam_id ?? null,
+    parentId:      d.parent_id ?? null,
+    examId:        d.exam_id ?? null,             // the deck's own exam
+    effectiveExamId: d.effective_exam_id ?? d.exam_id ?? null,   // its own, or inherited from a parent
     cardCount:     d.card_count ?? 0,
     suspendedCount: d.suspended_count ?? 0,
     newCount,                                  // new cards available to learn today
@@ -637,12 +692,12 @@ const FIRST_NEW_OF_NOTE = `c.ord = (SELECT MIN(s.ord) FROM cards s WHERE s.note_
 const REVIEW_READY = `c.state = 'review' AND c.due <= @now AND ${AVAILABLE} AND NOT ${SIBLING_STUDIED_TODAY}`;
 const NEW_READY = `c.state = 'new' AND ${AVAILABLE} AND ${FIRST_NEW_OF_NOTE} AND NOT ${SIBLING_STUDIED_TODAY} AND NOT ${SIBLING_DUE}`;
 
-// Decks with their card counts as of `now` in the learner's time zone.
-function deckSummaries(userId, now, tz, deckId = null) {
-  const params = { userId, now, dayStart: Scheduler.studyDayStart(now, tz) };
-  if (deckId) params.deckId = deckId;
+// Decks (all of the user's, or those in `deckIds`) with their own card counts as of `now`
+// in the learner's time zone. Counts don't include sub-decks; the browser adds those up.
+function deckSummaries(userId, now, tz, deckIds = null) {
+  const params = { userId, now, dayStart: Scheduler.studyDayStart(now, tz), deckIds: JSON.stringify(deckIds ?? []) };
   const rows = db.prepare(`
-    SELECT d.*, e.exam_at,
+    SELECT d.*,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id) AS card_count,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.suspended = 1) AS suspended_count,
       (SELECT COUNT(*) FROM cards c WHERE c.deck_id = d.id AND c.state = 'new' AND c.suspended = 0) AS new_total,
@@ -651,12 +706,16 @@ function deckSummaries(userId, now, tz, deckId = null) {
       (SELECT COUNT(DISTINCT c.note_id) FROM cards c WHERE c.deck_id = d.id AND ${REVIEW_READY}) AS review_due,
       (SELECT COUNT(DISTINCT r.card_id) FROM reviews r JOIN cards c ON c.id = r.card_id
          WHERE c.deck_id = d.id AND r.kind = 'new' AND r.ts >= @dayStart) AS new_today
-    FROM decks d LEFT JOIN exams e ON e.id = d.exam_id
-    WHERE d.user_id = @userId ${deckId ? 'AND d.id = @deckId' : ''}
+    FROM decks d
+    WHERE d.user_id = @userId ${deckIds ? 'AND d.id IN (SELECT value FROM json_each(@deckIds))' : ''}
     ORDER BY d.created_at DESC
   `).all(params);
   const limit = newPerDay(userId);
-  return rows.map(d => mapDeck(d, limit, now, tz));
+  const exams = deckExams(userId);
+  return rows.map(d => {
+    const exam = exams.get(d.id);
+    return mapDeck({ ...d, effective_exam_id: exam?.id ?? null, exam_at: exam?.exam_at ?? null }, limit, now, tz);
+  });
 }
 
 // Validate that examId (if given) belongs to this user. Returns valid id or null.
@@ -875,44 +934,56 @@ app.get('/api/decks', requireAuth, (req, res) => {
   res.json(deckSummaries(req.session.userId, Date.now(), req.tz));
 });
 
+// { name, description, examId?, parentId? }; parentId puts the new deck inside another.
 app.post('/api/decks', requireAuth, (req, res) => {
   const body = req.body ?? {};
+  const userId = req.session.userId;
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
+  const parentId = resolveParentId(userId, body.parentId);
   const id = uid(); const now = Date.now();
-  const linkedExam = resolveExamId(req.session.userId, body.examId);
-  db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, exam_id) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(id, req.session.userId, name, description, now, linkedExam);
-  res.json(mapDeck({ id, name, description, created_at: now, last_studied: null, exam_id: linkedExam }));
+  const linkedExam = resolveExamId(userId, body.examId);
+  db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, exam_id, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, userId, name, description, now, linkedExam, parentId);
+  res.json(deckSummaries(userId, now, req.tz, [id])[0]);
 });
 
 // A whole deck in one transaction, so a failed import never leaves an empty deck behind.
 app.post('/api/decks/import', requireAuth, (req, res) => {
   const body = req.body ?? {};
+  const userId = req.session.userId;
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
+  const parentId = resolveParentId(userId, body.parentId);
   const notes = noteList(body.cards ?? [], LIMITS.importCards);
   const id = uid(); const now = Date.now();
   db.transaction(() => {
-    db.prepare('INSERT INTO decks (id, user_id, name, description, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, req.session.userId, name, description, now);
+    db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, parent_id) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, userId, name, description, now, parentId);
     const stmt = insertCard();
     for (const n of notes) createNote(id, n, now, stmt);
   })();
-  res.json({ deck: deckSummaries(req.session.userId, Date.now(), req.tz, id)[0], created: notes.length });
+  res.json({ deck: deckSummaries(userId, Date.now(), req.tz, [id])[0], created: notes.length });
 });
 
+// { name, description, examId, parentId? }: parentId moves the deck (null = top level); left
+// out, the deck stays where it is.
 app.put('/api/decks/:id', requireAuth, (req, res) => {
   const body = req.body ?? {};
+  const userId = req.session.userId;
+  if (!ownedDeck(req.params.id, userId)) fail(404, 'Deck not found');
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
-  const linkedExam = resolveExamId(req.session.userId, body.examId);
-  const r = db.prepare('UPDATE decks SET name = ?, description = ?, exam_id = ? WHERE id = ? AND user_id = ?')
-    .run(name, description, linkedExam, req.params.id, req.session.userId);
-  if (r.changes === 0) return res.status(404).json({ error: 'Deck not found' });
+  const linkedExam = resolveExamId(userId, body.examId);
+  db.prepare('UPDATE decks SET name = ?, description = ?, exam_id = ? WHERE id = ? AND user_id = ?')
+    .run(name, description, linkedExam, req.params.id, userId);
+  if (body.parentId !== undefined) {
+    db.prepare('UPDATE decks SET parent_id = ? WHERE id = ?').run(resolveParentId(userId, body.parentId, req.params.id), req.params.id);
+  }
   res.json({ ok: true, examId: linkedExam });
 });
 
+// Deletes the deck and every deck inside it.
 app.delete('/api/decks/:id', requireAuth, (req, res) => {
   const r = db.prepare('DELETE FROM decks WHERE id = ? AND user_id = ?').run(req.params.id, req.session.userId);
   if (r.changes === 0) return res.status(404).json({ error: 'Deck not found' });
@@ -920,9 +991,12 @@ app.delete('/api/decks/:id', requireAuth, (req, res) => {
 });
 
 // ── Cards ─────────────────────────────────────────────────────────────────────
+// A deck's cards; with ?subdecks=1, those of the decks inside it too.
 app.get('/api/decks/:id/cards', requireAuth, (req, res) => {
   if (!ownedDeck(req.params.id, req.session.userId)) return res.status(404).json({ error: 'Deck not found' });
-  const cards = db.prepare('SELECT * FROM cards WHERE deck_id = ? ORDER BY created_at ASC, rowid ASC').all(req.params.id);
+  const deckIds = req.query.subdecks === '1' ? subtree(req.session.userId, req.params.id) : [req.params.id];
+  const cards = db.prepare(`SELECT * FROM cards WHERE deck_id IN (SELECT value FROM json_each(?))
+    ORDER BY created_at ASC, rowid ASC`).all(JSON.stringify(deckIds));
   res.json(cards.map(mapCard));
 });
 
@@ -1030,6 +1104,66 @@ app.post('/api/cards/bury', requireAuth, (req, res) => {
   res.json({ changed: r.changes, buriedUntil: until || null });
 });
 
+// ── Images ────────────────────────────────────────────────────────────────────
+// Pasted images live in the database (so backups hold them) and are only ever served to
+// their owner. The type comes from the file's first bytes, not from what the browser says,
+// and only formats browsers show as plain pictures are accepted (no SVG, which can hold script).
+function imageType(buf) {
+  const starts = (sig, at = 0) => buf.length >= at + sig.length && sig.every((b, i) => buf[at + i] === b);
+  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
+  if (starts([0xff, 0xd8, 0xff])) return 'image/jpeg';
+  if (starts([0x47, 0x49, 0x46, 0x38]) && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) return 'image/gif';
+  if (starts([0x52, 0x49, 0x46, 0x46]) && starts([0x57, 0x45, 0x42, 0x50], 8)) return 'image/webp';
+  return null;
+}
+
+// Stores an image for a user, or returns the one already stored with the same contents.
+// Throws a 415 for other file types and a 413 past the size limit or the user's quota.
+function storeImage(userId, buf) {
+  const mime = imageType(buf);
+  if (!mime) fail(415, 'Only PNG, JPEG, GIF and WebP images can be added');
+  if (buf.length > LIMITS.imageBytes) fail(413, 'Images can be at most 5 MB');
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const existing = db.prepare('SELECT id, mime, size FROM media WHERE user_id = ? AND sha256 = ?').get(userId, sha256);
+  if (existing) return existing;
+  const used = db.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM media WHERE user_id = ?').get(userId).n;
+  if (used + buf.length > MEDIA_QUOTA_MB * 1024 * 1024) fail(413, `Your images already use the ${MEDIA_QUOTA_MB} MB allowed. Remove some from cards; unused ones are deleted after a day.`);
+  const id = uid();
+  db.prepare('INSERT INTO media (id, user_id, mime, size, sha256, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, userId, mime, buf.length, sha256, buf, Date.now());
+  return { id, mime, size: buf.length };
+}
+
+app.post('/api/media', requireAuth, express.raw({ type: () => true, limit: LIMITS.imageBytes }), (req, res) => {
+  if (!Buffer.isBuffer(req.body) || !req.body.length) fail(400, 'No image received');
+  const image = storeImage(req.session.userId, req.body);
+  res.json({ ...image, url: `/media/${image.id}` });
+});
+
+app.get('/media/:id', (req, res) => {
+  if (!req.session.userId) return res.status(401).type('text/plain').send('Not signed in');
+  const image = db.prepare('SELECT mime, data FROM media WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
+  if (!image) return res.status(404).type('text/plain').send('Not found');
+  res.set({
+    'Content-Type': image.mime,
+    'Cache-Control': 'private, max-age=31536000, immutable',   // an id always means the same image
+    'Content-Security-Policy': "default-src 'none'",
+    'Content-Disposition': 'inline',
+  }).send(image.data);
+});
+
+// Deletes images no card uses any more. Ones added in the last day are kept, so an image
+// pasted into a card that hasn't been saved yet isn't lost.
+function cleanUpImages(now = Date.now()) {
+  const r = db.prepare(`DELETE FROM media WHERE created_at < ? AND NOT EXISTS (
+    SELECT 1 FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE d.user_id = media.user_id AND (instr(c.front, '/media/' || media.id) > 0 OR instr(c.back, '/media/' || media.id) > 0))`)
+    .run(now - DAY_MS);
+  if (r.changes) console.log(`Deleted ${r.changes} unused image(s)`);
+}
+cleanUpImages();
+setInterval(cleanUpImages, DAY_MS).unref();
+
 // ── Studying ──────────────────────────────────────────────────────────────────
 // Keeps the first card of each note.
 function onePerNote(cards, seen = new Set()) {
@@ -1043,12 +1177,14 @@ function onePerNote(cards, seen = new Set()) {
 
 // What to study now: learning cards (including ones due within the learn-ahead
 // window), reviews due today, and new cards up to each deck's daily limit; at most one
-// card per note.
+// card per note. A deck's queue includes the decks inside it.
 function studyQueue(userId, now, tz, deckId = null) {
-  const decks = deckSummaries(userId, now, tz, deckId);
-  const scope = { userId, now, dayStart: Scheduler.studyDayStart(now, tz), ...(deckId ? { deckId } : {}) };
+  const deckIds = deckId ? subtree(userId, deckId) : null;
+  const decks = deckSummaries(userId, now, tz, deckIds);
+  const scope = { userId, now, dayStart: Scheduler.studyDayStart(now, tz), deckIds: JSON.stringify(deckIds ?? []) };
+  const inScope = deckIds ? 'AND c.deck_id IN (SELECT value FROM json_each(@deckIds))' : '';
   const base = `SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''}`;
+    WHERE d.user_id = @userId ${inScope}`;
   const learnAhead = now + Scheduler.CONFIG.learnAheadMinutes * MINUTE_MS;
   const learning = db.prepare(`${base} AND c.state IN ('learning', 'relearning') AND c.due <= @until AND ${AVAILABLE}
     ORDER BY c.due LIMIT ${LIMITS.queue}`).all({ ...scope, until: learnAhead });
@@ -1061,7 +1197,7 @@ function studyQueue(userId, now, tz, deckId = null) {
   const all = [...learning, ...review, ...fresh];
   const cards = all.slice(0, LIMITS.queue).map(c => ({ ...mapCard(c), deckName: c.deck_name }));
   const next = db.prepare(`SELECT MIN(c.due) AS due FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = @userId ${deckId ? 'AND c.deck_id = @deckId' : ''} AND c.state != 'new' AND c.suspended = 0 AND c.due > @now`)
+    WHERE d.user_id = @userId ${inScope} AND c.state != 'new' AND c.suspended = 0 AND c.due > @now`)
     .get(scope).due;
   return {
     cards,
@@ -1260,8 +1396,10 @@ app.get('/api/exams/:id/prep', requireAuth, (req, res) => {
   if (exam.exam_at <= now) fail(409, 'This exam has already started');
   if (exam.exam_at - now > PREP_DAYS * DAY_MS) fail(409, `Exam prep opens ${PREP_DAYS} days before the exam`);
   const limit = Math.max(1, Math.min(LIMITS.queue, parseInt(req.query.limit, 10) || 50));
+  // Decks studying for this exam, including sub-decks that inherit it.
+  const deckIds = [...deckExams(userId)].filter(([, e]) => e?.id === exam.id).map(([id]) => id);
   const rows = db.prepare(`SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
-    WHERE d.user_id = ? AND d.exam_id = ? AND c.suspended = 0`).all(userId, exam.id);
+    WHERE d.user_id = ? AND c.deck_id IN (SELECT value FROM json_each(?)) AND c.suspended = 0`).all(userId, JSON.stringify(deckIds));
   const studied = rows.filter(c => c.state !== 'new').map(c => {
     const card = { ...mapCard(c), deckName: c.deck_name };
     return { ...card, recallAtExam: Scheduler.retrievability(card, exam.exam_at) ?? 0 };
