@@ -5,6 +5,7 @@ const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const Database = require('better-sqlite3');
 const crypto = require('crypto');
 const fs = require('fs');
+const net = require('net');
 const path = require('path');
 const { Worker } = require('worker_threads');
 const Scheduler = require('./public/scheduler.js');
@@ -12,6 +13,7 @@ const Notes = require('./public/notes.js');
 const { hashPassword, verifyPassword, needsRehash, passwordProblem, DUMMY_HASH } = require('./lib/passwords.js');
 const { MIN_REVIEWS: MIN_OPTIMIZE_REVIEWS } = require('./lib/fsrs-optimizer.js');
 const { readPackage, AnkiError } = require('./lib/anki.js');
+const webhooks = require('./lib/webhooks.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
@@ -33,6 +35,11 @@ const OPENAI_MODEL      = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
 const ANTHROPIC_API_URL = (process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
 const OPENAI_API_URL    = (process.env.OPENAI_API_URL    || 'https://api.openai.com').replace(/\/+$/, '');
 const MEDIA_QUOTA_MB    = Number.isFinite(parseFloat(process.env.MEDIA_QUOTA_MB)) ? parseFloat(process.env.MEDIA_QUOTA_MB) : 200;
+// The address the app is reached at (e.g. https://cards.example.com), for links in reminders and calendar files.
+const PUBLIC_URL        = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+// Reminders may go to addresses on private networks (a homelab ntfy) only when this is set.
+const ALLOW_PRIVATE_WEBHOOKS = process.env.ALLOW_PRIVATE_WEBHOOKS === 'true';
+const REMINDER_CHECK_MS = Number(process.env.REMINDER_CHECK_MS) || 60 * 1000;   // the tests shorten it
 const AI_TIMEOUT_MS     = 90 * 1000;
 const DAY_MS            = 86400000;
 const MINUTE_MS         = 60 * 1000;
@@ -307,6 +314,22 @@ const MIGRATIONS = [
     db.exec(`
       ALTER TABLE decks ADD COLUMN speech_front TEXT NOT NULL DEFAULT '';
       ALTER TABLE decks ADD COLUMN speech_back  TEXT NOT NULL DEFAULT '';
+    `);
+  },
+
+  // 7: reminders. The webhook URL is encrypted like the AI key; the time ('HH:MM', '' = off)
+  //    is in the time zone saved with it; last_day stops a day's message going out twice, and
+  //    exams.reminded_at does the same for the day-before reminder.
+  () => {
+    db.exec(`
+      ALTER TABLE users ADD COLUMN reminder_url_enc   TEXT;
+      ALTER TABLE users ADD COLUMN reminder_service   TEXT    NOT NULL DEFAULT 'ntfy';
+      ALTER TABLE users ADD COLUMN reminder_time      TEXT    NOT NULL DEFAULT '';
+      ALTER TABLE users ADD COLUMN reminder_tz        TEXT;
+      ALTER TABLE users ADD COLUMN reminder_exams     INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE users ADD COLUMN reminder_last_day  TEXT;
+      ALTER TABLE users ADD COLUMN reminder_error     TEXT;
+      ALTER TABLE exams ADD COLUMN reminded_at        INTEGER;
     `);
   },
 ];
@@ -1869,6 +1892,44 @@ app.delete('/api/exams/:id', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// The exam as a calendar event (.ics, RFC 5545), with an alert the day before.
+app.get('/api/exams/:id/calendar.ics', requireAuth, (req, res) => {
+  const e = db.prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
+  if (!e) fail(404, 'Exam not found');
+  const utc = ts => new Date(ts).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const escape = s => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  // Lines longer than 75 bytes are folded: a line break then a space, never mid-character.
+  const fold = line => {
+    const out = [];
+    let current = '';
+    for (const ch of line) {
+      if (Buffer.byteLength(current + ch) > (out.length ? 74 : 75)) { out.push(current); current = ''; }
+      current += ch;
+    }
+    return [...out, current].join('\r\n ');
+  };
+  const description = [e.notes, PUBLIC_URL ? `Study: ${PUBLIC_URL}/#/exams` : ''].filter(Boolean).join('\n\n');
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//GetFlashed//Exams//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:exam-${e.id}@getflashed`,
+    `DTSTAMP:${utc(Date.now())}`,
+    `DTSTART:${utc(e.exam_at)}`,
+    `DTEND:${utc(e.exam_at + (e.duration_min ?? 120) * MINUTE_MS)}`,
+    `SUMMARY:${escape(e.name)}`,
+    ...(e.location ? [`LOCATION:${escape(e.location)}`] : []),
+    ...(description ? [`DESCRIPTION:${escape(description)}`] : []),
+    ...(PUBLIC_URL ? [`URL:${PUBLIC_URL}/#/exams`] : []),
+    'BEGIN:VALARM', 'TRIGGER:-P1D', 'ACTION:DISPLAY', `DESCRIPTION:${escape(`${e.name} tomorrow`)}`, 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ];
+  const filename = (e.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 60) || 'exam') + '.ics';
+  res.set({
+    'Content-Type': 'text/calendar; charset=utf-8',
+    'Content-Disposition': `attachment; filename="${filename.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+  }).send(lines.map(fold).join('\r\n') + '\r\n');
+});
+
 // Exam prep: the studied cards for an exam that you're least likely to remember when it
 // starts, weakest first. Opens a week before the exam.
 const PREP_DAYS = 7;
@@ -1905,6 +1966,7 @@ function settingsFor(userId) {
     fsrsOptimizedAt:  u?.fsrs_optimized_at ?? null,
     optimizableReviews: db.prepare(`SELECT COUNT(*) AS n FROM reviews WHERE user_id = ? AND kind IN ('review', 'relearning')`).get(userId).n,
     minOptimizeReviews: MIN_OPTIMIZE_REVIEWS,
+    reminders:        reminderSettings(userId),
   };
 }
 
@@ -2047,6 +2109,165 @@ app.put('/api/settings/api-key', requireAuth, async (req, res) => {
 app.delete('/api/settings/api-key', requireAuth, (req, res) => {
   db.prepare('UPDATE users SET api_key_enc = NULL WHERE id = ?').run(req.session.userId);
   res.json({ hasKey: false });
+});
+
+// ── Reminders ─────────────────────────────────────────────────────────────────
+// A message each day at a time you choose (what's due, what's new, exams coming up), and one
+// the day before each exam, sent to ntfy, Discord or Slack (lib/webhooks.js does the sending
+// safely). The URL is a secret, so it's stored encrypted and never sent back in full.
+const TIME_OF_DAY = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// Local date ("2026-10-17") and time ("08:30") in a time zone.
+function localNow(ts, tz) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(ts)).map(p => [p.type, p.value]));
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
+}
+const localDate = (ts, tz) => localNow(ts, tz).date;
+
+function reminderSettings(userId) {
+  const u = db.prepare('SELECT reminder_url_enc, reminder_service, reminder_time, reminder_tz, reminder_exams, reminder_last_day, reminder_error FROM users WHERE id = ?').get(userId);
+  let where = null;
+  if (u?.reminder_url_enc) {
+    try { const url = new URL(decryptSecret(u.reminder_url_enc)); where = `${url.host}${url.pathname.length > 1 ? '/…' : ''}`; } catch { where = 'a saved address'; }
+  }
+  return {
+    hasUrl: !!u?.reminder_url_enc, where,             // "ntfy.sh/…": enough to recognise it, not to use it
+    service: u?.reminder_service || 'ntfy', time: u?.reminder_time || '', timeZone: u?.reminder_tz || null,
+    examReminders: !!u?.reminder_exams, lastSent: u?.reminder_last_day || null, lastError: u?.reminder_error || null,
+    allowPrivate: ALLOW_PRIVATE_WEBHOOKS,
+  };
+}
+
+// Sends one message to the user's saved address. Throws a WebhookError on failure.
+async function sendReminder(userId, content) {
+  const u = db.prepare('SELECT reminder_url_enc, reminder_service FROM users WHERE id = ?').get(userId);
+  if (!u?.reminder_url_enc) throw new webhooks.WebhookError('No reminder address saved');
+  const url = decryptSecret(u.reminder_url_enc);
+  await webhooks.send(url, u.reminder_service, { ...content, link: content.link ?? (PUBLIC_URL || null) }, { allowPrivate: ALLOW_PRIVATE_WEBHOOKS });
+}
+
+// Today's message: reviews due and new cards (from the same counts as the home page), and
+// exams in the next two weeks. Null when there's nothing to say.
+function dailyMessage(userId, now, tz) {
+  const decks = deckSummaries(userId, now, tz);
+  const due = decks.reduce((n, d) => n + d.dueCount, 0), fresh = decks.reduce((n, d) => n + d.newCount, 0);
+  const exams = db.prepare('SELECT * FROM exams WHERE user_id = ? AND exam_at > ? AND exam_at < ? ORDER BY exam_at').all(userId, now, now + 14 * DAY_MS);
+  if (!due && !fresh && !exams.length) return null;
+  const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const parts = [due ? count(due, 'review') : null, fresh ? count(fresh, 'new card') : null].filter(Boolean);
+  const when = e => {
+    const days = Scheduler.studyDaysBetween(now, e.exam_at, tz);
+    return days <= 0 ? 'today' : days === 1 ? 'tomorrow' : `in ${days} days`;
+  };
+  return {
+    title: parts.length ? `GetFlashed: ${parts.join(' and ')} today` : 'GetFlashed: nothing due today',
+    message: [
+      parts.length ? `${parts.join(' and ')} ready to study.` : 'You’re all caught up.',
+      ...exams.map(e => `${e.name}: ${when(e)}`),
+    ].join('\n'),
+    tags: ['books'],
+    link: PUBLIC_URL ? `${PUBLIC_URL}/#/` : null,
+  };
+}
+
+// Checked every minute: sends each user's daily message once their time has come (once a
+// day), and the day-before reminder for exams tomorrow. Failures are recorded for Settings.
+let checkingReminders = false;
+async function checkReminders(now = Date.now()) {
+  if (checkingReminders) return;
+  checkingReminders = true;
+  try {
+    const users = db.prepare("SELECT id, reminder_time, reminder_tz, reminder_exams, reminder_last_day FROM users WHERE reminder_url_enc IS NOT NULL AND reminder_time != ''").all();
+    for (const u of users) {
+      const tz = u.reminder_tz && Scheduler.isValidTimeZone(u.reminder_tz) ? u.reminder_tz : SERVER_TZ;
+      const local = localNow(now, tz);
+      if (local.time < u.reminder_time || u.reminder_last_day === local.date) continue;
+      db.prepare('UPDATE users SET reminder_last_day = ? WHERE id = ?').run(local.date, u.id);   // first, so a slow send isn't repeated
+      const messages = [];
+      const daily = dailyMessage(u.id, now, tz);
+      if (daily) messages.push(daily);
+      if (u.reminder_exams) {
+        const tomorrow = localDate(now + DAY_MS, tz);
+        for (const e of db.prepare('SELECT * FROM exams WHERE user_id = ? AND reminded_at IS NULL AND exam_at > ?').all(u.id, now)) {
+          if (localDate(e.exam_at, tz) !== tomorrow) continue;
+          db.prepare('UPDATE exams SET reminded_at = ? WHERE id = ?').run(now, e.id);
+          const at = new Date(e.exam_at).toLocaleTimeString('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit' });
+          messages.push({
+            title: `Exam tomorrow: ${e.name}`,
+            message: `${e.name} is tomorrow at ${at}${e.location ? `, ${e.location}` : ''}. Good luck!`,
+            tags: ['warning'],
+            link: PUBLIC_URL ? `${PUBLIC_URL}/#/exams` : null,
+          });
+        }
+      }
+      let error = null;
+      for (const m of messages) {
+        try { await sendReminder(u.id, m); }
+        catch (e) { error = e.message; }
+      }
+      db.prepare('UPDATE users SET reminder_error = ? WHERE id = ?').run(error, u.id);
+    }
+  } catch (e) {
+    console.error('Reminders failed:', e);
+  } finally {
+    checkingReminders = false;
+  }
+}
+setInterval(checkReminders, REMINDER_CHECK_MS).unref();
+
+// { url?, service?, time?, examReminders? }: url '' removes the address, time '' turns the
+// daily message off. Times are in the browser's time zone, saved with them.
+app.put('/api/settings/reminders', requireAuth, (req, res) => {
+  const userId = req.session.userId;
+  const { url, service, time, examReminders } = req.body ?? {};
+  const updates = {};
+  if (url !== undefined) {
+    if (url === '' || url === null) updates.reminder_url_enc = null;
+    else {
+      const raw = textField(url, 'The address', { max: 2000 });
+      let parsed;
+      try { parsed = webhooks.parseWebhookUrl(raw); } catch (e) { fail(400, e.message); }
+      const host = parsed.hostname.replace(/^\[|\]$/g, '');
+      if (!ALLOW_PRIVATE_WEBHOOKS && (host === 'localhost' || (net.isIP(host) && webhooks.isPrivateAddress(host)))) {
+        fail(400, 'That address is on a private network. Set ALLOW_PRIVATE_WEBHOOKS=true on the server to allow it.');
+      }
+      updates.reminder_url_enc = encryptSecret(parsed.href);
+      updates.reminder_error = null;
+    }
+  }
+  if (service !== undefined) {
+    if (!webhooks.SERVICES.includes(service)) fail(400, 'Choose ntfy, Discord or Slack');
+    updates.reminder_service = service;
+  }
+  if (time !== undefined) {
+    if (time !== '' && !(typeof time === 'string' && TIME_OF_DAY.test(time))) fail(400, 'The time must look like 08:30');
+    updates.reminder_time = time;
+    updates.reminder_tz = req.tz;
+    // A time that has already passed today starts tomorrow, rather than sending at once.
+    const local = localNow(Date.now(), req.tz);
+    updates.reminder_last_day = time && local.time >= time ? local.date : null;
+  }
+  if (examReminders !== undefined) {
+    if (typeof examReminders !== 'boolean') fail(400, 'Say whether to remind you before exams');
+    updates.reminder_exams = examReminders ? 1 : 0;
+  }
+  if (!Object.keys(updates).length) fail(400, 'Nothing to change');
+  db.prepare(`UPDATE users SET ${Object.keys(updates).map(k => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({ ...updates, id: userId });
+  res.json(reminderSettings(userId));
+});
+
+// Sends a test message straight away.
+app.post('/api/settings/reminders/test', requireAuth, generateLimiter, async (req, res) => {
+  if (!reminderSettings(req.session.userId).hasUrl) fail(400, 'Save an address first');
+  try {
+    await sendReminder(req.session.userId, { title: 'GetFlashed reminders work', message: 'This is a test. Your daily reminder will look like this.', tags: ['white_check_mark'] });
+  } catch (e) {
+    if (e instanceof webhooks.WebhookError) fail(502, e.message);
+    throw e;
+  }
+  db.prepare('UPDATE users SET reminder_error = NULL WHERE id = ?').run(req.session.userId);
+  res.json({ ok: true });
 });
 
 // ── AI flashcard generation ───────────────────────────────────────────────────

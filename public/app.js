@@ -939,6 +939,24 @@ const A = {
       return true;
     } catch (e) { toast(e.message, { type: 'error' }); return false; }
   },
+  // fields: any of { url, service, time, examReminders }. Returns whether it saved.
+  async saveReminders(fields) {
+    try {
+      const reminders = await api.put('/api/settings/reminders', fields);
+      state.settings = { ...state.settings, reminders };
+      if (state.modal?.rem) Object.assign(state.modal.rem, { service: reminders.service, time: reminders.time || state.modal.rem.time });
+      render();
+      toast(!reminders.hasUrl ? 'Reminders are off.' : reminders.time ? `Reminders set for ${reminders.time} every day.` : 'Reminder address saved.', { type: 'success' });
+      return true;
+    } catch (e) { toast(e.message, { type: 'error' }); return false; }
+  },
+  async testReminder() {
+    try {
+      await api.post('/api/settings/reminders/test');
+      toast('Test message sent. Check that it arrived.', { type: 'success' });
+    } catch (e) { toast(`The test didn’t go through: ${e.message}`, { type: 'error', duration: 9000 }); }
+    try { state.settings = await api.get('/api/settings'); render(); } catch {}
+  },
   async removeApiKey() {
     if (!(await ui.confirm({ title: 'Remove your API key?', message: 'You can add one again any time.', confirmLabel: 'Remove', danger: true }))) return;
     try {
@@ -2737,9 +2755,12 @@ function viewExams() {
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
       perDay ? h('div', { cls: 'exam-card-pace' }, paceText({ perDay, examAt: exam.examAt }) + (paced.length > 1 ? `, across ${plural(paced.length, 'deck')}` : '')) : null,
-      prepOpen(exam) && studying.some(d => d.cardCount > 0) ? h('div', {},
-        h('button', { cls: 'btn btn-ghost btn-sm', title: 'The cards you’re least likely to remember on the day, weakest first. Doesn’t change your schedule.',
-          onclick: () => A.examPrep(exam.id) }, h('span', { html: I.play }), 'Exam prep')) : null,
+      c.past ? null : h('div', { cls: 'exam-card-buttons' },
+        prepOpen(exam) && studying.some(d => d.cardCount > 0)
+          ? h('button', { cls: 'btn btn-ghost btn-sm', title: 'The cards you’re least likely to remember on the day, weakest first. Doesn’t change your schedule.',
+            onclick: () => A.examPrep(exam.id) }, h('span', { html: I.play }), 'Exam prep') : null,
+        h('a', { cls: 'btn btn-ghost btn-sm', href: `/api/exams/${exam.id}/calendar.ics`, download: '', title: 'Download it for your calendar app, with an alert the day before' },
+          h('span', { html: I.calendar }), 'Add to calendar')),
     );
     const countdownEl = h('div', { cls: 'exam-countdown', ...countdownAttrs(exam) },
       h('div', { cls: 'countdown-main' }, c.main),
@@ -3411,6 +3432,55 @@ function viewModal() {
       s.hasKey ? h('button', { cls: 'btn btn-danger', onclick: () => A.removeApiKey() }, 'Remove key') : null,
       h('button', { cls: 'btn btn-primary', onclick: saveKey }, 'Save key'),
     ));
+
+    // Reminders. What's typed is kept on the dialog (not its draft), so it survives
+    // re-renders without making the dialog ask before closing.
+    const r = s.reminders || { hasUrl: false, service: 'ntfy', time: '', examReminders: true };
+    modal.rem ??= { service: r.service, url: '', time: r.time || '08:00', exams: r.examReminders };
+    const rem = modal.rem;
+    const serviceRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Send reminders with' });
+    for (const [k, label] of [['ntfy', 'ntfy'], ['discord', 'Discord'], ['slack', 'Slack']]) {
+      serviceRow.appendChild(h('button', { cls: `bulk-sep-option${rem.service === k ? ' active' : ''}`, role: 'radio', 'aria-checked': String(rem.service === k),
+        onclick: () => { rem.service = k; render(); } }, label));
+    }
+    const placeholders = { ntfy: 'https://ntfy.sh/a-long-secret-topic-name', discord: 'https://discord.com/api/webhooks/…', slack: 'https://hooks.slack.com/services/…' };
+    const urlIn = h('input', { cls: 'form-input', type: 'url', autocomplete: 'off', placeholder: placeholders[rem.service], value: rem.url, 'data-key': 'settings-rem-url' });
+    urlIn.addEventListener('input', () => { rem.url = urlIn.value; });
+    const timeIn = h('input', { cls: 'form-input', type: 'time', value: rem.time, style: 'max-width: 130px;', 'data-key': 'settings-rem-time' });
+    timeIn.addEventListener('input', () => { rem.time = timeIn.value; });
+    const examsIn = h('input', { type: 'checkbox', cls: 'card-check', 'data-key': 'settings-rem-exams' });
+    examsIn.checked = rem.exams;
+    examsIn.addEventListener('change', () => { rem.exams = examsIn.checked; });
+    const saveReminders = async () => {
+      if (!r.hasUrl && !rem.url.trim()) { urlIn.focus(); return; }
+      if (!rem.time) { timeIn.focus(); return; }
+      const ok = await A.saveReminders({ service: rem.service, time: rem.time, examReminders: rem.exams, ...(rem.url.trim() ? { url: rem.url.trim() } : {}) });
+      if (ok) rem.url = '';
+    };
+    const helpText = {
+      ntfy: ['Install the ', h('a', { href: 'https://ntfy.sh', target: '_blank', rel: 'noopener noreferrer' }, 'ntfy'),
+        ' app, subscribe to a topic with a long, hard-to-guess name, and paste its address here.',
+        r.allowPrivate ? ' Your own ntfy server on this network works too.' : ' For your own ntfy server on your network, set ALLOW_PRIVATE_WEBHOOKS=true on the server.'],
+      discord: 'In a Discord channel: Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL.',
+      slack: 'Create a Slack app with an Incoming Webhook for a channel, and paste its URL.',
+    };
+    box.appendChild(h('h3', { cls: 'settings-section-label' }, 'Reminders'));
+    box.appendChild(h('p', { cls: 'form-hint', style: 'margin: -4px 0 12px;' },
+      'A message each day with what’s due and any exams coming up, and one the day before each exam.'));
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Send with'), serviceRow));
+    box.appendChild(field(r.hasUrl ? 'Replace the address' : 'Address', urlIn, helpText[rem.service]));
+    box.appendChild(h('div', { cls: 'form-group inline-field' },
+      h('label', { cls: 'form-label', for: timeIn.id = timeIn.id || `f${++fieldSeq}`, style: 'margin: 0;' }, 'Every day at'), timeIn,
+      h('label', { cls: 'check-row' }, examsIn, h('span', {}, 'and the day before each exam'))));
+    box.appendChild(h('div', { cls: `reminder-status${r.lastError ? ' failed' : ''}`, role: 'status' },
+      r.hasUrl
+        ? `Sending to ${r.where}${r.time ? ` every day at ${r.time}${r.timeZone && r.timeZone !== TZ ? ` (${r.timeZone} time)` : ''}` : ', but no daily time is set'}.`
+        : 'Not set up yet.',
+      r.lastError ? ` The last message failed: ${r.lastError}` : ''));
+    box.appendChild(h('div', { cls: 'settings-row-actions' },
+      r.hasUrl ? h('button', { cls: 'btn btn-danger', onclick: () => A.saveReminders({ url: '', time: '' }) }, 'Turn off') : null,
+      r.hasUrl ? h('button', { cls: 'btn btn-ghost', onclick: () => A.testReminder() }, 'Send a test') : null,
+      h('button', { cls: 'btn btn-primary', onclick: saveReminders }, 'Save reminders')));
 
     // Account
     const currentIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Current password', placeholder: 'Current password' });

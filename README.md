@@ -52,6 +52,17 @@ What you write is a *note*; the cards made from it are what you study, each with
 
 *Generate with AI* on a deck page turns notes, a topic, or a PDF, Word or text file into cards you review before adding. For a PDF you can pick a page range (one chapter, say). Generated cards that look like ones already in the deck (or each other) are marked and left unticked.
 
+## Reminders
+
+Settings → *Reminders* sends a message every day at a time you choose (what's due, new cards, and exams in the next two weeks), and one the day before each exam. It works with:
+
+- **[ntfy](https://ntfy.sh)** (recommended): install the app, subscribe to a topic with a long, hard-to-guess name, and paste its address (e.g. `https://ntfy.sh/your-topic`). A self-hosted ntfy works too; if it's on your own network, set `ALLOW_PRIVATE_WEBHOOKS=true`.
+- **Discord** (a channel webhook URL) or **Slack** (an incoming webhook URL).
+
+*Send a test* checks it straight away. The address is stored encrypted with `DATA_KEY`. The server only sends to http(s) addresses, doesn't follow redirects, gives up after 10 seconds, and refuses addresses on private networks unless you allow them. Set `PUBLIC_URL` and messages link back to the app. Days are counted in the time zone of the browser you saved the setting from.
+
+Each exam on the Exams page also has **Add to calendar**: an `.ics` file for any calendar app, with an alert the day before.
+
 ## Importing and backing up
 
 Menu → **Import…** (or Settings → *Import or restore…*) takes any of these:
@@ -99,6 +110,8 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `BACKUP_DIR` | `data/backups` | Where automatic and manual backups go. |
 | `BACKUP_KEEP` | `14` | Daily backups to keep. `0` turns automatic backups off. |
 | `MEDIA_QUOTA_MB` | `200` | Space each account's pictures may take up. |
+| `PUBLIC_URL` | *(unset)* | The address you reach the app at, e.g. `https://cards.example.com`. Reminders and calendar files link to it. |
+| `ALLOW_PRIVATE_WEBHOOKS` | *(unset)* | `true` lets reminders go to addresses on private networks, such as an ntfy server on your homelab. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI". |
 | `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
 

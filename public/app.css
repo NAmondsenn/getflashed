@@ -910,3 +910,8 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .pdf-range .form-input { width: 70px; padding: 5px 8px; }
 @media (max-width: 560px) { .quiz-options { grid-template-columns: 1fr; } }
 @media (hover: none) { .quiz-key { display: none; } }
+
+/* ── Reminders and calendar ───────────────────────────────────────────── */
+.reminder-status { font-size: 12.5px; color: var(--text-2); margin-top: 2px; }
+.reminder-status.failed { color: var(--red); }
+.exam-card-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
