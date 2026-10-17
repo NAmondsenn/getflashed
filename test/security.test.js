@@ -42,7 +42,8 @@ describe('hardened server', () => {
   test('serves the self-hosted browser libraries', async () => {
     for (const url of ['/vendor/marked/marked.umd.js', '/vendor/dompurify/purify.min.js', '/vendor/katex/katex.min.js',
       '/vendor/katex/contrib/auto-render.min.js', '/vendor/katex/katex.min.css', '/vendor/pdfjs/pdf.min.mjs',
-      '/vendor/pdfjs/pdf.worker.min.mjs', '/vendor/mammoth/mammoth.browser.min.js', '/app.js', '/app.css']) {
+      '/vendor/pdfjs/pdf.worker.min.mjs', '/vendor/mammoth/mammoth.browser.min.js', '/app.js', '/app.css',
+      '/icon.svg', '/favicon-32.png', '/apple-touch-icon.png', '/icon-512.png']) {
       const r = await fetch(srv.base + url);
       assert.equal(r.status, 200, url);
     }

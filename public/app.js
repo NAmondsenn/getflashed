@@ -563,7 +563,7 @@ const I = {
   chart:    `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="20"/><line x1="7" y1="16" x2="7" y2="11"/><line x1="12" y1="16" x2="12" y2="6"/><line x1="17" y1="16" x2="17" y2="9"/></svg>`,
   book:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
 };
-const LOGO_MARK = `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M4 6 Q 4 4, 6 4 L 18 4 Q 20 4, 20 6 L 20 18 Q 20 20, 18 20 L 6 20 Q 4 20, 4 18 Z" stroke="currentColor" stroke-width="1.4" fill="rgba(74,143,98,0.08)"/><path d="M8 9 L 15 9 M 8 12 L 16 12 M 8 15 L 13 15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.75"/><circle cx="6.5" cy="6.5" r="0.9" fill="#c8533a"/></svg>`;
+const LOGO_MARK = '<img src="/icon.svg" alt="" width="24" height="24">';   // the same picture as the browser tab
 
 // ── h() ────────────────────────────────────────────────────────────────────
 const h = (tag, attrs = {}, ...kids) => {
