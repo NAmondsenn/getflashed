@@ -48,6 +48,15 @@ What you write is a *note*; the cards made from it are what you study, each with
 - Bulk add treats any line containing a cloze as a cloze note; the other lines can be basic or basic + reverse.
 - **Pictures:** paste or drop an image into a card (or use *Image…* in the editor). PNG, JPEG, GIF and WebP up to 5 MB each, within a per-account quota (`MEDIA_QUOTA_MB`). They're stored in the database, so backups include them, and only you can see them. Images no card uses any more are deleted after a day.
 
+## Importing and backing up
+
+Menu → **Import…** (or Settings → *Import or restore…*) takes any of these:
+
+- **Anki** packages (`.apkg`, `.colpkg`), old and new formats (the new one needs Node 22.15+ for zstd). Decks named `A::B` become sub-decks, notes become basic, reverse or cloze cards with their tags, and pictures come across (sounds don't). Tick *Keep Anki's scheduling* to bring each card's due date, memory state and review history too; otherwise every card starts new. Anki's `\(…\)` and `\[…\]` maths renders as it does there.
+- **Spreadsheets** (`.csv`, `.tsv`, `.txt`): choose the separator (or let it detect comma, tab or semicolon), which columns are the front, back and tags, and whether the first row is headings, with a live preview. Rows with `{{c1::…}}` in the front become cloze cards.
+- **A deck exported from GetFlashed** (`.json`, from a deck page's *Export*).
+- **A full backup** (`.json`, from Settings → *Download a full backup*): one file with everything in your account (decks, cards and their schedules, history, exams, pictures and study settings). Restoring one asks for your password and **replaces** everything in the account; the server copies its database to `data/backups/pre-restore-…db` first.
+
 ## Decks inside decks
 
 A deck can sit inside another (*Sub-deck* on a deck page, or *Inside* when editing a deck). Studying or practising a deck includes everything inside it, and its counts add up its sub-decks. A sub-deck studies for its parent's exam unless it has its own. Deleting a deck deletes the decks inside it. The home page shows the tree.

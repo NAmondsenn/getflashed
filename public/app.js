@@ -498,14 +498,22 @@ async function showDeck(deckId) {
 }
 
 // ── Markdown + LaTeX rendering ─────────────────────────────────────────────
+// Maths: $$…$$ and \[…\] (display), $…$ and \(…\) (inline; the backslash forms are Anki's).
+// Markdown would eat the backslashes in it, so maths is set aside before Markdown runs and
+// put back, as plain text, before KaTeX finds it.
+const MATH = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?=\S)(?:\\\$|[^$\n])+?\$/g;
+const escapeHtml = s => s.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 function renderRich(target, text) {
   target.innerHTML = '';
   if (!text) return target;
   // Without the sanitizer, show plain text: never put unsanitized HTML in the page.
   if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined') { target.textContent = text; return target; }
+  const maths = [];
+  const masked = text.replace(MATH, m => `${maths.push(m) - 1}`);
   let html;
-  try { html = marked.parse(text, { breaks: true, gfm: true }); }
+  try { html = marked.parse(masked, { breaks: true, gfm: true }); }
   catch { target.textContent = text; return target; }
+  html = html.replace(/(\d+)/g, (_, i) => escapeHtml(maths[i] ?? ''));
   html = DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'] });
   const inner = document.createElement('div');
   inner.className = 'rich-text';
@@ -516,6 +524,8 @@ function renderRich(target, text) {
       renderMathInElement(inner, {
         delimiters: [
           { left: '$$', right: '$$', display: true },
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false },
           { left: '$',  right: '$',  display: false },
         ],
         throwOnError: false,
@@ -621,19 +631,218 @@ const parseImportFile = file => new Promise((res, rej) => {
   r.readAsText(file);
 });
 
-// One hidden file input, outside #app, so menus and buttons anywhere can open it.
-function importPicker() {
-  let input = document.getElementById('import-file');
-  if (!input) {
-    input = h('input', { type: 'file', id: 'import-file', accept: '.json,application/json', hidden: true });
-    input.addEventListener('change', async () => {
-      const file = input.files?.[0];
-      input.value = '';
-      if (file) await A.importDeck(file);
-    });
-    document.body.appendChild(input);
+// ── Importing ──────────────────────────────────────────────────────────────
+// One dialog for every kind of file: a deck exported from GetFlashed or a full backup
+// (.json), a spreadsheet (.csv, .tsv, .txt) or an Anki package (.apkg, .colpkg).
+const IMPORT_ACCEPT = '.json,.csv,.tsv,.txt,.apkg,.colpkg,application/json,text/csv,text/plain';
+function openImport() {
+  openModal({ type: 'import', step: 'pick', error: null }, {});
+}
+
+const deckNameFrom = filename => filename.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 100) || 'Imported deck';
+// Every deck as [id, "Parent › Child"], for "put it inside" pickers.
+const deckChoices = () => state.decks.map(d => [d.id, deckPath(d)]).sort((a, b) => a[1].localeCompare(b[1]));
+
+// Works out what a chosen file is and moves the dialog to the matching step.
+async function chooseImportFile(modal, file) {
+  const ext = (file.name.match(/\.[^.]+$/)?.[0] || '').toLowerCase();
+  Object.assign(modal, { file, error: null, dirty: true });
+  try {
+    if (ext === '.apkg' || ext === '.colpkg') {
+      modal.step = 'anki';
+      Object.assign(modal.draft, { keepScheduling: 'yes', parentId: '' });
+    } else if (['.csv', '.tsv', '.txt'].includes(ext) || file.type.startsWith('text/')) {
+      if (file.size > 8 * 1024 * 1024) throw new Error('Spreadsheets can be at most 8 MB.');
+      modal.text = await file.text();
+      modal.step = 'csv';
+      Object.assign(modal.draft, { sep: 'auto', template: 'basic', name: deckNameFrom(file.name), parentId: '', ...csvGuess(modal.text) });
+    } else if (ext === '.json' || file.type === 'application/json') {
+      const data = JSON.parse(await file.text());
+      if (data?.format === 'getflashed-backup') {
+        modal.backup = data;
+        modal.step = 'restore';
+        modal.draft.password = '';
+      } else {
+        state.modal = null;
+        render();
+        await A.importDeck(file);
+        return;
+      }
+    } else throw new Error('Choose a .json, .csv, .tsv, .txt, .apkg or .colpkg file.');
+  } catch (e) {
+    modal.error = e instanceof SyntaxError ? 'That file isn’t valid JSON.' : e.message;
+    modal.step = 'pick';
+    modal.dirty = false;
   }
-  return input;
+  if (state.modal === modal) render();
+}
+
+// Runs an import step: the dialog shows it's busy, then closes and everything is reloaded,
+// opening the imported deck (or home). On failure the dialog stays open with the error.
+async function runImport(modal, step) {
+  if (modal.busy) return;
+  Object.assign(modal, { busy: true, error: null });
+  render();
+  let deckId;
+  try { deckId = await step(); }
+  catch (e) {
+    modal.busy = false;
+    modal.error = e.message;
+    if (state.modal === modal) render();
+    return;
+  }
+  if (state.modal === modal) state.modal = null;
+  try {
+    const [decks, exams, settings] = await Promise.all([api.get('/api/decks'), api.get('/api/exams'), api.get('/api/settings')]);
+    Object.assign(state, { decks, exams, settings, activeDeck: null });
+  } catch {}
+  await refreshStats();
+  go(deckId ? paths.deck(deckId) : paths.home);
+}
+
+// Guesses from the first row whether it's headings, and which columns hold what.
+function csvGuess(text) {
+  let first = [];
+  try { first = Csv.parse(text).rows[0]?.cells ?? []; } catch {}
+  const at = re => first.findIndex(c => re.test(c.trim()));
+  const header = first.length > 1 && at(/^(front|back|question|answer|term|definition|word|meaning|text|extra|tags?)$/i) >= 0;
+  const front = header ? Math.max(0, at(/^(front|question|term|word|text)$/i)) : 0;
+  const backAt = header ? at(/^(back|answer|definition|meaning|extra)$/i) : -1;
+  const tags = header ? at(/^tags?$/i) : -1;
+  return { header: header ? 'yes' : 'no', front: String(front), back: String(backAt >= 0 ? backAt : front === 0 ? 1 : 0), tags: tags >= 0 ? String(tags) : '' };
+}
+
+// The spreadsheet as notes, with the dialog's choices applied. Rows whose front has a cloze
+// become cloze notes. Throws a Csv.CsvError for malformed text.
+function csvNotes(modal) {
+  const d = modal.draft;
+  const sep = { auto: 'auto', comma: ',', tab: '\t', semicolon: ';' }[d.sep] ?? 'auto';
+  const { separator, rows } = Csv.parse(modal.text, sep);
+  const data = d.header === 'yes' ? rows.slice(1) : rows;
+  const cell = (r, i) => i === '' ? '' : (r.cells[Number(i)] ?? '').trim();
+  const notes = data.map(r => {
+    const front = cell(r, d.front), back = cell(r, d.back);
+    return { front, back, template: Notes.clozeNumbers(front).length ? 'cloze' : d.template, tags: Notes.parseTags(cell(r, d.tags)) };
+  });
+  return {
+    separator, headings: d.header === 'yes' ? rows[0]?.cells ?? [] : [],
+    columns: Math.max(0, ...rows.map(r => r.cells.length)),
+    usable: notes.filter(n => !Notes.problem(n.template, n.front, n.back)), total: notes.length,
+  };
+}
+
+function buildImportModal(modal, box, title, close) {
+  const d = modal.draft;
+  const size = bytes => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  const fileLine = () => h('p', { cls: 'dialog-message' }, h('strong', {}, modal.file.name), ` · ${size(modal.file.size)}`);
+  const backBtn = h('button', { cls: 'btn btn-ghost', disabled: modal.busy, onclick: () => { Object.assign(modal, { step: 'pick', error: null, dirty: false }); render(); } }, 'Choose another file');
+  const parentPicker = () => {
+    const el = h('select', { cls: 'form-input' }, h('option', { value: '' }, 'Nothing (top-level decks)'), ...deckChoices().map(([id, label]) => h('option', { value: id }, label)));
+    return field('Put inside', bindDraft(modal, el, 'parentId'));
+  };
+  const checkbox = (key, label) => {
+    const el = h('input', { type: 'checkbox', cls: 'card-check', 'data-key': `modal-${key}` });
+    el.checked = d[key] === 'yes';
+    el.addEventListener('change', () => { d[key] = el.checked ? 'yes' : 'no'; render(); });
+    return h('label', { cls: 'check-row' }, el, h('span', {}, label));
+  };
+  if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error));
+
+  if (modal.step === 'pick') {
+    const input = h('input', { type: 'file', hidden: true, accept: IMPORT_ACCEPT });
+    input.addEventListener('change', () => { const file = input.files?.[0]; input.value = ''; if (file) chooseImportFile(modal, file); });
+    const drop = h('button', { cls: 'drop-zone drop-zone-tall', type: 'button', onclick: () => input.click() },
+      h('span', { html: I.upload }), h('span', {}, 'Choose a file, or drop it here'));
+    drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('dragging'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('dragging'));
+    drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('dragging'); const file = e.dataTransfer.files?.[0]; if (file) chooseImportFile(modal, file); });
+    box.prepend(title('Import'));
+    box.appendChild(drop);
+    box.appendChild(input);
+    box.appendChild(h('ul', { cls: 'import-kinds' },
+      h('li', {}, h('strong', {}, 'Anki'), ' (.apkg, .colpkg): decks, sub-decks, pictures and, if you like, your scheduling and history.'),
+      h('li', {}, h('strong', {}, 'Spreadsheet'), ' (.csv, .tsv, .txt): pick which columns are the front, back and tags, with a preview.'),
+      h('li', {}, h('strong', {}, 'GetFlashed'), ' (.json): a deck you exported, or a full backup of an account.'),
+    ));
+    box.appendChild(h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Cancel')));
+
+  } else if (modal.step === 'anki') {
+    box.prepend(title('Import from Anki'));
+    box.appendChild(fileLine());
+    box.appendChild(h('div', { cls: 'form-group' },
+      checkbox('keepScheduling', 'Keep Anki’s scheduling and review history'),
+      h('div', { cls: 'form-hint' }, 'Recommended if you’ve been studying these cards in Anki. Otherwise every card starts as new.')));
+    box.appendChild(parentPicker());
+    box.appendChild(h('p', { cls: 'form-hint' }, 'Decks named “A::B” become sub-decks. Pictures come across; sounds don’t. A big collection can take a minute.'));
+    modal.submit = () => A.importAnki(modal);
+    box.appendChild(h('div', { cls: 'form-actions' }, backBtn,
+      h('button', { cls: 'btn btn-primary', disabled: modal.busy, onclick: modal.submit }, modal.busy ? 'Importing…' : 'Import')));
+
+  } else if (modal.step === 'csv') {
+    box.prepend(title('Import a spreadsheet'));
+    box.appendChild(fileLine());
+    let result = null;
+    try { result = csvNotes(modal); } catch (e) { box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, e.message)); }
+    const columnOptions = (withNone) => [
+      ...(withNone ? [h('option', { value: '' }, 'None')] : []),
+      ...Array.from({ length: result?.columns ?? 2 }, (_, i) => h('option', { value: String(i) },
+        result?.headings[i]?.trim().slice(0, 40) || `Column ${i + 1}`)),
+    ];
+    const pick = (key, label, withNone = false) => {
+      const el = bindDraft(modal, h('select', { cls: 'form-input' }, ...columnOptions(withNone)), key);
+      el.addEventListener('change', () => render());
+      return field(label, el);
+    };
+    const sepEl = bindDraft(modal, h('select', { cls: 'form-input' },
+      h('option', { value: 'auto' }, `Detect${result ? ` (${{ ',': 'comma', '\t': 'tab', ';': 'semicolon' }[result.separator]})` : ''}`),
+      h('option', { value: 'comma' }, 'Comma'), h('option', { value: 'tab' }, 'Tab'), h('option', { value: 'semicolon' }, 'Semicolon')), 'sep');
+    sepEl.addEventListener('change', () => render());
+    box.appendChild(h('div', { cls: 'import-grid' },
+      field('Separator', sepEl), pick('front', 'Front'), pick('back', 'Back'), pick('tags', 'Tags', true)));
+    box.appendChild(h('div', { cls: 'form-group' }, checkbox('header', 'The first row is headings, not a card')));
+    const typeRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Card type' });
+    for (const [k, label] of [['basic', 'Basic'], ['reverse', 'Basic + reverse']]) {
+      typeRow.appendChild(h('button', { cls: `bulk-sep-option${d.template === k ? ' active' : ''}`, role: 'radio', 'aria-checked': String(d.template === k),
+        onclick: () => { d.template = k; render(); } }, label));
+    }
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Card type'), typeRow,
+      h('div', { cls: 'form-hint' }, 'Rows with a cloze like {{c1::answer}} in the front become cloze cards.')));
+    if (result) {
+      const skipped = result.total - result.usable.length;
+      box.appendChild(h('div', { cls: 'bulk-info' }, h('span', {}, h('strong', {}, String(result.usable.length)), ` ${result.usable.length === 1 ? 'card' : 'cards'} ready`,
+        skipped ? ` · ${plural(skipped, 'row')} skipped (an empty front or back)` : '')));
+      const preview = h('div', { cls: 'bulk-preview' });
+      if (!result.usable.length) preview.appendChild(h('div', { cls: 'bulk-preview-empty' }, 'No cards yet: check the columns.'));
+      for (const n of result.usable.slice(0, 8)) {
+        preview.appendChild(h('div', { cls: 'bulk-preview-row bulk-preview-3' },
+          h('span', {}, noteText(n.front)), h('span', {}, n.template === 'cloze' ? 'Cloze' : n.back), h('span', {}, n.tags.map(t => '#' + t).join(' '))));
+      }
+      box.appendChild(preview);
+    }
+    box.appendChild(field('New deck’s name', bindDraft(modal, h('input', { cls: 'form-input', type: 'text', maxlength: '100' }), 'name')));
+    box.appendChild(parentPicker());
+    modal.submit = () => A.importCsv(modal);
+    box.appendChild(h('div', { cls: 'form-actions' }, backBtn,
+      h('button', { cls: 'btn btn-primary', disabled: !result?.usable.length || modal.busy, onclick: modal.submit },
+        modal.busy ? 'Importing…' : `Import ${result?.usable.length ? plural(result.usable.length, 'card') : ''}`)));
+
+  } else if (modal.step === 'restore') {
+    const b = modal.backup;
+    const count = key => Array.isArray(b[key]) ? b[key].length : 0;
+    box.prepend(title('Restore a full backup'));
+    box.appendChild(fileLine());
+    box.appendChild(h('p', { cls: 'dialog-message' }, `Made ${b.exportedAt ? new Date(b.exportedAt).toLocaleString() : 'at an unknown time'}: `,
+      [plural(count('decks'), 'deck'), plural(count('cards'), 'card'), plural(count('reviews'), 'answer'), plural(count('exams'), 'exam'), plural(count('media'), 'picture')].join(', '), '.'));
+    box.appendChild(h('div', { cls: 'warning-box', role: 'note' },
+      'This replaces everything in your account (decks, cards, history, exams, pictures and study settings) with the backup. ',
+      'The server saves a copy of its database first.'));
+    const pw = bindDraft(modal, h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password' }), 'password');
+    pw.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); A.restoreBackup(modal); } });
+    box.appendChild(field('Your password', pw, 'To confirm it’s you.'));
+    modal.submit = () => A.restoreBackup(modal);
+    box.appendChild(h('div', { cls: 'form-actions' }, backBtn,
+      h('button', { cls: 'btn btn-danger', disabled: modal.busy, onclick: modal.submit }, modal.busy ? 'Restoring…' : 'Replace everything')));
+  }
 }
 
 const SAMPLE_DECK = {
@@ -1018,6 +1227,40 @@ const A = {
     } catch (e) {
       toast(e.message === 'Invalid file' ? 'Could not import. Check the file is a deck exported from GetFlashed.' : e.message, { type: 'error' });
     }
+  },
+  // The steps of the Import dialog. Each keeps the dialog open, showing the error, if it fails.
+  async importAnki(modal) {
+    const d = modal.draft;
+    const query = new URLSearchParams({ keepScheduling: d.keepScheduling === 'yes' ? '1' : '0', ...(d.parentId ? { parentId: d.parentId } : {}) });
+    await runImport(modal, async () => {
+      const r = await fetch(`/api/import/anki?${query}`, { method: 'POST', credentials: 'same-origin', body: modal.file,
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Timezone': TZ } });
+      const s = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(s?.error || (r.status === 413 ? 'That file is too large (at most 300 MB).' : `Import failed (${r.status})`));
+      const skipped = s.skippedNotes ? ` ${plural(s.skippedNotes, 'note')} couldn’t be imported (an empty side, or too long).` : '';
+      const pictures = s.images ? `, ${plural(s.images, 'picture')}` : '';
+      toast(`Imported ${plural(s.cards, 'card')} in ${plural(s.decks, 'deck')}${pictures}${s.reviews ? ` and ${plural(s.reviews, 'past answer')}` : ''}.${skipped}`,
+        { type: 'success', duration: 9000 });
+      return s.rootDeckIds.length === 1 ? s.rootDeckIds[0] : d.parentId || null;
+    });
+  },
+  async importCsv(modal) {
+    const d = modal.draft;
+    await runImport(modal, async () => {
+      const { usable } = csvNotes(modal);
+      const name = d.name.trim() || deckNameFrom(modal.file.name);
+      const r = await api.post('/api/decks/import', { name, parentId: d.parentId || null, cards: usable });
+      toast(`Imported “${r.deck.name}” with ${plural(r.created, 'card')}.`, { type: 'success' });
+      return r.deck.id;
+    });
+  },
+  async restoreBackup(modal) {
+    if (!modal.draft.password) { document.querySelector('[data-key="modal-password"]')?.focus(); return; }
+    await runImport(modal, async () => {
+      const r = await api.post('/api/account/restore', { password: modal.draft.password, backup: modal.backup });
+      toast(`Restored ${plural(r.decks, 'deck')}, ${plural(r.cards, 'card')} and ${plural(r.reviews, 'answer')}.`, { type: 'success', duration: 8000 });
+      return null;
+    });
   },
   async createSampleDeck() {
     try {
@@ -1555,7 +1798,7 @@ function buildMenu() {
       'aria-expanded': String(state.menuOpen), 'data-key': 'btn-menu', onclick: toggle }, h('span', { html: I.more })),
     state.menuOpen ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More options', onkeydown: menuKeys },
       h('div', { cls: 'menu-user' }, `Signed in as ${state.user?.username ?? ''}`),
-      item(I.upload,   'Import a deck…',     () => { render(); importPicker().click(); }),
+      item(I.upload,   'Import…',            () => openImport()),
       item(I.settings, 'Settings',           () => A.openSettings()),
       item(I.keyboard, 'Keyboard shortcuts', () => { state.overlay = 'shortcuts'; render(); }),
       item(I.logout,   'Sign out',           () => A.logout()),
@@ -1698,8 +1941,8 @@ function viewHome() {
           h('span', { html: I.plus }), 'Create a deck'),
         h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => A.createSampleDeck() },
           h('span', { html: I.book }), 'Try a sample deck'),
-        h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => importPicker().click() },
-          h('span', { html: I.upload }), 'Import a deck file'),
+        h('button', { cls: 'btn btn-ghost btn-lg', onclick: () => openImport() },
+          h('span', { html: I.upload }), 'Import (Anki, spreadsheet…)'),
       ),
     ));
     wrap.appendChild(main);
@@ -2629,7 +2872,7 @@ function viewModal() {
     onkeydown: e => trapTab(e, box),
   });
   const titleId = `modal-title-${modal.type}`;
-  const box = h('div', { cls: ['bulk', 'generate', 'settings', 'card'].includes(modal.type) ? 'modal modal-wide' : 'modal',
+  const box = h('div', { cls: ['bulk', 'generate', 'settings', 'card', 'import'].includes(modal.type) ? 'modal modal-wide' : 'modal',
     role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId });
   const title = text => h('h2', { id: titleId }, text);
   const d = modal.draft;
@@ -2901,6 +3144,14 @@ function viewModal() {
       h('div', { cls: 'stacked-fields' }, currentIn, newIn),
       h('div', { cls: 'settings-row-actions' }, h('button', { cls: 'btn btn-ghost', onclick: changePw }, 'Change password')),
     ));
+    box.appendChild(h('div', { cls: 'form-group' },
+      h('div', { cls: 'form-label' }, 'Your data'),
+      h('p', { cls: 'form-hint', style: 'margin: 0 0 8px;' },
+        'A full backup is one file with everything in your account: decks, cards and their schedules, your history, exams, pictures and these settings. Restoring one replaces what’s here.'),
+      h('div', { cls: 'inline-field' },
+        h('a', { cls: 'btn btn-ghost', href: '/api/account/export', download: '' }, h('span', { html: I.download }), 'Download a full backup'),
+        h('button', { cls: 'btn btn-ghost', onclick: () => openImport() }, h('span', { html: I.upload }), 'Import or restore…')),
+    ));
     box.appendChild(h('div', { cls: 'settings-row-actions spread' },
       h('button', { cls: 'btn btn-ghost', onclick: () => A.signOutOthers() }, 'Sign out other devices'),
       h('button', { cls: 'btn btn-danger', onclick: () => A.deleteAccount() }, 'Delete account…'),
@@ -2921,6 +3172,9 @@ function viewModal() {
       h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close'),
       modal.deckId ? h('button', { cls: 'btn btn-primary', onclick: () => A.practice(modal.deckId) }, 'Practise anyway') : null,
     ));
+
+  } else if (modal.type === 'import') {
+    buildImportModal(modal, box, title, close);
 
   } else if (modal.type === 'generate') {
     buildGenerateModal(modal, box, title, close);

@@ -11,6 +11,7 @@ const Scheduler = require('./public/scheduler.js');
 const Notes = require('./public/notes.js');
 const { hashPassword, verifyPassword, needsRehash, passwordProblem, DUMMY_HASH } = require('./lib/passwords.js');
 const { MIN_REVIEWS: MIN_OPTIMIZE_REVIEWS } = require('./lib/fsrs-optimizer.js');
+const { readPackage, AnkiError } = require('./lib/anki.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
@@ -441,6 +442,8 @@ app.get('/vendor/mammoth/mammoth.browser.min.js', (req, res) =>
 app.use('/api/decks/import',         express.json({ limit: '8mb' }));
 app.use('/api/decks/:id/generate',   express.json({ limit: '1mb' }));
 app.use('/api/decks/:id/cards/bulk', express.json({ limit: '2mb' }));
+// A full backup carries every image (as base64, a third larger), so it may be big.
+app.use('/api/account/restore',      express.json({ limit: `${Math.ceil(MEDIA_QUOTA_MB * 1.4) + 100}mb` }));
 app.use(express.json({ limit: '100kb' }));
 
 const SESSION_COOKIE = 'gf.sid';
@@ -929,6 +932,200 @@ app.delete('/api/account', requireAuth, passwordLimiter, async (req, res) => {
   res.json({ ok: true });
 });
 
+// ── Full backup of an account ─────────────────────────────────────────────────
+// Everything in an account as one JSON file: settings, exams, decks, cards with their
+// schedules, the answer history and the images (not the password or the AI key).
+// Restoring one replaces everything in the account; every record gets a new id.
+const BACKUP_FORMAT = 'getflashed-backup';
+
+function exportAccount(userId) {
+  const u = db.prepare('SELECT new_per_day, desired_retention, fsrs_params, fsrs_optimized_at FROM users WHERE id = ?').get(userId);
+  const { params } = schedulingPrefs(userId);
+  return {
+    format: BACKUP_FORMAT, version: 1, exportedAt: Date.now(),
+    settings: { newPerDay: u.new_per_day, desiredRetention: u.desired_retention, fsrsParams: params, fsrsOptimizedAt: u.fsrs_optimized_at },
+    exams: db.prepare('SELECT * FROM exams WHERE user_id = ? ORDER BY created_at').all(userId).map(mapExam),
+    decks: db.prepare('SELECT * FROM decks WHERE user_id = ? ORDER BY created_at').all(userId).map(d => ({
+      id: d.id, parentId: d.parent_id, name: d.name, description: d.description, examId: d.exam_id, createdAt: d.created_at, lastStudied: d.last_studied,
+    })),
+    cards: db.prepare('SELECT c.* FROM cards c JOIN decks d ON d.id = c.deck_id WHERE d.user_id = ? ORDER BY c.created_at, c.rowid').all(userId).map(mapCard),
+    reviews: db.prepare('SELECT * FROM reviews WHERE user_id = ? ORDER BY ts, id').all(userId).map(r => ({
+      cardId: r.card_id, rating: r.rating, kind: r.kind, prevInterval: r.prev_interval, newInterval: r.new_interval, ts: r.ts, durationMs: r.duration_ms,
+    })),
+    media: db.prepare('SELECT * FROM media WHERE user_id = ? ORDER BY created_at').all(userId).map(m => ({
+      id: m.id, mime: m.mime, createdAt: m.created_at, data: m.data.toString('base64'),
+    })),
+  };
+}
+
+// Checks a backup thoroughly, then replaces the account's contents with it in one
+// transaction. Returns how much was restored.
+function restoreAccount(userId, data) {
+  const bad = message => fail(400, `That backup can’t be restored: ${message}.`);
+  if (!data || typeof data !== 'object' || data.format !== BACKUP_FORMAT) bad('it isn’t a GetFlashed backup');
+  if (data.version !== 1) bad('it was made by a different version of GetFlashed');
+  // A list of records; every entry must be an object.
+  const list = (key, max) => {
+    const v = data[key] ?? [];
+    if (!Array.isArray(v) || v.length > max || !v.every(x => x && typeof x === 'object' && !Array.isArray(x))) bad(`its ${key} are invalid`);
+    return v;
+  };
+  const text = (v, max, what, required = false) => {
+    if (v == null || v === '') { if (required) bad(`${what} is missing`); return ''; }
+    if (typeof v !== 'string' || v.length > max) bad(`${what} is invalid`);
+    return v;
+  };
+  const num = (v, what, { min = -Infinity, max = Infinity, int = false, nullable = false } = {}) => {
+    if (v == null && nullable) return null;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max || (int && !Number.isInteger(v))) bad(`${what} is invalid`);
+    return v;
+  };
+  const oldId = (v, what) => (typeof v === 'string' && v && v.length <= 64 ? v : bad(`${what} has an invalid id`));
+  const remap = (map, value, what) => { const key = oldId(value, what); if (map.has(key)) bad(`${what} appears twice`); map.set(key, uid()); return map.get(key); };
+
+  const s = data.settings ?? {};
+  const { minRetention, maxRetention } = Scheduler.CONFIG;
+  const settings = {
+    newPerDay: num(s.newPerDay ?? 20, 'the new-cards-per-day setting', { min: 0, max: LIMITS.newPerDay, int: true }),
+    retention: num(s.desiredRetention ?? Scheduler.CONFIG.defaultRetention, 'the target recall', { min: minRetention, max: maxRetention }),
+    params: s.fsrsParams == null ? null
+      : Array.isArray(s.fsrsParams) && s.fsrsParams.length === Scheduler.DEFAULT_PARAMS.length && s.fsrsParams.every(Number.isFinite)
+        ? JSON.stringify(s.fsrsParams) : bad('its scheduling parameters are invalid'),
+    optimizedAt: num(s.fsrsOptimizedAt, 'the optimisation date', { min: 0, nullable: true }),
+  };
+
+  const examIds = new Map(), deckIds = new Map(), cardIds = new Map(), noteIds = new Map(), mediaIds = new Map();
+  const exams = list('exams', 10000).map((e, i) => ({
+    id: remap(examIds, e.id, `exam ${i + 1}`),
+    name: text(e.name, LIMITS.examName, `exam ${i + 1}’s name`, true),
+    location: text(e.location, LIMITS.examLocation, `exam ${i + 1}’s location`),
+    notes: text(e.notes, LIMITS.examNotes, `exam ${i + 1}’s notes`),
+    examAt: num(e.examAt, `exam ${i + 1}’s date`, { min: 0 }),
+    durationMin: num(e.durationMin, `exam ${i + 1}’s duration`, { min: 0, max: 24 * 60, int: true, nullable: true }),
+    createdAt: num(e.createdAt ?? 0, `exam ${i + 1}`, { min: 0 }),
+  }));
+  const rawDecks = list('decks', 20000);
+  rawDecks.forEach((d, i) => remap(deckIds, d.id, `deck ${i + 1}`));
+  const decks = rawDecks.map((d, i) => ({
+    id: deckIds.get(d.id),
+    parentId: d.parentId == null ? null : deckIds.get(d.parentId) ?? bad(`deck ${i + 1} is inside a deck that isn’t in the backup`),
+    name: text(d.name, LIMITS.deckName, `deck ${i + 1}’s name`, true),
+    description: text(d.description, LIMITS.deckDesc, `deck ${i + 1}’s description`),
+    examId: d.examId == null ? null : examIds.get(d.examId) ?? null,
+    createdAt: num(d.createdAt ?? 0, `deck ${i + 1}`, { min: 0 }),
+    lastStudied: num(d.lastStudied, `deck ${i + 1}`, { min: 0, nullable: true }),
+  }));
+  // A deck can't end up inside itself.
+  const parentOf = new Map(decks.map(d => [d.id, d.parentId]));
+  for (const d of decks) {
+    const seen = new Set([d.id]);
+    for (let p = d.parentId; p; p = parentOf.get(p)) {
+      if (seen.has(p)) bad('its decks are inside each other');
+      seen.add(p);
+    }
+  }
+
+  // Images are stored once per picture, so a repeated one takes the first one's id.
+  let imageBytes = 0;
+  const byHash = new Map();
+  const media = list('media', 50000).flatMap((m, i) => {
+    const bytes = Buffer.from(text(m.data, Math.ceil(LIMITS.imageBytes * 1.4), `image ${i + 1}`, true), 'base64');
+    const mime = imageType(bytes);
+    if (!mime || bytes.length > LIMITS.imageBytes) bad(`image ${i + 1} isn’t a PNG, JPEG, GIF or WebP picture of at most 5 MB`);
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const id = remap(mediaIds, m.id, `image ${i + 1}`);
+    if (byHash.has(sha256)) { mediaIds.set(m.id, byHash.get(sha256)); return []; }
+    byHash.set(sha256, id);
+    imageBytes += bytes.length;
+    return [{ id, mime, bytes, sha256, createdAt: num(m.createdAt ?? Date.now(), `image ${i + 1}`, { min: 0 }) }];
+  });
+  if (imageBytes > MEDIA_QUOTA_MB * 1024 * 1024) bad(`its images take more than the ${MEDIA_QUOTA_MB} MB each account may use`);
+  const relink = s => s.replace(/\/media\/([0-9a-f]{16})/g, (whole, id) => mediaIds.has(id) ? `/media/${mediaIds.get(id)}` : whole);
+
+  const STATES = ['new', 'learning', 'review', 'relearning'];
+  const noteOrds = new Set();
+  const cards = list('cards', 500000).map((c, i) => {
+    const what = `card ${i + 1}`;
+    const template = Notes.TEMPLATES.includes(c.template) ? c.template : bad(`${what} has an unknown type`);
+    const noteKey = oldId(c.noteId ?? c.id, what);
+    if (!noteIds.has(noteKey)) noteIds.set(noteKey, uid());
+    const ord = num(c.ord ?? 0, what, { min: 0, max: 1000, int: true });
+    if (noteOrds.has(`${noteKey}\x1f${ord}`)) bad(`${what} repeats another card of its note`);
+    noteOrds.add(`${noteKey}\x1f${ord}`);
+    if (!STATES.includes(c.state ?? 'new')) bad(`${what} has an unknown state`);
+    return {
+      id: remap(cardIds, c.id, what),
+      deckId: deckIds.get(c.deckId) ?? bad(`${what} is in a deck that isn’t in the backup`),
+      noteId: noteIds.get(noteKey), template, ord,
+      front: relink(text(c.front, LIMITS.cardSide, `${what}’s front`)),
+      back: relink(text(c.back, LIMITS.cardSide, `${what}’s back`)),
+      tags: Notes.tagString(Notes.parseTags(Array.isArray(c.tags) ? c.tags.filter(t => typeof t === 'string') : [])),
+      suspended: c.suspended ? 1 : 0,
+      buriedUntil: num(c.buriedUntil ?? 0, what, { min: 0 }) ?? 0,
+      createdAt: num(c.createdAt ?? 0, what, { min: 0 }),
+      state: c.state ?? 'new',
+      step: num(c.step ?? 0, what, { min: 0, max: 100, int: true }),
+      ease: num(c.ease ?? 2.5, what, { min: 0, max: 100 }),
+      interval: num(c.interval ?? 0, what, { min: 0, max: Scheduler.CONFIG.maxInterval * 2, int: true }),
+      due: num(c.due ?? 0, what, { min: 0 }),
+      reviews: num(c.reviews ?? 0, what, { min: 0, int: true }),
+      lapses: num(c.lapses ?? 0, what, { min: 0, int: true }),
+      lastReview: num(c.lastReview, what, { min: 0, nullable: true }),
+      stability: num(c.stability, what, { min: 0, nullable: true }),
+      difficulty: num(c.difficulty, what, { min: 0, max: 10, nullable: true }),
+    };
+  });
+  const KINDS = ['new', 'learning', 'review', 'relearning', 'practice'];
+  const reviews = list('reviews', 5000000).map((r, i) => ({
+    cardId: r.cardId == null ? null : cardIds.get(r.cardId) ?? null,   // the card may have been deleted since
+    rating: num(r.rating, `answer ${i + 1}`, { min: 1, max: 4, int: true }),
+    kind: KINDS.includes(r.kind) ? r.kind : bad(`answer ${i + 1} has an unknown kind`),
+    prevInterval: num(r.prevInterval ?? 0, `answer ${i + 1}`, { min: 0, int: true }),
+    newInterval: num(r.newInterval ?? 0, `answer ${i + 1}`, { min: 0, int: true }),
+    ts: num(r.ts, `answer ${i + 1}`, { min: 0 }),
+    durationMs: num(r.durationMs, `answer ${i + 1}`, { min: 0, max: 60000, int: true, nullable: true }),
+  }));
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM decks WHERE user_id = ?').run(userId);     // and their cards
+    db.prepare('DELETE FROM reviews WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM exams WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM media WHERE user_id = ?').run(userId);
+    db.prepare('UPDATE users SET new_per_day = ?, desired_retention = ?, fsrs_params = ?, fsrs_optimized_at = ? WHERE id = ?')
+      .run(settings.newPerDay, settings.retention, settings.params, settings.optimizedAt, userId);
+    const addExam = db.prepare('INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const e of exams) addExam.run(e.id, userId, e.name, e.location, e.notes, e.examAt, e.durationMin, e.createdAt);
+    const addDeck = db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, last_studied, exam_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    for (const d of decks) addDeck.run(d.id, userId, d.name, d.description, d.createdAt, d.lastStudied, d.examId);
+    const setParent = db.prepare('UPDATE decks SET parent_id = ? WHERE id = ?');
+    for (const d of decks) if (d.parentId) setParent.run(d.parentId, d.id);
+    const addImage = db.prepare('INSERT INTO media (id, user_id, mime, size, sha256, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    for (const m of media) addImage.run(m.id, userId, m.mime, m.bytes.length, m.sha256, m.bytes, m.createdAt);
+    const addCard = db.prepare(`INSERT INTO cards (id, deck_id, front, back, created_at, note_id, template, ord, tags, suspended, buried_until,
+        state, step, ease, interval, due, reviews, lapses, last_review, stability, difficulty)
+      VALUES (@id, @deckId, @front, @back, @createdAt, @noteId, @template, @ord, @tags, @suspended, @buriedUntil,
+        @state, @step, @ease, @interval, @due, @reviews, @lapses, @lastReview, @stability, @difficulty)`);
+    for (const c of cards) addCard.run(c);
+    const addReview = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, duration_ms)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const r of reviews) addReview.run(r.cardId, userId, r.rating, r.kind, r.prevInterval, r.newInterval, r.ts, r.durationMs);
+  })();
+  return { exams: exams.length, decks: decks.length, cards: cards.length, reviews: reviews.length, images: media.length };
+}
+
+app.get('/api/account/export', requireAuth, (req, res) => {
+  res.set('Content-Disposition', `attachment; filename="getflashed-backup-${stamp()}.json"`);
+  res.json(exportAccount(req.session.userId));
+});
+
+// { password, backup }: replaces everything in the account with the backup. The server's
+// database is copied first, so even this can be undone from the backups folder.
+app.post('/api/account/restore', requireAuth, passwordLimiter, async (req, res) => {
+  await confirmPassword(req.session.userId, req.body?.password);
+  backupDatabase(`pre-restore-${stamp()}-${Date.now()}.db`);
+  res.json(restoreAccount(req.session.userId, req.body?.backup));
+});
+
 // ── Decks ─────────────────────────────────────────────────────────────────────
 app.get('/api/decks', requireAuth, (req, res) => {
   res.json(deckSummaries(req.session.userId, Date.now(), req.tz));
@@ -1163,6 +1360,170 @@ function cleanUpImages(now = Date.now()) {
 }
 cleanUpImages();
 setInterval(cleanUpImages, DAY_MS).unref();
+
+// ── Anki import ───────────────────────────────────────────────────────────────
+// An Anki card's schedule in GetFlashed's terms. Anki times learning steps in seconds since
+// 1970 and review days from the collection's creation; its FSRS memory state is in the
+// card's data when it has one, and otherwise comes from replaying the card's answers.
+function ankiSchedule(c, answers, collectionStart, tz) {
+  const state = { 1: 'learning', 2: 'review', 3: 'relearning' }[c.type] ?? 'new';
+  if (state === 'new') return null;
+  const due = c.odid && c.odue ? c.odue : c.due;
+  const timed = c.queue === 1 || c.queue === 4 || (state !== 'review' && due > 1e9);
+  const dueAt = timed ? due * 1000 : Scheduler.studyDayStart(collectionStart + due * DAY_MS, tz);
+  const interval = Math.max(0, c.ivl);
+  let memory = null;
+  try {
+    const data = JSON.parse(c.data || '{}');
+    if (data.s > 0 && data.d >= 1 && data.d <= 10) memory = { stability: data.s, difficulty: data.d };
+  } catch {}
+  memory ??= answers.length ? Scheduler.replay(answers, tz) : null;
+  memory ??= { stability: Math.max(interval, 0.5), difficulty: Math.min(10, Math.max(1, 11 - ((c.factor || 2500) / 1000 - 1.3) / 2.2 * 9)) };
+  return {
+    state, step: 0, ease: c.factor ? c.factor / 1000 : 2.5, interval: state === 'learning' ? 0 : interval, due: dueAt,
+    reviews: c.reps, lapses: c.lapses,
+    last_review: answers.length ? answers[answers.length - 1].ts : state === 'review' ? dueAt - interval * DAY_MS : null,
+    stability: memory.stability, difficulty: memory.difficulty,
+  };
+}
+
+// Imports a read Anki package for a user (call inside a transaction). Decks named "A::B"
+// become a tree of decks, inside `parentId` if given; cards from Anki's filtered decks go to
+// the deck they came from. Fields are kept as HTML (cards render it), pictures move to the
+// image store and sound tags are dropped. With keepScheduling, cards keep their schedule and
+// answer history; otherwise every card starts new.
+function importAnki(userId, pkg, { keepScheduling, parentId, tz }) {
+  const now = Date.now();
+  const summary = { decks: 0, notes: 0, cards: 0, reviews: 0, images: 0, skippedNotes: 0, skippedCards: 0, missingImages: 0, rootDeckIds: [] };
+
+  const ankiDecks = new Map(pkg.decks.map(d => [d.id, d]));
+  const byPath = new Map();   // "\x1fA\x1fB" → our deck id
+  const addDeck = db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, parent_id) VALUES (?, ?, ?, ?, ?, ?)');
+  const deckForPath = parts => {
+    let parent = parentId, key = '';
+    for (const part of parts) {
+      key += '\x1f' + part;
+      if (!byPath.has(key)) {
+        const id = uid();
+        addDeck.run(id, userId, (part.trim() || 'Untitled').slice(0, LIMITS.deckName), '', now, parent);
+        byPath.set(key, id);
+        summary.decks++;
+        if (parent === parentId) summary.rootDeckIds.push(id);
+      }
+      parent = byPath.get(key);
+    }
+    return parent;
+  };
+  const deckFor = c => {
+    const d = ankiDecks.get(c.odid && ankiDecks.has(c.odid) ? c.odid : c.did);
+    return deckForPath(d && !d.filtered ? d.path : ['Imported from Anki']);
+  };
+
+  // Pictures referenced by fields, stored once each. Ones that are missing, aren't images
+  // or don't fit the quota keep their original name, so they simply don't show.
+  const known = new Set(pkg.mediaNames);
+  const urls = new Map();
+  const imageUrl = name => {
+    if (!urls.has(name)) {
+      let url = null;
+      const data = pkg.media(name);
+      if (data && imageType(data)) {
+        try { url = `/media/${storeImage(userId, data).id}`; summary.images++; } catch {}
+      }
+      if (!url) summary.missingImages++;
+      urls.set(name, url);
+    }
+    return urls.get(name);
+  };
+  const unescapeName = s => {
+    const plain = s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'");
+    try { return decodeURIComponent(plain); } catch { return plain; }
+  };
+  const convert = html => String(html)
+    .replace(/\[sound:[^\]]*\]/g, '')
+    .replace(/(<img\b[^>]*?\bsrc\s*=\s*)(["']?)([^"'\s>]+)\2/gi, (whole, start, quote, src) => {
+      if (/^(https?:|data:|\/media\/)/i.test(src)) return whole;
+      const url = imageUrl(known.has(src) ? src : unescapeName(src));
+      return url ? `${start}"${url}"` : whole;
+    });
+
+  const cardsByNote = new Map();
+  for (const c of pkg.cards) cardsByNote.set(c.nid, [...(cardsByNote.get(c.nid) ?? []), c]);
+  const answersByCard = new Map();
+  if (keepScheduling) {
+    for (const r of pkg.revlog) {
+      if (r.ease < 1 || r.ease > 4 || ![0, 1, 2, 3].includes(r.type)) continue;   // manual reschedules and the like
+      answersByCard.set(r.cid, [...(answersByCard.get(r.cid) ?? []), r]);
+    }
+  }
+
+  const addCard = db.prepare(`INSERT INTO cards (id, deck_id, front, back, created_at, note_id, template, ord, tags,
+      state, step, ease, interval, due, reviews, lapses, last_review, stability, difficulty, suspended)
+    VALUES (@id, @deckId, @front, @back, @createdAt, @noteId, @template, @ord, @tags,
+      @state, @step, @ease, @interval, @due, @reviews, @lapses, @last_review, @stability, @difficulty, @suspended)`);
+  const addReview = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+  const kinds = { 0: 'learning', 1: 'review', 2: 'relearning', 3: 'review' };
+
+  for (const n of pkg.notes) {
+    const ankiCards = cardsByNote.get(n.id) ?? [];
+    if (!ankiCards.length) continue;
+    const model = pkg.models.get(n.modelId) ?? { cloze: false, templates: 1 };
+    const f = n.fields.map(convert);
+    const template = model.cloze ? 'cloze' : ankiCards.some(c => c.ord === 1) ? 'reverse' : 'basic';
+    const front = (f[0] ?? '').trim();
+    // Fields after the second are added to the back, so nothing is lost.
+    const back = [f[1] ?? '', ...f.slice(2)].map(x => x.trim()).filter((x, i) => i === 0 || x).join('\n\n').trim();
+    const ords = new Set(Notes.ordsFor(template, front));
+    if (Notes.problem(template, front, back) || front.length > LIMITS.cardSide || back.length > LIMITS.cardSide || ords.size > LIMITS.clozes) {
+      summary.skippedNotes++;
+      summary.skippedCards += ankiCards.length;
+      continue;
+    }
+    const noteId = uid();
+    const tags = Notes.tagString(Notes.parseTags(n.tags));
+    const createdAt = Math.min(n.id, now);   // Anki note ids are their creation times
+    let kept = 0;
+    for (const c of ankiCards) {
+      if (!ords.has(c.ord)) { summary.skippedCards++; continue; }   // a third template, or a cloze the text no longer has
+      ords.delete(c.ord);
+      const id = uid();
+      const answers = (answersByCard.get(c.id) ?? []).map(r => ({ ...r, rating: r.ease, ts: r.id }));
+      const schedule = keepScheduling ? ankiSchedule(c, answers, pkg.createdAt, tz) : null;
+      addCard.run({
+        id, deckId: deckFor(c), front, back, createdAt, noteId, template, ord: c.ord, tags,
+        state: 'new', step: 0, ease: 2.5, interval: 0, due: 0, reviews: 0, lapses: 0, last_review: null, stability: null, difficulty: null,
+        ...(schedule ?? {}),
+        suspended: keepScheduling && c.queue === -1 ? 1 : 0,
+      });
+      answers.forEach((r, i) => {
+        addReview.run(id, userId, r.rating, i === 0 && r.type === 0 ? 'new' : kinds[r.type],
+          Math.max(0, r.lastIvl), Math.max(0, r.ivl), r.ts, Math.min(60000, Math.max(0, r.time | 0)));
+        summary.reviews++;
+      });
+      kept++;
+    }
+    if (kept) { summary.notes++; summary.cards += kept; }
+  }
+  return summary;
+}
+
+// The .apkg/.colpkg file as the body. ?keepScheduling=1 keeps Anki's schedule and history;
+// ?parentId= imports into a deck.
+app.post('/api/import/anki', requireAuth, express.raw({ type: () => true, limit: '300mb' }), (req, res) => {
+  const userId = req.session.userId;
+  if (!Buffer.isBuffer(req.body) || !req.body.length) fail(400, 'No file received');
+  const parentId = resolveParentId(userId, req.query.parentId || null);
+  let pkg;
+  try { pkg = readPackage(req.body); }
+  catch (e) { if (e instanceof AnkiError) fail(400, e.message); throw e; }
+  const summary = db.transaction(() => {
+    const s = importAnki(userId, pkg, { keepScheduling: req.query.keepScheduling === '1', parentId, tz: req.tz });
+    if (!s.cards) fail(400, 'There were no cards to import in that file.');   // rolls back any decks it made
+    return s;
+  })();
+  res.json(summary);
+});
 
 // ── Studying ──────────────────────────────────────────────────────────────────
 // Keeps the first card of each note.
