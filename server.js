@@ -301,6 +301,14 @@ const MIGRATIONS = [
       CREATE UNIQUE INDEX idx_media_user_hash ON media(user_id, sha256);
     `);
   },
+
+  // 6: the languages a deck's fronts and backs are read aloud in ('' = the browser's own).
+  () => {
+    db.exec(`
+      ALTER TABLE decks ADD COLUMN speech_front TEXT NOT NULL DEFAULT '';
+      ALTER TABLE decks ADD COLUMN speech_back  TEXT NOT NULL DEFAULT '';
+    `);
+  },
 ];
 
 // Older versions kept the session secret and the API-key encryption key in this
@@ -666,6 +674,8 @@ const mapDeck = (d, limit = 0, now = null, tz = null) => {
     createdAt:     d.created_at,
     lastStudied:   d.last_studied ?? null,
     parentId:      d.parent_id ?? null,
+    speechFront:   d.speech_front ?? '',              // read-aloud languages, e.g. "fr-FR"
+    speechBack:    d.speech_back ?? '',
     examId:        d.exam_id ?? null,             // the deck's own exam
     effectiveExamId: d.effective_exam_id ?? d.exam_id ?? null,   // its own, or inherited from a parent
     cardCount:     d.card_count ?? 0,
@@ -947,6 +957,7 @@ function exportAccount(userId) {
     exams: db.prepare('SELECT * FROM exams WHERE user_id = ? ORDER BY created_at').all(userId).map(mapExam),
     decks: db.prepare('SELECT * FROM decks WHERE user_id = ? ORDER BY created_at').all(userId).map(d => ({
       id: d.id, parentId: d.parent_id, name: d.name, description: d.description, examId: d.exam_id, createdAt: d.created_at, lastStudied: d.last_studied,
+      speechFront: d.speech_front, speechBack: d.speech_back,
     })),
     cards: db.prepare('SELECT c.* FROM cards c JOIN decks d ON d.id = c.deck_id WHERE d.user_id = ? ORDER BY c.created_at, c.rowid').all(userId).map(mapCard),
     reviews: db.prepare('SELECT * FROM reviews WHERE user_id = ? ORDER BY ts, id').all(userId).map(r => ({
@@ -1014,6 +1025,8 @@ function restoreAccount(userId, data) {
     examId: d.examId == null ? null : examIds.get(d.examId) ?? null,
     createdAt: num(d.createdAt ?? 0, `deck ${i + 1}`, { min: 0 }),
     lastStudied: num(d.lastStudied, `deck ${i + 1}`, { min: 0, nullable: true }),
+    speechFront: isLangTag(d.speechFront) ? d.speechFront : '',
+    speechBack: isLangTag(d.speechBack) ? d.speechBack : '',
   }));
   // A deck can't end up inside itself.
   const parentOf = new Map(decks.map(d => [d.id, d.parentId]));
@@ -1095,8 +1108,9 @@ function restoreAccount(userId, data) {
       .run(settings.newPerDay, settings.retention, settings.params, settings.optimizedAt, userId);
     const addExam = db.prepare('INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
     for (const e of exams) addExam.run(e.id, userId, e.name, e.location, e.notes, e.examAt, e.durationMin, e.createdAt);
-    const addDeck = db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, last_studied, exam_id) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    for (const d of decks) addDeck.run(d.id, userId, d.name, d.description, d.createdAt, d.lastStudied, d.examId);
+    const addDeck = db.prepare(`INSERT INTO decks (id, user_id, name, description, created_at, last_studied, exam_id, speech_front, speech_back)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const d of decks) addDeck.run(d.id, userId, d.name, d.description, d.createdAt, d.lastStudied, d.examId, d.speechFront, d.speechBack);
     const setParent = db.prepare('UPDATE decks SET parent_id = ? WHERE id = ?');
     for (const d of decks) if (d.parentId) setParent.run(d.parentId, d.id);
     const addImage = db.prepare('INSERT INTO media (id, user_id, mime, size, sha256, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
@@ -1131,17 +1145,29 @@ app.get('/api/decks', requireAuth, (req, res) => {
   res.json(deckSummaries(req.session.userId, Date.now(), req.tz));
 });
 
-// { name, description, examId?, parentId? }; parentId puts the new deck inside another.
+// A language tag like "fr", "fr-FR" or "zh-Hant-TW" for reading aloud, or '' for none.
+const LANG_TAG = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$/;
+const isLangTag = v => typeof v === 'string' && LANG_TAG.test(v);
+function speechLang(value, label) {
+  if (value == null || value === '') return '';
+  if (!isLangTag(value)) fail(400, `${label} isn’t a language code like fr-FR`);
+  return value;
+}
+
+// { name, description, examId?, parentId?, speechFront?, speechBack? }; parentId puts the
+// new deck inside another.
 app.post('/api/decks', requireAuth, (req, res) => {
   const body = req.body ?? {};
   const userId = req.session.userId;
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
   const parentId = resolveParentId(userId, body.parentId);
+  const speechFront = speechLang(body.speechFront, 'The front’s read-aloud language');
+  const speechBack  = speechLang(body.speechBack, 'The back’s read-aloud language');
   const id = uid(); const now = Date.now();
   const linkedExam = resolveExamId(userId, body.examId);
-  db.prepare('INSERT INTO decks (id, user_id, name, description, created_at, exam_id, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(id, userId, name, description, now, linkedExam, parentId);
+  db.prepare(`INSERT INTO decks (id, user_id, name, description, created_at, exam_id, parent_id, speech_front, speech_back)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, name, description, now, linkedExam, parentId, speechFront, speechBack);
   res.json(deckSummaries(userId, now, req.tz, [id])[0]);
 });
 
@@ -1163,8 +1189,8 @@ app.post('/api/decks/import', requireAuth, (req, res) => {
   res.json({ deck: deckSummaries(userId, Date.now(), req.tz, [id])[0], created: notes.length });
 });
 
-// { name, description, examId, parentId? }: parentId moves the deck (null = top level); left
-// out, the deck stays where it is.
+// { name, description, examId, parentId?, speechFront?, speechBack? }: parentId moves the
+// deck (null = top level). Optional fields left out stay as they are.
 app.put('/api/decks/:id', requireAuth, (req, res) => {
   const body = req.body ?? {};
   const userId = req.session.userId;
@@ -1172,11 +1198,16 @@ app.put('/api/decks/:id', requireAuth, (req, res) => {
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
   const linkedExam = resolveExamId(userId, body.examId);
-  db.prepare('UPDATE decks SET name = ?, description = ?, exam_id = ? WHERE id = ? AND user_id = ?')
-    .run(name, description, linkedExam, req.params.id, userId);
-  if (body.parentId !== undefined) {
-    db.prepare('UPDATE decks SET parent_id = ? WHERE id = ?').run(resolveParentId(userId, body.parentId, req.params.id), req.params.id);
-  }
+  const parentId = body.parentId === undefined ? undefined : resolveParentId(userId, body.parentId, req.params.id);
+  const speechFront = body.speechFront === undefined ? undefined : speechLang(body.speechFront, 'The front’s read-aloud language');
+  const speechBack  = body.speechBack === undefined ? undefined : speechLang(body.speechBack, 'The back’s read-aloud language');
+  db.transaction(() => {
+    db.prepare('UPDATE decks SET name = ?, description = ?, exam_id = ? WHERE id = ? AND user_id = ?')
+      .run(name, description, linkedExam, req.params.id, userId);
+    if (parentId !== undefined) db.prepare('UPDATE decks SET parent_id = ? WHERE id = ?').run(parentId, req.params.id);
+    if (speechFront !== undefined) db.prepare('UPDATE decks SET speech_front = ? WHERE id = ?').run(speechFront, req.params.id);
+    if (speechBack !== undefined) db.prepare('UPDATE decks SET speech_back = ? WHERE id = ?').run(speechBack, req.params.id);
+  })();
   res.json({ ok: true, examId: linkedExam });
 });
 
@@ -2035,23 +2066,69 @@ function extractCards(text) {
     .filter(c => c.front && c.back && c.front.length <= 2000 && c.back.length <= 4000);
 }
 
+// Sends one prompt to the user's AI provider and returns the text of its reply. Failures
+// are HttpErrors with a message meant for the user.
+async function askModel(userId, prompt, { json = false, maxTokens = 8192 } = {}) {
+  const user = db.prepare('SELECT api_key_enc, api_provider FROM users WHERE id = ?').get(userId);
+  if (!user?.api_key_enc) fail(400, 'No API key. Add one in Settings.');
+  let apiKey;
+  try { apiKey = decryptSecret(user.api_key_enc); }
+  catch { fail(400, 'Could not read your saved API key. Re-enter it in Settings.'); }
+  const openai = user.api_provider === 'openai';
+  const [url, headers, body] = openai
+    ? [`${OPENAI_API_URL}/v1/chat/completions`, { authorization: `Bearer ${apiKey}` },
+      { model: OPENAI_MODEL, messages: [{ role: 'user', content: prompt }], ...(json ? { response_format: { type: 'json_object' } } : {}) }]
+    : [`${ANTHROPIC_API_URL}/v1/messages`, { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+      { model: ANTHROPIC_MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }];
+  let resp;
+  try {
+    resp = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(AI_TIMEOUT_MS) });
+  } catch (e) {
+    if (e?.name === 'TimeoutError') fail(504, 'The AI provider took too long to respond. Try again.');
+    console.error('AI request failed:', e);
+    fail(502, 'Could not reach the AI provider. Try again.');
+  }
+  if (!resp.ok) {
+    console.warn(`${openai ? 'OpenAI' : 'Anthropic'} API ${resp.status}: ${(await resp.text()).slice(0, 300)}`);
+    fail(502, `${openai ? 'OpenAI' : 'Anthropic'} API: ${resp.status}`);
+  }
+  const data = await resp.json().catch(() => null);
+  return (openai ? data?.choices?.[0]?.message?.content : data?.content?.[0]?.text) || '';
+}
+
+// A short explanation of why a card's answer is right, to make it easier to remember.
+app.post('/api/cards/:id/explain', requireAuth, generateLimiter, async (req, res) => {
+  const row = ownedCard(req.params.id, req.session.userId);
+  if (!row) fail(404, 'Card not found');
+  const deck = db.prepare('SELECT name FROM decks WHERE id = ?').get(row.deck_id);
+  const faces = Notes.faces(mapCard(row));
+  const plain = s => String(s).replace(/<[^>]+>/g, '').trim();
+  const prompt = `A student is learning this flashcard from their deck "${deck.name}".
+
+Question:
+"""
+${plain(faces.question)}
+"""
+
+Answer:
+"""
+${plain(faces.answer)}${faces.extra ? `\n\n${plain(faces.extra)}` : ''}
+"""
+
+Explain the answer in at most 120 words so it's easier to understand and remember: the idea behind it, and a memorable link or example if one helps. If the answer looks wrong or incomplete, say so briefly first. Write to the student directly. Markdown is fine (bold, short lists); use $...$ for maths. No preamble or sign-off.`;
+  const explanation = (await askModel(req.session.userId, prompt, { maxTokens: 700 })).trim();
+  if (!explanation) fail(502, 'The AI provider sent back an empty answer. Try again.');
+  res.json({ explanation: explanation.slice(0, 4000) });
+});
+
 app.post('/api/decks/:id/generate', requireAuth, generateLimiter, async (req, res) => {
   const deck = ownedDeck(req.params.id, req.session.userId);
   if (!deck) return res.status(404).json({ error: 'Deck not found' });
-
-  const user = db.prepare('SELECT api_key_enc, api_provider FROM users WHERE id = ?').get(req.session.userId);
-  if (!user?.api_key_enc) return res.status(400).json({ error: 'No API key. Add one in Settings.' });
 
   const { mode, input, count } = req.body ?? {};
   const text = textField(input, 'Input', { max: LIMITS.generateInput });
   const n = Math.max(1, Math.min(40, parseInt(count, 10) || 15));
   const isTopic = mode === 'topic';
-
-  let apiKey;
-  try { apiKey = decryptSecret(user.api_key_enc); }
-  catch { return res.status(400).json({ error: 'Could not read your saved API key. Re-enter it in Settings.' }); }
-
-  const provider = user.api_provider || 'anthropic';
   const prompt = `You are generating study flashcards for the deck "${deck.name}".
 
 ${isTopic
@@ -2068,58 +2145,9 @@ Hard rules for every card:
 Output JSON only, no prose before or after, exactly:
 {"cards":[{"front":"...","back":"..."}, ...]}`;
 
-  try {
-    let raw = '';
-    if (provider === 'anthropic') {
-      const resp = await fetch(`${ANTHROPIC_API_URL}/v1/messages`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: ANTHROPIC_MODEL,
-          max_tokens: 8192,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-      });
-      if (!resp.ok) {
-        const t = await resp.text();
-        return res.status(502).json({ error: `Anthropic API: ${resp.status}`, detail: t.slice(0, 300) });
-      }
-      const data = await resp.json();
-      raw = data?.content?.[0]?.text || '';
-    } else {
-      const resp = await fetch(`${OPENAI_API_URL}/v1/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: OPENAI_MODEL,
-          messages: [{ role: 'user', content: prompt }],
-          response_format: { type: 'json_object' },
-        }),
-        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
-      });
-      if (!resp.ok) {
-        const t = await resp.text();
-        return res.status(502).json({ error: `OpenAI API: ${resp.status}`, detail: t.slice(0, 300) });
-      }
-      const data = await resp.json();
-      raw = data?.choices?.[0]?.message?.content || '';
-    }
-    const cards = extractCards(raw);
-    if (!cards.length) return res.status(502).json({ error: 'Model returned no valid cards. Try different input.' });
-    res.json({ cards });
-  } catch (e) {
-    if (e?.name === 'TimeoutError') return res.status(504).json({ error: 'The AI provider took too long to respond. Try again.' });
-    console.error('Generation failed:', e);
-    res.status(502).json({ error: 'Could not reach the AI provider. Try again.' });
-  }
+  const cards = extractCards(await askModel(req.session.userId, prompt, { json: true }));
+  if (!cards.length) fail(502, 'Model returned no valid cards. Try different input.');
+  res.json({ cards });
 });
 
 // ── Errors ────────────────────────────────────────────────────────────────────

@@ -71,6 +71,19 @@ describe('sub-decks', () => {
     assert.equal((await c('GET', '/api/decks')).json.find(d => d.id === mid.id).parentId, top.id);
   });
 
+  test('each deck can set the languages its fronts and backs are read aloud in', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'French', speechFront: 'fr-FR' })).json;
+    assert.deepEqual([deck.speechFront, deck.speechBack], ['fr-FR', '']);
+    assert.equal((await c('POST', '/api/decks', { name: 'Bad', speechFront: 'French please' })).status, 400);
+    await c('PUT', `/api/decks/${deck.id}`, { name: 'French', description: '', speechBack: 'en-GB' });
+    let d = (await c('GET', '/api/decks')).json.find(x => x.id === deck.id);
+    assert.deepEqual([d.speechFront, d.speechBack], ['fr-FR', 'en-GB']);
+    await c('PUT', `/api/decks/${deck.id}`, { name: 'French', description: '', speechFront: '' });
+    d = (await c('GET', '/api/decks')).json.find(x => x.id === deck.id);
+    assert.deepEqual([d.speechFront, d.speechBack], ['', 'en-GB']);
+  });
+
   test('deleting a deck deletes the decks inside it', async () => {
     const c = await signedIn(srv.base, visitor());
     const { top, mid, leaf } = await tree(c);

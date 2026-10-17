@@ -559,6 +559,7 @@ const I = {
   more:     `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`,
   undo:     `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`,
   x:        `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
+  speaker:  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></svg>`,
   chart:    `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="20"/><line x1="7" y1="16" x2="7" y2="11"/><line x1="12" y1="16" x2="12" y2="6"/><line x1="17" y1="16" x2="17" y2="9"/></svg>`,
   book:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
 };
@@ -1034,19 +1035,8 @@ const A = {
       return (r.value || '').trim();
     }
     if (ext === '.pdf' || file.type === 'application/pdf') {
-      // Loaded on first use (it's large). isEvalSupported: false stops PDF.js from compiling
-      // font code from the file, so a crafted PDF can't run script in the page.
-      const pdfjsLib = await import('/vendor/pdfjs/pdf.min.mjs');
-      pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
-      const buf = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
-      const out = [];
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const tc = await page.getTextContent();
-        out.push(tc.items.map(it => it.str).join(' '));
-      }
-      return out.join('\n\n').trim();
+      const pdf = await loadPdf(file);
+      return pdfText(pdf, 1, pdf.numPages);
     }
     if (ext === '.doc') {
       throw new Error('Old .doc files are not supported. Save as .docx, PDF, or paste the text.');
@@ -1085,20 +1075,19 @@ const A = {
       commit: keepalive => api.del(`/api/exams/${id}`, undefined, { keepalive }),
     });
   },
-  async createDeck(name, desc, examId, parentId = null) {
+  // fields: { name, description, examId, parentId, speechFront, speechBack }
+  async createDeck(fields) {
     try {
-      const deck = await api.post('/api/decks', { name, description: desc, examId: examId || null, parentId: parentId || null });
+      const deck = await api.post('/api/decks', fields);
       state.decks.unshift(deck);
       state.modal = null;
       go(paths.deck(deck.id));
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async updateDeck(id, name, desc, examId, parentId = null) {
+  async updateDeck(id, fields) {
     try {
-      await api.put(`/api/decks/${id}`, { name, description: desc, examId: examId || null, parentId: parentId || null });
-      for (const d of [deckById(id), state.activeDeck?.id === id ? state.activeDeck : null]) {
-        if (d) Object.assign(d, { name, description: desc, examId: examId || null, parentId: parentId || null });
-      }
+      await api.put(`/api/decks/${id}`, fields);
+      for (const d of [deckById(id), state.activeDeck?.id === id ? state.activeDeck : null]) if (d) Object.assign(d, fields);
       state.modal = null; render();
       refreshCounts(true);   // inherited exams and pacing may have changed
     } catch (e) { toast(e.message, { type: 'error' }); }
@@ -1318,17 +1307,82 @@ const A = {
     beginSession({ deckId: decks.size === 1 ? [...decks][0] : null, cards, practice: true, label: 'Exam prep' });
   },
   flipCard() {
-    if (!state.study?.current) return;
-    state.study.isFlipped = !state.study.isFlipped;
+    const s = state.study;
+    if (!s?.current) return;
+    if (s.mode === 'choice' && s.chosen == null) return;   // a quiz reveals the answer once you choose
+    s.isFlipped = !s.isFlipped;
     const inner = document.querySelector('.card-flip-inner');
     const acts  = document.querySelector('.rating-buttons');
     const hint  = document.querySelector('.card-hint');
     const box   = document.querySelector('.card-flip-container');
-    if (inner) inner.classList.toggle('flipped', state.study.isFlipped);
-    if (acts)  acts.classList.toggle('hidden', !state.study.isFlipped);
-    if (hint)  hint.style.opacity = state.study.isFlipped ? '0' : '1';
-    if (box)   box.setAttribute('aria-label', state.study.isFlipped ? 'Answer shown. Click to see the question' : 'Show the answer');
-    document.querySelectorAll('.rating-btn').forEach(b => { b.tabIndex = state.study.isFlipped ? 0 : -1; });
+    if (inner) inner.classList.toggle('flipped', s.isFlipped);
+    if (acts)  acts.classList.toggle('hidden', !s.isFlipped);
+    if (hint)  hint.style.opacity = s.isFlipped ? '0' : '1';
+    if (box)   box.setAttribute('aria-label', s.isFlipped ? 'Answer shown. Click to see the question' : 'Show the answer');
+    document.querySelectorAll('.rating-btn').forEach(b => { b.tabIndex = s.isFlipped ? 0 : -1; });
+    document.getElementById('study-extras')?.replaceWith(studyExtras(s));
+    if (s.typing && s.isFlipped) {
+      // Suggest the grade the typed answer earned.
+      const expected = plainText(Notes.faces(s.current, { reverse: s.reverse }).expected);
+      const right = s.typed.trim() && normalizeAnswer(s.typed) === normalizeAnswer(expected);
+      document.querySelector(`.rating-${right ? 3 : 1}`)?.classList.add('suggested');
+    }
+    if (document.activeElement?.matches?.('.typed-answer, body')) document.querySelector('[data-key="study-card"]')?.focus({ preventScroll: true });
+    if (s.isFlipped) autoRead(s, 'answer');
+  },
+  // Quiz: pick option i; the card turns to show the answer.
+  choose(i) {
+    const s = state.study;
+    if (s?.mode !== 'choice' || s.chosen != null || !s.options?.[i]) return;
+    s.chosen = i;
+    A.flipCard();
+    document.querySelector('[data-key="quiz-next"]')?.focus();
+  },
+  nextQuestion() {
+    const s = state.study;
+    if (s?.mode !== 'choice' || s.chosen == null) return;
+    A.rateCard(s.options[s.chosen].correct ? 3 : 1);
+  },
+  async explain() {
+    const s = state.study;
+    const card = s?.current;
+    if (!card || !s.isFlipped || s.explaining || s.explanations.has(card.id)) return;
+    if (!state.settings?.hasKey) {
+      toast('Add an Anthropic or OpenAI key in Settings to get explanations.', { action: { label: 'Settings', run: () => A.openSettings() } });
+      return;
+    }
+    s.explaining = true;
+    document.getElementById('study-extras')?.replaceWith(studyExtras(s));
+    try { s.explanations.set(card.id, (await api.post(`/api/cards/${card.id}/explain`)).explanation); }
+    catch (e) { toast(e.message, { type: 'error' }); }
+    s.explaining = false;
+    if (state.study === s && s.current === card) document.getElementById('study-extras')?.replaceWith(studyExtras(s));
+  },
+  // A multiple-choice quiz over a deck (and its sub-decks), as practice.
+  async quiz(deckId) {
+    let pool;
+    try { pool = (await api.get(`/api/decks/${deckId}/cards?subdecks=1`)).filter(c => !c.suspended); }
+    catch (e) { toast(e.message, { type: 'error' }); return; }
+    if (new Set(pool.map(c => normalizeAnswer(plainText(choiceText(c))))).size < 4) {
+      toast('A quiz needs at least 4 cards with different answers.');
+      return;
+    }
+    beginSession({ deckId, cards: shuffle(pool), practice: true, label: 'Quiz', mode: 'choice', pool });
+  },
+  toggleTyping() {
+    const s = state.study;
+    if (!s || s.mode === 'choice') return;
+    s.typing = !s.typing;
+    prefs.set('typeAnswers', s.typing);
+    render();
+    if (s.typing && !s.isFlipped) document.querySelector('[data-key="typed-answer"]')?.focus();
+  },
+  toggleReadAloud() {
+    const on = !prefs.get('readAloud', false);
+    prefs.set('readAloud', on);
+    if (!on) speech?.cancel();
+    render();
+    if (on) readAloud(state.study, state.study?.isFlipped ? 'answer' : 'question');
   },
   rateCard(rating) {
     const s = state.study;
@@ -1357,7 +1411,8 @@ const A = {
 
     s.current = pickNext(s, card);
     s.shownAt = Date.now();
-    s.isFlipped = false;
+    Object.assign(s, { isFlipped: false, typed: '', chosen: null });
+    speech?.cancel();
     if (s.current) render();
     else finishSession();
   },
@@ -1384,7 +1439,8 @@ const A = {
     Object.assign(s, { queue: last.queue, done: last.done, answers: last.answers, ratings: last.ratings, missed: last.missed });
     s.current = last.card;
     s.shownAt = Date.now();
-    s.isFlipped = true;
+    s.isFlipped = s.mode !== 'choice';   // a quiz question is simply asked again
+    s.chosen = null;
     if (s.finished) { s.finished = false; s.saved = undefined; }
     state.view = 'study';
     render();
@@ -1484,6 +1540,43 @@ function wrapCloze(el, modal, same = false) {
   render();
 }
 
+// PDF.js is loaded on first use (it's large). isEvalSupported: false stops it compiling font
+// code from the file, so a crafted PDF can't run script in the page.
+async function loadPdf(file) {
+  const pdfjsLib = await import('/vendor/pdfjs/pdf.min.mjs');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+  return pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
+}
+// The text of pages from–to (1-based, inclusive).
+async function pdfText(pdf, from, to) {
+  const out = [];
+  for (let i = from; i <= to; i++) {
+    const page = await pdf.getPage(i);
+    out.push((await page.getTextContent()).items.map(it => it.str).join(' '));
+  }
+  return out.join('\n\n').trim();
+}
+
+// Generated cards that look like ones already in the deck (or earlier in the same batch)
+// are flagged and unticked: the same words in the front (80% overlap), or the same card the
+// other way round.
+function flagDuplicates(cards, existing) {
+  const words = s => new Set(normalizeAnswer(noteText(s)).split(' ').filter(w => w.length > 1));
+  const alike = (x, y) => {
+    if (!x.size || !y.size) return false;
+    let shared = 0;
+    for (const w of x) if (y.has(w)) shared++;
+    return shared / (x.size + y.size - shared) >= 0.8;
+  };
+  const seen = existing.map(c => ({ front: words(c.front), back: words(c.back), text: c.front, inDeck: true }));
+  return cards.map(c => {
+    const front = words(c.front), back = words(c.back);
+    const dup = seen.find(e => alike(e.front, front) || (alike(e.front, back) && alike(e.back, front)));
+    seen.push({ front, back, text: c.front, inDeck: false });
+    return { ...c, keep: !dup, duplicateOf: dup ? { text: dup.text, inDeck: dup.inDeck } : null };
+  });
+}
+
 // The server accepts at most 2000 cards per request; send big imports in chunks.
 async function postCardsInBatches(deckId, cards, batchSize = 500) {
   const created = [];
@@ -1531,10 +1624,16 @@ function scheduleOptions(card) {
   };
 }
 
-function beginSession({ deckId, cards, practice, reverse = false, truncated = false, label = null }) {
+// mode: 'flip' (reveal the answer, then grade it) or 'choice' (a multiple-choice quiz, as
+// practice, with distractors drawn from `pool`).
+function beginSession({ deckId, cards, practice, reverse = false, truncated = false, label = null, mode = 'flip', pool = null }) {
   cards = onePerNote(cards);
   state.study = {
-    deckId, practice, reverse, truncated, label,
+    deckId, practice, reverse, truncated, label, mode, pool: pool ?? cards,
+    typing:    mode === 'flip' && prefs.get('typeAnswers', false),   // type the answer before revealing it
+    typed:     '',
+    chosen:    null,                    // the option picked in a quiz
+    explanations: new Map(),            // card id → "Explain this answer" text
     queue:     cards.map(c => ({ ...c })),
     current:   null,
     isFlipped: false,
@@ -1584,6 +1683,162 @@ async function finishSession() {
   s.saved = await reviewSync.flush();
   await Promise.all([refreshStats(), refreshDecks(), state.activeDeck ? reloadActiveDeckCards() : null]);
   if (state.view === 'results' && state.study === s) render();
+}
+
+// ── Study modes ────────────────────────────────────────────────────────────
+// Typing the answer (any session), a multiple-choice quiz (practice), reading cards aloud
+// and "Explain this answer". Preferences are this browser's own.
+const prefs = {
+  get(key, fallback) { try { const v = localStorage.getItem(`gf.${key}`); return v == null ? fallback : JSON.parse(v); } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem(`gf.${key}`, JSON.stringify(value)); } catch {} },
+};
+
+// What a card side says, as plain text: for checking typed answers and reading aloud.
+function plainText(md) {
+  if (!md) return '';
+  const div = document.createElement('div');
+  renderRich(div, md);
+  div.querySelectorAll('.katex-mathml').forEach(el => el.remove());   // KaTeX renders maths twice; keep the visible copy
+  return (div.textContent || '').replace(/\s+/g, ' ').trim();
+}
+// Answers compared ignoring case, accents, punctuation and spacing.
+const normalizeAnswer = s => foldText(s).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+// What was typed against the expected answer, letter by letter (longest common subsequence,
+// ignoring case and accents): [{ text, kind: 'same' | 'extra' | 'missing' }].
+function answerDiff(typed, expected) {
+  const a = [...typed.slice(0, 300)], b = [...expected.slice(0, 300)];
+  const same = (x, y) => foldText(x) === foldText(y);
+  const n = a.length, m = b.length;
+  const lcs = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    lcs[i][j] = same(a[i], b[j]) ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  }
+  const out = [];
+  const push = (text, kind) => { const last = out[out.length - 1]; if (last?.kind === kind) last.text += text; else out.push({ text, kind }); };
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (same(a[i], b[j])) { push(b[j], 'same'); i++; j++; }
+    else if (lcs[i + 1][j] >= lcs[i][j + 1]) push(a[i++], 'extra');
+    else push(b[j++], 'missing');
+  }
+  while (i < n) push(a[i++], 'extra');
+  while (j < m) push(b[j++], 'missing');
+  return out;
+}
+
+// The answer a quiz shows for a card: a cloze's hidden words, otherwise the answer side.
+const choiceText = c => c.template === 'cloze' ? Notes.faces(c).expected : Notes.faces(c).answer;
+// Four options for the current quiz card: its answer and three others from the pool (cards of
+// the same type first), each a different answer. Fixed once made, so re-rendering keeps them.
+function quizOptions(s) {
+  const card = s.current;
+  if (s.optionsFor === card.id) return s.options;
+  s.answerKeys ??= new Map();
+  const key = c => {
+    if (!s.answerKeys.has(c.id)) s.answerKeys.set(c.id, normalizeAnswer(plainText(choiceText(c))));
+    return s.answerKeys.get(c.id);
+  };
+  const seen = new Set([key(card)]);
+  const others = shuffle(s.pool.filter(c => c.id !== card.id && !c.suspended))
+    .sort((a, b) => (a.template === card.template ? 0 : 1) - (b.template === card.template ? 0 : 1))
+    .filter(c => { const k = key(c); if (!k || seen.has(k)) return false; seen.add(k); return true; })
+    .slice(0, 3);
+  s.optionsFor = card.id;
+  s.options = shuffle([{ md: choiceText(card), correct: true }, ...others.map(c => ({ md: choiceText(c), correct: false }))]);
+  return s.options;
+}
+
+// Reading aloud, with the browser's speech synthesis.
+const speech = typeof speechSynthesis !== 'undefined' ? speechSynthesis : null;
+const COMMON_LANGUAGES = ['ar-SA', 'de-DE', 'en-GB', 'en-US', 'es-ES', 'fr-FR', 'hi-IN', 'it-IT', 'ja-JP', 'ko-KR', 'nl-NL', 'pl-PL', 'pt-BR', 'pt-PT', 'ru-RU', 'sv-SE', 'tr-TR', 'zh-CN'];
+// Languages to offer: this browser's voices and common ones (the deck may be studied on
+// another device with other voices).
+function speechLanguages() {
+  const voices = (speech?.getVoices() ?? []).map(v => v.lang.replace('_', '-')).filter(Boolean);
+  return [...new Set([...voices, ...COMMON_LANGUAGES])].sort();
+}
+const languageName = tag => {
+  try { return `${new Intl.DisplayNames(undefined, { type: 'language' }).of(tag)} (${tag})`; } catch { return tag; }
+};
+speech?.addEventListener?.('voiceschanged', () => { if (state.modal?.type === 'deck') render(); });
+function speak(text, lang) {
+  if (!speech) { toast('This browser can’t read aloud.', { type: 'error' }); return; }
+  speech.cancel();
+  if (!text) return;
+  const u = new SpeechSynthesisUtterance(text);
+  if (lang) {
+    u.lang = lang;
+    const voices = speech.getVoices();
+    u.voice = voices.find(v => v.lang === lang) || voices.find(v => v.lang.split('-')[0] === lang.split('-')[0]) || null;
+  }
+  speech.speak(u);
+}
+// A deck's read-aloud language for a side of its notes; sub-decks use their parent's.
+function deckSpeech(deckId, side) {
+  const key = side === 'back' ? 'speechBack' : 'speechFront';
+  for (let d = deckById(deckId), n = 0; d && n < 100; d = deckById(d.parentId), n++) if (d[key]) return d[key];
+  return '';
+}
+// Reads the current card's question or answer, in the language of the note side it shows.
+function readAloud(s, which) {
+  const card = s?.current;
+  if (!card) return;
+  const faces = Notes.faces(card, { reverse: s.reverse });
+  const cloze = card.template === 'cloze';
+  const swapped = !cloze && ((card.template === 'reverse' && card.ord === 1) !== !!s.reverse);
+  const side = cloze || ((which === 'question') !== swapped) ? 'front' : 'back';
+  speak(plainText(which === 'question' ? faces.question : faces.answer).replace(/\[…\]/g, '…'), deckSpeech(card.deckId, side));
+  s.spoken = `${card.id}:${which}`;
+}
+const autoRead = (s, which) => { if (prefs.get('readAloud', false) && speech && s?.spoken !== `${s.current?.id}:${which}`) readAloud(s, which); };
+
+// The area under the card: the typed answer (or how it compares), the quiz options, and the
+// explanation. Rebuilt in place when the card flips, so the flip still animates.
+function studyExtras(s) {
+  const card = s.current;
+  const box = h('div', { id: 'study-extras', cls: 'study-extras' });
+  if (s.mode === 'choice') {
+    const options = quizOptions(s);
+    const grid = h('div', { cls: 'quiz-options', role: 'group', 'aria-label': 'Choose the answer' });
+    options.forEach((o, i) => {
+      const picked = s.chosen === i;
+      const cls = s.chosen == null ? '' : o.correct ? ' right' : picked ? ' wrong' : ' dim';
+      grid.appendChild(h('button', { cls: `quiz-option${cls}`, disabled: s.chosen != null, 'data-key': `quiz-${i}`,
+        onclick: () => A.choose(i) },
+        h('span', { cls: 'quiz-key', 'aria-hidden': 'true' }, String(i + 1)), renderRich(h('span', { cls: 'quiz-text' }), o.md)));
+    });
+    box.appendChild(grid);
+    if (s.chosen != null) {
+      const right = options[s.chosen].correct;
+      box.appendChild(h('div', { cls: `quiz-result ${right ? 'right' : 'wrong'}`, role: 'status' },
+        h('strong', {}, right ? 'Right.' : 'Not this time.'),
+        h('button', { cls: 'btn btn-primary', 'data-key': 'quiz-next', onclick: () => A.nextQuestion() }, 'Next', h('kbd', {}, '↵'))));
+    }
+  } else if (s.typing && !s.isFlipped) {
+    const input = h('input', { cls: 'form-input typed-answer', type: 'text', 'data-key': 'typed-answer', value: s.typed,
+      placeholder: 'Type the answer, then press Enter', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Your answer' });
+    input.addEventListener('input', () => { s.typed = input.value; });
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); A.flipCard(); } });
+    box.appendChild(input);
+  } else if (s.typing && s.isFlipped) {
+    const expected = plainText(Notes.faces(card, { reverse: s.reverse }).expected);
+    const typed = s.typed.trim();
+    const right = typed && normalizeAnswer(typed) === normalizeAnswer(expected);
+    box.appendChild(h('div', { cls: `typed-result ${right ? 'right' : 'wrong'}`, role: 'status' },
+      h('div', { cls: 'typed-verdict' }, !typed ? 'You didn’t type an answer.' : right ? 'Correct.' : 'Not quite. Here’s how your answer compares:'),
+      typed && !right ? h('div', { cls: 'typed-diff' }, ...answerDiff(typed, expected).map(p => h('span', { cls: `diff-${p.kind}` }, p.text))) : null,
+      typed && !right ? h('div', { cls: 'typed-legend' }, h('span', { cls: 'diff-extra' }, 'extra'), ' ', h('span', { cls: 'diff-missing' }, 'missing')) : null,
+    ));
+  }
+  if (s.isFlipped) {
+    const explanation = s.explanations.get(card.id);
+    if (explanation) box.appendChild(renderRich(h('div', { cls: 'explanation', role: 'region', 'aria-label': 'Explanation' }), explanation));
+    else box.appendChild(h('button', { cls: 'btn btn-ghost btn-sm explain-btn', disabled: s.explaining, 'data-key': 'study-explain',
+      title: 'Ask your AI provider why this is the answer (X)', onclick: () => A.explain() },
+      h('span', { html: I.sparkles }), s.explaining ? 'Explaining…' : 'Explain this answer'));
+  }
+  return box;
 }
 
 // ── Loading data ───────────────────────────────────────────────────────────
@@ -2206,6 +2461,7 @@ function viewDeck() {
       hasCards && prepOpen(linkedExam) ? h('button', { cls: 'btn btn-ghost', title: `The cards you’re least likely to remember for ${linkedExam.name}, weakest first. Doesn’t change your schedule.`,
         onclick: () => A.examPrep(linkedExam.id) }, h('span', { html: I.calendar }), 'Exam prep') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Go through every card. Doesn’t change your schedule.', onclick: () => A.practice(deck.id) }, 'Practice all') : null,
+      hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Multiple choice: pick each answer from four. Doesn’t change your schedule.', onclick: () => A.quiz(deck.id) }, 'Quiz') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Answer → question practice. Doesn’t change your schedule.', onclick: () => A.practice(deck.id, { reverse: true }) },
         h('span', { html: I.swap }), 'Reverse') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', onclick: () => downloadDeck(deck) }, h('span', { html: I.download }), 'Export') : null,
@@ -2309,6 +2565,12 @@ function viewStudy() {
     ),
     h('div', { cls: 'study-header-right' },
       h('span', { id: 'sync-status', cls: 'sync-status', role: 'status' }),
+      s.mode === 'choice' ? null : h('button', { cls: `btn btn-ghost btn-sm${s.typing ? ' current' : ''}`, 'aria-pressed': String(s.typing),
+        title: 'Type each answer before revealing it (T)', 'data-key': 'study-typing', onclick: () => A.toggleTyping() },
+        h('span', { html: I.keyboard }), h('span', { cls: 'btn-label' }, 'Type')),
+      speech ? h('button', { cls: `btn btn-ghost btn-sm${prefs.get('readAloud', false) ? ' current' : ''}`, 'aria-pressed': String(prefs.get('readAloud', false)),
+        title: 'Read each side aloud as it appears. R reads the current side.', 'data-key': 'study-speech', onclick: () => A.toggleReadAloud() },
+        h('span', { html: I.speaker }), h('span', { cls: 'btn-label' }, 'Read aloud')) : null,
       h('button', { cls: 'btn btn-ghost btn-sm', title: 'Edit this card (E)', 'data-key': 'study-edit', onclick: () => A.editCurrentCard() },
         h('span', { html: I.edit }), h('span', { cls: 'btn-label' }, 'Edit')),
       h('button', { cls: 'btn btn-ghost btn-sm', title: 'Undo last answer (Z)', 'data-key': 'study-undo', disabled: !s.history.length, onclick: () => A.undoAnswer() },
@@ -2340,8 +2602,10 @@ function viewStudy() {
   const flipWrap  = h('div', { cls: 'card-flip-container', role: 'button', tabindex: '0', 'data-key': 'study-card',
     'aria-label': s.isFlipped ? 'Answer shown. Click to see the question' : 'Show the answer', onclick: () => A.flipCard() }, flipInner);
 
-  const hint = h('div', { cls: 'card-hint', style: s.isFlipped ? 'opacity:0' : '' },
-    'Click card or press', h('kbd', {}, 'Space'), 'to reveal');
+  const hint = s.mode === 'choice'
+    ? h('div', { cls: 'card-hint', style: s.chosen != null ? 'opacity:0' : '' }, 'Pick the answer, or press', h('kbd', {}, '1'), '–', h('kbd', {}, '4'))
+    : s.typing ? null
+    : h('div', { cls: 'card-hint', style: s.isFlipped ? 'opacity:0' : '' }, 'Click card or press', h('kbd', {}, 'Space'), 'to reveal');
 
   // In practice mode nothing is rescheduled, so there's no interval to show.
   const nextLabel = n => s.practice
@@ -2362,8 +2626,15 @@ function viewStudy() {
     ratingBtn(4, 'Easy'),
   );
 
-  wrap.appendChild(h('main', { cls: 'study-content' }, flipWrap, hint, acts));
-  setTimeout(updateSyncStatus, 0);
+  wrap.appendChild(h('main', { cls: 'study-content' }, flipWrap, hint, studyExtras(s), s.mode === 'choice' ? null : acts));
+  setTimeout(() => {
+    updateSyncStatus();
+    if (state.study !== s || s.current !== card) return;
+    if (s.typing && !s.isFlipped && (!document.activeElement || document.activeElement === document.body)) {
+      document.querySelector('[data-key="typed-answer"]')?.focus();
+    }
+    autoRead(s, s.isFlipped ? 'answer' : 'question');
+  }, 0);
   return wrap;
 }
 
@@ -2856,7 +3127,8 @@ function bindDraft(modal, el, key) {
 // Edit `deck`, or create a new one (inside `parentId`, if given).
 function openDeckModal(deck, parentId = null) {
   openModal({ type: 'deck', editId: deck?.id ?? null },
-    { name: deck?.name ?? '', desc: deck?.description ?? '', examId: deck?.examId ?? '', parentId: deck?.parentId ?? parentId ?? '' });
+    { name: deck?.name ?? '', desc: deck?.description ?? '', examId: deck?.examId ?? '', parentId: deck?.parentId ?? parentId ?? '',
+      speechFront: deck?.speechFront ?? '', speechBack: deck?.speechBack ?? '' });
 }
 
 function viewModal() {
@@ -2904,8 +3176,10 @@ function viewModal() {
     const submit = () => {
       const name = d.name.trim();
       if (!name) { nameIn.focus(); return; }
-      if (existing) A.updateDeck(existing.id, name, d.desc.trim(), d.examId || null, d.parentId || null);
-      else          A.createDeck(name, d.desc.trim(), d.examId || null, d.parentId || null);
+      const fields = { name, description: d.desc.trim(), examId: d.examId || null, parentId: d.parentId || null,
+        speechFront: d.speechFront || '', speechBack: d.speechBack || '' };
+      if (existing) A.updateDeck(existing.id, fields);
+      else          A.createDeck(fields);
     };
     modal.submit = submit;
     nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
@@ -2915,6 +3189,18 @@ function viewModal() {
     box.appendChild(field('Description', descIn));
     if (state.decks.length) {
       box.appendChild(field('Inside', parentIn, 'Studying a deck includes the decks inside it.'));
+    }
+    // Read-aloud languages: the browser's voices (plus whatever the deck already has set).
+    const langPicker = key => {
+      const langs = [...new Set([...speechLanguages(), d[key]].filter(Boolean))].sort();
+      return bindDraft(modal, h('select', { cls: 'form-input' }, h('option', { value: '' }, d.parentId ? 'Same as the deck it’s inside' : 'Browser’s default'),
+        ...langs.map(l => h('option', { value: l }, languageName(l)))), key);
+    };
+    if (speech) {
+      box.appendChild(h('div', { cls: 'form-group' },
+        h('div', { cls: 'form-label' }, 'Read aloud in'),
+        h('div', { cls: 'exam-form-row' }, field('Fronts', langPicker('speechFront')), field('Backs', langPicker('speechBack'))),
+        h('div', { cls: 'form-hint' }, 'For Read aloud while studying. Pick the language each side is written in.')));
     }
     box.appendChild(field('Linked exam', examIn, inherited
       ? `Uses “${inherited.name}” from the deck it’s inside, unless you pick another here.`
@@ -3274,22 +3560,50 @@ function buildGenerateModal(modal, box, title, close) {
     const fileStatus = h('div', { cls: 'file-status', role: 'status' }, modal.fileStatus?.text || '');
     if (modal.fileStatus) fileStatus.style.color = modal.fileStatus.color;
     const fileInput  = h('input', { type: 'file', hidden: true, accept: '.pdf,.docx,.txt,.md,.markdown,application/pdf,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+    // Puts extracted text in the notes box (at most 120k characters) and says what was loaded.
+    const useText = (text, what) => {
+      if (!text.trim()) throw new Error('No text could be extracted from that file.');
+      d.input = text.slice(0, 120000);
+      modal.fileStatus = { text: `Loaded ${what} (${d.input.length.toLocaleString()} characters)${text.length > 120000 ? ' · cut to the first 120k' : ''}`, color: 'var(--accent)' };
+    };
     const handleFile = async file => {
       if (!file) return;
       modal.fileStatus = { text: `Reading ${file.name}…`, color: 'var(--text-2)' };
+      modal.pdf = null;
       render();
       try {
-        const text = await A.extractFileText(file);
-        if (!text.trim()) throw new Error('No text could be extracted from that file.');
-        const trimmed = text.length > 120000 ? text.slice(0, 120000) : text;
-        d.input = trimmed;
-        const kb = (file.size / 1024).toFixed(0);
-        modal.fileStatus = { text: `Loaded ${file.name} (${kb} KB, ${trimmed.length.toLocaleString()} chars)${text.length > 120000 ? ' · truncated to 120k chars' : ''}`, color: 'var(--accent)' };
+        if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+          const doc = await loadPdf(file);
+          modal.pdf = { doc, name: file.name, pages: doc.numPages };
+          Object.assign(d, { pdfFrom: '1', pdfTo: String(doc.numPages) });
+          useText(await pdfText(doc, 1, doc.numPages), `${file.name}, all ${plural(doc.numPages, 'page')}`);
+        } else {
+          useText(await A.extractFileText(file), file.name);
+        }
       } catch (e) {
         modal.fileStatus = { text: e.message || 'Failed to read file', color: 'var(--red)' };
       }
       render();
     };
+    // Just some pages of a loaded PDF, e.g. one chapter.
+    const usePages = async () => {
+      const { doc, name, pages } = modal.pdf;
+      const from = Math.max(1, Math.min(pages, parseInt(d.pdfFrom, 10) || 1));
+      const to = Math.max(from, Math.min(pages, parseInt(d.pdfTo, 10) || pages));
+      Object.assign(d, { pdfFrom: String(from), pdfTo: String(to) });
+      modal.fileStatus = { text: `Reading pages ${from}–${to}…`, color: 'var(--text-2)' };
+      render();
+      try { useText(await pdfText(doc, from, to), `${name}, ${from === to ? `page ${from}` : `pages ${from}–${to}`}`); }
+      catch (e) { modal.fileStatus = { text: e.message || 'Failed to read those pages', color: 'var(--red)' }; }
+      render();
+    };
+    const pageRange = modal.pdf ? h('div', { cls: 'inline-field pdf-range' },
+      h('span', { cls: 'form-hint', style: 'margin:0' }, 'Pages'),
+      bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '1', max: String(modal.pdf.pages), 'aria-label': 'First page' }), 'pdfFrom'),
+      h('span', { cls: 'form-hint', style: 'margin:0' }, 'to'),
+      bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '1', max: String(modal.pdf.pages), 'aria-label': 'Last page' }), 'pdfTo'),
+      h('span', { cls: 'form-hint', style: 'margin:0' }, `of ${modal.pdf.pages}`),
+      h('button', { cls: 'btn btn-ghost btn-sm', type: 'button', onclick: usePages }, 'Use these pages')) : null;
     fileInput.addEventListener('change', e => handleFile(e.target.files[0]));
     const dropZone = h('button', { cls: 'drop-zone', type: 'button', onclick: () => fileInput.click() },
       h('span', { html: I.upload }), h('span', {}, 'Click or drop a file: PDF, DOCX, TXT or MD'));
@@ -3308,9 +3622,12 @@ function buildGenerateModal(modal, box, title, close) {
       modal.count = count;
       render();
       try {
-        const cards = await A.generateCards(modal.deckId, modal.mode, text, count);
+        const [cards, existing] = await Promise.all([
+          A.generateCards(modal.deckId, modal.mode, text, count),
+          api.get(`/api/decks/${modal.deckId}/cards?subdecks=1`).catch(() => []),
+        ]);
         if (state.modal !== modal) return;   // closed while waiting
-        modal.cards = cards.map(c => ({ ...c, keep: true }));
+        modal.cards = flagDuplicates(cards, existing);
         modal.step = 'preview';
         modal.dirty = true;
       } catch (e) {
@@ -3326,7 +3643,7 @@ function buildGenerateModal(modal, box, title, close) {
     if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error));
     box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Source'), modeRow));
     box.appendChild(field(modal.mode === 'topic' ? 'Topic' : 'Notes', input));
-    if (modal.mode === 'notes') box.appendChild(h('div', { cls: 'drop-wrap' }, dropZone, fileInput, fileStatus));
+    if (modal.mode === 'notes') box.appendChild(h('div', { cls: 'drop-wrap' }, dropZone, fileInput, fileStatus, pageRange));
     box.appendChild(h('div', { cls: 'form-group inline-field' },
       h('label', { cls: 'form-label', for: countIn.id = countIn.id || `f${++fieldSeq}`, style: 'margin: 0;' }, 'How many cards?'),
       countIn,
@@ -3359,7 +3676,8 @@ function buildGenerateModal(modal, box, title, close) {
       toggle.checked = c.keep;
       const row = h('div', { cls: `generate-row${c.keep ? '' : ' discarded'}` },
         h('div', { cls: 'generate-row-check' }, toggle, h('span', {}, String(idx + 1))),
-        frontEl, backEl);
+        frontEl, backEl,
+        c.duplicateOf ? h('div', { cls: 'generate-dup' }, `Looks like ${c.duplicateOf.inDeck ? 'a card already in this deck' : 'another card here'}: “${noteText(c.duplicateOf.text).slice(0, 90)}”`) : null);
       toggle.addEventListener('change', () => {
         c.keep = toggle.checked;
         row.classList.toggle('discarded', !c.keep);
@@ -3382,7 +3700,9 @@ function buildGenerateModal(modal, box, title, close) {
 
     box.appendChild(title('Review generated cards'));
     box.appendChild(h('p', { cls: 'dialog-message' }, 'Untick any you don’t want and edit the rest in place, then add them to the deck.'));
-    box.appendChild(h('div', { cls: 'bulk-info' }, h('span', {}, countEl, ' of ', String(modal.cards.length), ' cards selected')));
+    const dups = modal.cards.filter(c => c.duplicateOf).length;
+    box.appendChild(h('div', { cls: 'bulk-info' }, h('span', {}, countEl, ' of ', String(modal.cards.length), ' cards selected',
+      dups ? ` · ${plural(dups, 'possible duplicate')} unticked` : '')));
     box.appendChild(list);
     box.appendChild(h('div', { cls: 'form-actions' },
       h('button', { cls: 'btn btn-ghost',   onclick: () => { modal.step = 'input'; modal.cards = []; modal.dirty = false; render(); } }, 'Start over'),
@@ -3474,6 +3794,10 @@ function viewShortcutsOverlay() {
           row('Again · Hard · Good · Easy', kbd('1'), kbd('2'), kbd('3'), kbd('4')),
           row('Undo last answer', kbd('Z')),
           row('Edit this card',  kbd('E')),
+          row('Read aloud',      kbd('R')),
+          row('Type answers on/off', kbd('T')),
+          row('Explain the answer', kbd('X')),
+          row('Quiz: choose',    kbd('1'), kbd('–'), kbd('4')),
         ),
       ),
       h('div', { cls: 'shortcuts-section' },
@@ -3590,10 +3914,19 @@ document.addEventListener('keydown', e => {
   gPending = false;
 
   if (state.view === 'study' && state.study?.current) {
+    const s = state.study;
     // Space/Enter on a focused button should press it, not flip the card.
     const onButton = e.target.matches?.('button, a');
-    if ((e.key === ' ' || e.key === 'Enter') && !onButton && !state.study.isFlipped) { e.preventDefault(); A.flipCard(); return; }
-    if (state.study.isFlipped && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); A.rateCard(parseInt(e.key, 10)); return; }
+    if (s.mode === 'choice') {
+      if (s.chosen == null && ['1', '2', '3', '4'].includes(e.key)) { e.preventDefault(); A.choose(parseInt(e.key, 10) - 1); return; }
+      if (s.chosen != null && (e.key === ' ' || e.key === 'Enter') && !onButton) { e.preventDefault(); A.nextQuestion(); return; }
+    } else {
+      if ((e.key === ' ' || e.key === 'Enter') && !onButton && !s.isFlipped) { e.preventDefault(); A.flipCard(); return; }
+      if (s.isFlipped && ['1','2','3','4'].includes(e.key)) { e.preventDefault(); A.rateCard(parseInt(e.key, 10)); return; }
+    }
+    if (e.key === 'r' || e.key === 'R') { e.preventDefault(); readAloud(s, s.isFlipped ? 'answer' : 'question'); return; }
+    if (e.key === 't' || e.key === 'T') { e.preventDefault(); A.toggleTyping(); return; }
+    if ((e.key === 'x' || e.key === 'X') && s.isFlipped) { e.preventDefault(); A.explain(); return; }
     if (e.key === 'z' || e.key === 'Z') { e.preventDefault(); A.undoAnswer(); return; }
     if (e.key === 'e' || e.key === 'E') { e.preventDefault(); A.editCurrentCard(); return; }
     return;

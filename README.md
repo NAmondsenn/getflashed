@@ -48,6 +48,10 @@ What you write is a *note*; the cards made from it are what you study, each with
 - Bulk add treats any line containing a cloze as a cloze note; the other lines can be basic or basic + reverse.
 - **Pictures:** paste or drop an image into a card (or use *Image…* in the editor). PNG, JPEG, GIF and WebP up to 5 MB each, within a per-account quota (`MEDIA_QUOTA_MB`). They're stored in the database, so backups include them, and only you can see them. Images no card uses any more are deleted after a day.
 
+## Generating cards with AI
+
+*Generate with AI* on a deck page turns notes, a topic, or a PDF, Word or text file into cards you review before adding. For a PDF you can pick a page range (one chapter, say). Generated cards that look like ones already in the deck (or each other) are marked and left unticked.
+
 ## Importing and backing up
 
 Menu → **Import…** (or Settings → *Import or restore…*) takes any of these:
@@ -71,6 +75,10 @@ A deck can sit inside another (*Sub-deck* on a deck page, or *Inside* when editi
 - **Exam prep** opens a week before an exam (on the deck page and the Exams page): a practice session of the studied cards you're least likely to remember on the day, ranked by their predicted recall at the exam's start time.
 - A **study day** starts at 04:00 in your own time zone, so late-night sessions count towards the right day and your streak.
 - **Practice** (Practice all, Reverse, Retry missed) lets you go over cards without changing when they're due.
+- **Quiz** (on a deck page): multiple choice, picking each answer from four (the others come from the deck's other cards). It's practice, so it doesn't change the schedule.
+- **Type answers** (the *Type* button while studying, or **T**): type each answer before revealing it, and see letter by letter how it compares (case and accents don't count). The grade it earned is highlighted.
+- **Read aloud** (or **R** for the current side): reads each side as it appears, using the browser's voices. Set the language of a deck's fronts and backs in its Edit dialog; sub-decks use their parent's.
+- **Explain this answer** (or **X**, after revealing a card): asks your AI provider for a short explanation of why the answer is right.
 - Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.
 - While studying, **Z** undoes the last answer and **E** edits the current card. Press **?** anywhere for all keyboard shortcuts.
 - **Stats** (header, or **g s**): a year of daily activity, current and longest streak, how much you remembered each week against your target, reviews due over the next 30 days, how you used the four buttons, time studied, a table per deck, and the cards you forget most. Each chart can also be shown as a table.

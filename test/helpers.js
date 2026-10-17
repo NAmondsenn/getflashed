@@ -83,17 +83,24 @@ async function signedIn(base, defaults = {}) {
   return c;
 }
 
-// A stand-in for the Anthropic and OpenAI APIs: keys containing "good" are accepted,
-// and message requests get two fixed cards back.
+// A stand-in for the Anthropic and OpenAI APIs: keys containing "good" are accepted. A
+// request to explain a card gets an explanation that quotes the prompt's question; any
+// other message request gets two fixed cards back.
 function startMockProvider() {
   const server = http.createServer((req, res) => {
-    req.resume();
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
       const key = req.headers['x-api-key'] || String(req.headers.authorization || '').replace(/^Bearer /, '');
       res.setHeader('content-type', 'application/json');
       if (!key.includes('good')) { res.statusCode = 401; return res.end('{"error":{"type":"authentication_error"}}'); }
       if (req.method === 'GET' && req.url === '/v1/models') return res.end('{"data":[]}');
       if (req.method === 'POST' && req.url === '/v1/messages') {
+        const prompt = JSON.parse(body).messages?.[0]?.content ?? '';
+        if (prompt.includes('Explain the answer')) {
+          const question = prompt.match(/Question:\n"""\n([\s\S]*?)\n"""/)?.[1] ?? '';
+          return res.end(JSON.stringify({ content: [{ type: 'text', text: `**Because** of how "${question}" works.` }] }));
+        }
         const cards = { cards: [{ front: 'Mitochondria', back: 'Makes ATP.' }, { front: 'Ribosome', back: 'Makes proteins.' }] };
         return res.end(JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(cards) }] }));
       }

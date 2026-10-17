@@ -622,6 +622,19 @@ describe('AI provider', () => {
     assert.equal(r.json.cards.length, 2);
   });
 
+  test('"Explain this answer" asks the model about the card as it is studied', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'Geography' })).json;
+    const note = (await c('POST', `/api/decks/${deck.id}/notes`, { template: 'cloze', front: 'The {{c1::Nile}} is in Africa' })).json;
+    assert.equal((await c('POST', `/api/cards/${note.cards[0].id}/explain`)).status, 400);   // no key yet
+    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
+    const r = await c('POST', `/api/cards/${note.cards[0].id}/explain`);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.explanation, '**Because** of how "The […] is in Africa" works.');   // the cloze is hidden in the question
+    const other = await signedIn(srv.base, visitor());
+    assert.equal((await other('POST', `/api/cards/${note.cards[0].id}/explain`)).status, 404);
+  });
+
   test('an unreachable provider still lets you save, with a warning', async () => {
     const offline = await startServer({ ALLOW_SIGNUP: 'true' });   // providers point at a closed port
     try {
