@@ -64,6 +64,7 @@ A deck can sit inside another (*Sub-deck* on a deck page, or *Inside* when editi
 - **Practice** (Practice all, Reverse, Retry missed) lets you go over cards without changing when they're due.
 - Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.
 - While studying, **Z** undoes the last answer and **E** edits the current card. Press **?** anywhere for all keyboard shortcuts.
+- **Stats** (header, or **g s**): a year of daily activity, current and longest streak, how much you remembered each week against your target, reviews due over the next 30 days, how you used the four buttons, time studied, a table per deck, and the cards you forget most. Each chart can also be shown as a table.
 - Deleting decks, cards or exams can be undone for a few seconds from the message that appears.
 
 ## Configuration

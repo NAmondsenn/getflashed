@@ -139,6 +139,52 @@ describe('studying', () => {
   });
 });
 
+describe('stats page', () => {
+  let srv;
+  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  after(() => srv.stop());
+
+  test('activity, streaks, retention, forecast, buttons, time, decks and most-forgotten cards', async () => {
+    const tz = 'America/New_York';
+    const c = await signedIn(srv.base, visitor(tz));
+    const me = (await c('GET', '/api/auth/me')).json;
+    const deck = await deckWithCards(c, 3);
+    const [a, b, d] = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
+    const now = Date.now();
+    const day = n => S.addStudyDays(now, -n, tz) + 60 * 1000;   // 04:01 on the study day n days ago
+    const db = new Database(path.join(srv.dataDir, 'data.db'));
+    const insert = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, duration_ms)
+      VALUES (?, ?, ?, ?, 0, 0, ?, ?)`);
+    insert.run(a, me.id, 3, 'review', now - 1000, 30000);
+    insert.run(a, me.id, 4, 'practice', now - 500, 5000);
+    insert.run(a, me.id, 1, 'review', day(1), 60000);
+    insert.run(b, me.id, 3, 'new', day(2), null);
+    for (const n of [10, 11, 12, 13]) insert.run(b, me.id, 2, 'learning', day(n), 1000);
+    db.prepare("UPDATE cards SET state = 'review', due = ?, lapses = 5 WHERE id = ?").run(S.addStudyDays(now, 1, tz) + 3600e3, d);
+    db.prepare('UPDATE cards SET lapses = 2 WHERE id = ?').run(a);
+    db.close();
+
+    const s = (await c('GET', '/api/stats/detail')).json;
+    assert.deepEqual(s.streak, { current: 3, longest: 4 });
+    assert.equal(s.activity.length, 7);
+    assert.deepEqual(s.activity.at(-1), { day: S.studyDayStart(now, tz), reviews: 2, minutes: 1 });
+    assert.equal(s.retention.length, 12);
+    assert.deepEqual([s.retention.at(-1).reviews, s.retention.at(-1).recalled], [2, 1]);
+    assert.equal(s.retention.at(-2).reviews, 0);
+    assert.equal(s.forecast.length, 30);
+    assert.deepEqual(s.forecast.slice(0, 3).map(f => f.due), [0, 1, 0]);
+    assert.deepEqual(s.buttons, { learning: [0, 4, 1, 0], review: [1, 0, 1, 0] });
+    assert.deepEqual([s.time.today, s.time.week, s.time.total], [35000, 95000, 99000]);
+    assert.equal(s.time.studyDays30, 7);
+    assert.deepEqual(s.decks.map(x => [x.cards, x.reviews30, x.recalled30, x.young]), [[3, 2, 1, 1]]);
+    assert.deepEqual(s.forgotten.map(x => [x.id, x.lapses]), [[d, 5], [a, 2]]);
+    assert.equal(s.desiredRetention, 0.9);
+    assert.deepEqual(s.retention30, { reviews: 2, recalled: 1 });
+    await c('POST', '/api/cards/delete', { ids: [a, d] });
+    assert.deepEqual((await c('GET', '/api/stats/detail')).json.retention30, s.retention30);
+  });
+});
+
 describe('notes and card types', () => {
   let srv;
   before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });

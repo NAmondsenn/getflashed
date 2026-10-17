@@ -1316,6 +1316,98 @@ app.get('/api/stats', requireAuth, (req, res) => {
   });
 });
 
+// Everything the stats page shows, in the learner's time zone.
+//   activity:  answers and minutes per study day, last 365 days (oldest first; days with none left out)
+//   streak:    current and longest run of study days with at least one answer
+//   retention: per week (last 12, oldest first), review answers and how many weren't "Again"
+//   forecast:  reviews due on each of the next 30 days (today includes overdue ones)
+//   buttons:   answers per button in the last 30 days, for new/learning cards and for reviews
+//   time:      milliseconds spent answering today, in the last 7 and 30 days, and in all
+//   decks:     per deck, its own cards by state, due today, and the last 30 days' reviews
+//   forgotten: the 10 cards forgotten most often
+app.get('/api/stats/detail', requireAuth, (req, res) => {
+  const userId = req.session.userId;
+  const now = Date.now();
+  const tz = req.tz;
+  const today = Scheduler.studyDayStart(now, tz);
+  const daysAgo = n => Scheduler.addStudyDays(now, -n, tz);
+
+  // Every answer, oldest first, bucketed by study day as the day boundaries advance.
+  const answers = db.prepare('SELECT ts, rating, kind, duration_ms FROM reviews WHERE user_id = ? ORDER BY ts').all(userId);
+  const byDay = new Map();   // study-day start → { reviews, ms }
+  let dayStart = answers.length ? Scheduler.studyDayStart(answers[0].ts, tz) : today;
+  let next = Scheduler.addStudyDays(dayStart, 1, tz);
+  for (const a of answers) {
+    if (a.ts >= next) { dayStart = Scheduler.studyDayStart(a.ts, tz); next = Scheduler.addStudyDays(dayStart, 1, tz); }
+    const d = byDay.get(dayStart) ?? { reviews: 0, ms: 0 };
+    d.reviews++;
+    d.ms += a.duration_ms ?? 0;
+    byDay.set(dayStart, d);
+  }
+
+  // Streaks: consecutive study days. Today without answers yet doesn't break the current one.
+  const days = [...byDay.keys()];
+  let longest = 0, run = 0, prev = null;
+  for (const d of days) {
+    run = prev != null && Scheduler.studyDaysBetween(prev, d, tz) === 1 ? run + 1 : 1;
+    longest = Math.max(longest, run);
+    prev = d;
+  }
+  let current = 0;
+  for (let k = byDay.has(today) ? 0 : 1; current < 3650 && byDay.has(daysAgo(k)); k++) current++;
+
+  const yearAgo = daysAgo(364);
+  const activity = days.filter(d => d >= yearAgo).map(d => ({ day: d, reviews: byDay.get(d).reviews, minutes: Math.round(byDay.get(d).ms / 60000) }));
+
+  // Twelve weeks of seven study days, the last one ending today.
+  const bounds = Array.from({ length: 13 }, (_, j) => daysAgo(7 * (12 - j) - 1));
+  const retention = bounds.slice(0, 12).map((start, i) => {
+    const inWeek = answers.filter(a => a.kind === 'review' && a.ts >= start && a.ts < bounds[i + 1]);
+    return { start, reviews: inWeek.length, recalled: inWeek.filter(a => a.rating > 1).length };
+  });
+
+  const horizon = Scheduler.addStudyDays(now, 30, tz);
+  const dues = db.prepare(`SELECT c.due FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE d.user_id = ? AND c.state != 'new' AND c.suspended = 0 AND c.due < ?`).all(userId, horizon).map(r => r.due);
+  const forecast = Array.from({ length: 30 }, (_, i) => {
+    const start = Scheduler.addStudyDays(now, i, tz), end = Scheduler.addStudyDays(now, i + 1, tz);
+    return { day: start, due: dues.filter(t => (i === 0 || t >= start) && t < end).length };
+  });
+
+  const monthAgo = daysAgo(29);
+  const recent = answers.filter(a => a.ts >= monthAgo && a.kind !== 'practice');
+  const recentReviews = recent.filter(a => a.kind === 'review');
+  const retention30 = { reviews: recentReviews.length, recalled: recentReviews.filter(a => a.rating > 1).length };
+  const split = list => [1, 2, 3, 4].map(r => list.filter(a => a.rating === r).length);
+  const buttons = { learning: split(recent.filter(a => a.kind !== 'review')), review: split(recent.filter(a => a.kind === 'review')) };
+
+  const msSince = start => answers.reduce((n, a) => n + (a.ts >= start ? a.duration_ms ?? 0 : 0), 0);
+  const time = { today: msSince(today), week: msSince(daysAgo(6)), month: msSince(monthAgo), total: msSince(0),
+    studyDays30: days.filter(d => d >= monthAgo).length };
+
+  const summaries = new Map(deckSummaries(userId, now, tz).map(d => [d.id, d]));
+  const perDeck = new Map(db.prepare(`SELECT c.deck_id AS id,
+      SUM(c.state = 'review' AND c.interval < 21) AS young, SUM(c.state = 'review' AND c.interval >= 21) AS mature
+    FROM cards c JOIN decks d ON d.id = c.deck_id WHERE d.user_id = ? GROUP BY c.deck_id`).all(userId).map(r => [r.id, r]));
+  const recentByDeck = new Map(db.prepare(`SELECT c.deck_id AS id, SUM(r.kind = 'review') AS reviews,
+      SUM(r.kind = 'review' AND r.rating > 1) AS recalled, SUM(COALESCE(r.duration_ms, 0)) AS ms
+    FROM reviews r JOIN cards c ON c.id = r.card_id WHERE r.user_id = ? AND r.ts >= ? GROUP BY c.deck_id`).all(userId, monthAgo).map(r => [r.id, r]));
+  const decks = [...summaries.values()].map(d => ({
+    id: d.id, parentId: d.parentId, name: d.name,
+    cards: d.cardCount, new: d.newTotal, suspended: d.suspendedCount,
+    young: perDeck.get(d.id)?.young ?? 0, mature: perDeck.get(d.id)?.mature ?? 0,
+    dueToday: d.dueCount, reviews30: recentByDeck.get(d.id)?.reviews ?? 0, recalled30: recentByDeck.get(d.id)?.recalled ?? 0,
+    minutes30: Math.round((recentByDeck.get(d.id)?.ms ?? 0) / 60000),
+  }));
+
+  const forgotten = db.prepare(`SELECT c.*, d.name AS deck_name FROM cards c JOIN decks d ON d.id = c.deck_id
+    WHERE d.user_id = ? AND c.lapses > 0 ORDER BY c.lapses DESC, c.last_review DESC LIMIT 10`).all(userId)
+    .map(c => ({ ...mapCard(c), deckName: c.deck_name }));
+
+  res.json({ today, activity, streak: { current, longest }, retention, retention30, forecast, buttons, time, decks, forgotten,
+    desiredRetention: schedulingPrefs(userId).retention });
+});
+
 // ── Search ────────────────────────────────────────────────────────────────────
 app.get('/api/search', requireAuth, (req, res) => {
   const raw = typeof req.query.q === 'string' ? req.query.q : '';

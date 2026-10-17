@@ -21,16 +21,21 @@ let state = {
   searchResults: { decks: [], cards: [] },
   searchIndex: 0,
   searchLoading: false,
+  statsDetail: null,        // /api/stats/detail, for the stats page
+  statsError: null,
 };
 
 let searchDebounce = null;
 let countdownTicker = null;
+let authEpoch = 0;
+let statsRequest = 0;
 
 // ── API ────────────────────────────────────────────────────────────────────
 // The server uses the browser's time zone for "today", streaks and due dates.
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const api = {
   async req(method, url, body, { keepalive = false } = {}) {
+    const epoch = authEpoch;
     const opts = { method, credentials: 'same-origin', keepalive, headers: { 'X-Timezone': TZ } };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
@@ -39,6 +44,7 @@ const api = {
     const r = await fetch(url, opts);
     // Proxies (e.g. Cloudflare when the server is down) answer with HTML, not JSON.
     const data = await r.json().catch(() => null);
+    if (epoch !== authEpoch) throw Object.assign(new Error('Account changed. Please try again.'), { stale: true });
     if (!r.ok) throw Object.assign(new Error(data?.error || `Request failed (${r.status})`), { status: r.status });
     if (data === null) throw new Error('Unexpected response from the server');
     return data;
@@ -224,17 +230,22 @@ const examOf = deck => deck?.effectiveExamId ? state.exams.find(e => e.id === de
 // queue survives a reload (localStorage), and each answer carries a client id so a
 // retry after a lost response is never counted twice.
 const reviewSync = {
-  queue: [], busy: false, failures: 0, timer: null, userId: null,
+  queue: [], busy: false, failures: 0, timer: null, userId: null, generation: 0,
   key() { return `gf.pendingAnswers.${this.userId}`; },
   load(userId) {
+    this.generation++;
+    this.busy = false;
     clearTimeout(this.timer);
     this.userId = userId;
     this.paused = false;
     try { this.queue = JSON.parse(localStorage.getItem(this.key()) || '[]'); } catch { this.queue = []; }
+    if (!Array.isArray(this.queue)) this.queue = [];
     this.run();
   },
   // On sign-out: stop sending. Unsaved answers stay in localStorage for that account.
   unload() {
+    this.generation++;
+    this.busy = false;
     clearTimeout(this.timer);
     this.queue = [];
     this.userId = null;
@@ -255,12 +266,14 @@ const reviewSync = {
   async run() {
     if (this.busy || this.paused || !this.queue.length || !this.userId) return;
     this.busy = true;
+    const generation = this.generation;
     clearTimeout(this.timer);
     while (this.queue.length && this.userId) {
       const { cardId, rating, practice, clientId, durationMs = null } = this.queue[0];
       try {
         await api.post(`/api/cards/${cardId}/review`, { rating, practice, clientId, durationMs });
       } catch (e) {
+        if (generation !== this.generation) return;
         if (e.status === 401) {
           // Signed out elsewhere (or the session expired): keep the answers for the next sign-in.
           this.paused = true;
@@ -275,6 +288,7 @@ const reviewSync = {
         }
         toast(`An answer couldn't be saved: ${e.message}`, { type: 'error' });   // e.g. the card was deleted meanwhile
       }
+      if (generation !== this.generation) return;
       this.queue.shift();
       this.failures = 0;
       this.save();
@@ -382,13 +396,16 @@ function trapTab(e, container) {
 const pendingDeletes = new Map();
 const hiddenIds = () => new Set([...pendingDeletes.values()].flatMap(p => p.ids));
 function deleteWithUndo({ ids, message, apply, revert, commit }) {
+  const epoch = authEpoch;
   const key = newId();
   apply();
   render();
   const run = async (keepalive = false) => {
     pendingDeletes.delete(key);
+    if (epoch !== authEpoch) return;
     try { await commit(keepalive); }
     catch (e) {
+      if (epoch !== authEpoch) return;
       if (keepalive) return;
       revert();
       render();
@@ -399,6 +416,7 @@ function deleteWithUndo({ ids, message, apply, revert, commit }) {
   const timer = setTimeout(run, 6000);
   pendingDeletes.set(key, { ids, timer, run });
   toast(message, { duration: 6000, action: { label: 'Undo', run: () => {
+    if (epoch !== authEpoch) return;
     clearTimeout(timer);
     pendingDeletes.delete(key);
     revert();
@@ -414,6 +432,7 @@ window.addEventListener('pagehide', () => {
 const paths = {
   home:  '/',
   exams: '/exams',
+  stats: '/stats',
   deck:  id => `/deck/${id}`,
   study: id => id ? `/deck/${id}/study` : '/study',
 };
@@ -444,8 +463,9 @@ async function route() {
   if (state.study) { state.study = null; reviewSync.flush(3000).then(() => refreshCounts()); }
   if ((m = path.match(/^\/deck\/([\w-]+)$/))) return showDeck(m[1]);
   state.activeDeck = null;
-  state.view = path === '/exams' ? 'exams' : 'home';
-  if (path !== '/exams' && path !== '/') history.replaceState(null, '', '#/');
+  state.view = path === '/exams' ? 'exams' : path === '/stats' ? 'stats' : 'home';
+  if (path !== '/exams' && path !== '/stats' && path !== '/') history.replaceState(null, '', '#/');
+  if (state.view === 'stats') loadStats();
   render();
   window.scrollTo(0, 0);
 }
@@ -529,6 +549,7 @@ const I = {
   more:     `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`,
   undo:     `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`,
   x:        `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
+  chart:    `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="20"/><line x1="7" y1="16" x2="7" y2="11"/><line x1="12" y1="16" x2="12" y2="6"/><line x1="17" y1="16" x2="17" y2="9"/></svg>`,
   book:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
 };
 const LOGO_MARK = `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M4 6 Q 4 4, 6 4 L 18 4 Q 20 4, 20 6 L 20 18 Q 20 20, 18 20 L 6 20 Q 4 20, 4 18 Z" stroke="currentColor" stroke-width="1.4" fill="rgba(74,143,98,0.08)"/><path d="M8 9 L 15 9 M 8 12 L 16 12 M 8 15 L 13 15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.75"/><circle cx="6.5" cy="6.5" r="0.9" fill="#c8533a"/></svg>`;
@@ -1233,9 +1254,15 @@ async function postCardsInBatches(deckId, cards, batchSize = 500) {
 }
 
 function signedOut() {
+  authEpoch++;
+  statsRequest++;
+  clearTimeout(searchDebounce);
+  for (const pending of pendingDeletes.values()) clearTimeout(pending.timer);
+  pendingDeletes.clear();
   reviewSync.unload();
   Object.assign(state, { user: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'auth',
-    authMode: 'login', overlay: null, settings: null, modal: null, menuOpen: false });
+    authMode: 'login', overlay: null, settings: null, modal: null, menuOpen: false, statsDetail: null, statsError: null,
+    cardView: null, focusCardId: null, searchQuery: '', searchResults: { decks: [], cards: [] }, searchLoading: false });
   history.replaceState(null, '', '#/');
   api.get('/api/auth/config').then(c => { state.signupOpen = c.signupOpen; render(); }).catch(() => render());
 }
@@ -1492,6 +1519,7 @@ function viewAuth() {
 
 function buildHeader() {
   const onExams = state.view === 'exams';
+  const onStats = state.view === 'stats';
   return h('header', { cls: 'header' },
     h('a', { cls: 'logo', href: '#/', 'aria-label': 'GetFlashed: all decks' },
       h('span', { cls: 'logo-mark', html: LOGO_MARK }),
@@ -1502,6 +1530,8 @@ function buildHeader() {
         h('span', { cls: 'search-label' }, 'Search decks and cards…'),
         h('kbd', { cls: 'kbd-hint' }, `${cmdKey} K`),
       ),
+      h('a', { cls: `btn btn-ghost${onStats ? ' current' : ''}`, href: '#/stats', 'aria-current': onStats ? 'page' : null, 'aria-label': 'Stats' },
+        h('span', { html: I.chart }), h('span', { cls: 'btn-label' }, 'Stats')),
       h('a', { cls: `btn btn-ghost${onExams ? ' current' : ''}`, href: '#/exams', 'aria-current': onExams ? 'page' : null, 'aria-label': 'Exams' },
         h('span', { html: I.calendar }), h('span', { cls: 'btn-label' }, 'Exams')),
       h('button', { cls: 'btn btn-primary', 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
@@ -2231,6 +2261,325 @@ function viewExams() {
   return wrap;
 }
 
+// ── Stats page ─────────────────────────────────────────────────────────────
+// Charts are drawn after each render, at the width their box actually has (and again when
+// the window is resized). Colours: one series per chart in the categorical slot-1 blue, and
+// a four-step blue ramp for the activity heatmap, both checked against the dark surface.
+// Every chart has a table view, so no value is only reachable by hovering.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const svgEl = (tag, attrs = {}, ...kids) => {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v);
+  for (const kid of kids) if (kid != null) e.appendChild(typeof kid === 'string' ? document.createTextNode(kid) : kid);
+  return e;
+};
+const fmtMinutes = ms => {
+  const m = Math.round(ms / 60000);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+};
+const pct = (part, whole) => whole ? Math.round(100 * part / whole) : null;
+const shortDay = ts => new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+
+// One tooltip for every chart, outside #app so re-rendering never strands it. Rows are
+// { value, label }: the value leads, the label follows.
+const vizTip = {
+  el: null,
+  show(rows, x, y) {
+    if (!this.el) { this.el = h('div', { cls: 'viz-tip', role: 'status' }); document.body.appendChild(this.el); }
+    this.el.replaceChildren(...rows.map(r => h('div', { cls: 'viz-tip-row' }, h('strong', {}, r.value), r.label ? h('span', {}, r.label) : null)));
+    this.el.hidden = false;
+    const { width, height } = this.el.getBoundingClientRect();
+    this.el.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, x + 12))}px`;
+    this.el.style.top = `${Math.max(8, y - height - 12)}px`;
+  },
+  hide() { if (this.el) this.el.hidden = true; },
+};
+// Shows the tooltip for a mark on hover and on keyboard focus.
+function withTip(mark, rows) {
+  mark.addEventListener('pointermove', e => vizTip.show(rows(), e.clientX, e.clientY));
+  mark.addEventListener('pointerleave', () => vizTip.hide());
+  mark.addEventListener('focus', () => { const r = mark.getBoundingClientRect(); vizTip.show(rows(), r.left + r.width / 2, r.top); });
+  mark.addEventListener('blur', () => vizTip.hide());
+  return mark;
+}
+// A column or bar with a 4px rounded data end and a square base.
+function roundedBar(x, y, w, h, { horizontal = false } = {}) {
+  const r = Math.max(0, Math.min(4, horizontal ? h / 2 : w / 2, horizontal ? w : h));
+  const d = horizontal
+    ? `M${x},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + h - r} Q${x + w},${y + h} ${x + w - r},${y + h} H${x} Z`
+    : `M${x},${y + h} V${y + r} Q${x},${y} ${x + r},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + h} Z`;
+  return svgEl('path', { d, class: 'viz-mark' });
+}
+// Clean axis maximum and ticks for counts: 0 / 5 / 10, 0 / 50 / 100, …
+function niceTicks(max, count = 4) {
+  if (max <= 0) return [0, 1];
+  const raw = max / count, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map(m => m * mag).find(s => s >= raw);
+  return Array.from({ length: Math.ceil(max / step) + 1 }, (_, i) => i * step);
+}
+const compact = n => n >= 1000 ? `${+(n / 1000).toFixed(1)}K` : String(n);
+
+// Study days from `from` to today, as study-day start times.
+function studyDaysBack(n) {
+  const t = Date.now();
+  return Array.from({ length: n }, (_, i) => Scheduler.addStudyDays(t, i - n + 1, TZ));
+}
+
+const charts = {
+  // Answers per study day: weeks as columns, Monday to Sunday down each one.
+  heatmap(el, width) {
+    const st = state.statsDetail;
+    const weeks = width < 560 ? 26 : 53;
+    const byDay = new Map(st.activity.map(a => [a.day, a]));
+    const weekday = ts => (new Date(Scheduler.dayKey(ts, TZ) + 'T12:00:00Z').getUTCDay() + 6) % 7;   // Monday = 0
+    const days = studyDaysBack(weeks * 7);
+    const offset = days.length - 1 - (weeks - 1) * 7 - weekday(days[days.length - 1]);
+    const shown = days.slice(Math.max(0, offset));
+    const values = shown.map(d => byDay.get(d)?.reviews ?? 0).filter(v => v > 0).sort((a, b) => a - b);
+    const q = p => values.length ? values[Math.min(values.length - 1, Math.floor(p * values.length))] : 0;
+    const cuts = [q(0.25), q(0.5), q(0.75)];
+    const level = v => !v ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4;
+    const left = 30, top = 18, gap = 2;
+    const cell = Math.max(6, Math.min(14, Math.floor((width - left) / weeks) - gap));
+    const svg = svgEl('svg', { width: left + weeks * (cell + gap), height: top + 7 * (cell + gap), class: 'viz-svg', role: 'img',
+      'aria-label': `Answers per day over the last ${weeks} weeks. The table below has the numbers.` });
+    ['Mon', 'Wed', 'Fri'].forEach((label, i) => svg.appendChild(svgEl('text', { x: 0, y: top + (i * 2) * (cell + gap) + cell - 2, class: 'viz-axis-label' }, label)));
+    shown.forEach((d, i) => {
+      const col = Math.floor(i / 7), row = weekday(d);
+      // Each month is named above the week of its first Monday, so a part-month at the start isn't.
+      if (row === 0 && new Date(d).getDate() <= 7 && col < weeks - 2) {
+        svg.appendChild(svgEl('text', { x: left + col * (cell + gap), y: 11, class: 'viz-axis-label' }, new Date(d).toLocaleDateString(undefined, { month: 'short' })));
+      }
+      const a = byDay.get(d);
+      const rect = svgEl('rect', { x: left + col * (cell + gap), y: top + row * (cell + gap), width: cell, height: cell, rx: 2, class: `heat heat-${level(a?.reviews ?? 0)}` });
+      svg.appendChild(withTip(rect, () => [
+        { value: a ? plural(a.reviews, 'answer') : 'No answers', label: fmtDay(d) },
+        ...(a?.minutes ? [{ value: fmtMinutes(a.minutes * 60000), label: 'studying' }] : []),
+      ]));
+    });
+    const legend = h('div', { cls: 'viz-legend' }, h('span', {}, 'Less'),
+      ...[0, 1, 2, 3, 4].map(l => h('span', { cls: `heat-key heat-${l}`, 'aria-hidden': 'true' })), h('span', {}, 'More'));
+    el.replaceChildren(svg, legend);
+  },
+
+  // Reviews falling due on each of the next 30 days.
+  forecast(el, width) {
+    const data = state.statsDetail.forecast;
+    const left = 34, bottom = 22, top = 16, height = 170;
+    const plotW = Math.max(120, width - left - 4), plotH = height - top - bottom;
+    const ticks = niceTicks(Math.max(...data.map(d => d.due)));
+    const max = ticks[ticks.length - 1];
+    const y = v => top + plotH - (v / max) * plotH;
+    const band = plotW / data.length;
+    const barW = Math.max(2, Math.min(24, band - 2));
+    const svg = svgEl('svg', { width, height, class: 'viz-svg', role: 'img', 'aria-label': 'Reviews due on each of the next 30 days. The table below has the numbers.' });
+    for (const t of ticks) {
+      svg.appendChild(svgEl('line', { x1: left, x2: left + plotW, y1: y(t), y2: y(t), class: t ? 'viz-grid' : 'viz-baseline' }));
+      svg.appendChild(svgEl('text', { x: left - 6, y: y(t) + 4, class: 'viz-axis-label', 'text-anchor': 'end' }, compact(t)));
+    }
+    const peak = data.reduce((best, d, i) => d.due > data[best].due ? i : best, 0);
+    data.forEach((d, i) => {
+      const x = left + i * band + (band - barW) / 2;
+      if (d.due) svg.appendChild(roundedBar(x, y(d.due), barW, y(0) - y(d.due)));
+      if (i === peak && d.due) svg.appendChild(svgEl('text', { x: x + barW / 2, y: y(d.due) - 5, class: 'viz-value', 'text-anchor': 'middle' }, String(d.due)));
+      if (i === 0 || i % 7 === 0) svg.appendChild(svgEl('text', { x: left + i * band + band / 2, y: height - 6, class: 'viz-axis-label', 'text-anchor': 'middle' }, i ? shortDay(d.day) : 'Today'));
+      const hit = svgEl('rect', { x: left + i * band, y: top, width: band, height: plotH, class: 'viz-hit', tabindex: '0',
+        'aria-label': `${i ? fmtDay(d.day) : 'Today'}: ${plural(d.due, 'review')}` });
+      svg.appendChild(withTip(hit, () => [{ value: plural(d.due, 'review'), label: i ? fmtDay(d.day) : 'Today (with overdue ones)' }]));
+    });
+    el.replaceChildren(svg);
+  },
+
+  // Share of reviews remembered each week, against the target recall.
+  retention(el, width) {
+    const st = state.statsDetail;
+    const weeks = st.retention.map(w => ({ ...w, rate: w.reviews ? w.recalled / w.reviews : null }));
+    const rates = weeks.map(w => w.rate).filter(r => r != null);
+    const left = 40, right = 64, top = 14, bottom = 22, height = 170;
+    const plotW = Math.max(120, width - left - right), plotH = height - top - bottom;
+    // From 50% (or lower, in quarters, if a week was worse) to 100%.
+    const lo = Math.min(0.5, Math.floor(Math.min(st.desiredRetention, ...rates) * 4) / 4);
+    const y = v => top + plotH - ((v - lo) / (1 - lo)) * plotH;
+    const x = i => left + (weeks.length === 1 ? plotW / 2 : (i / (weeks.length - 1)) * plotW);
+    const svg = svgEl('svg', { width, height, class: 'viz-svg', role: 'img', 'aria-label': 'Share of reviews remembered each week. The table below has the numbers.' });
+    for (let k = 0; lo + k * 0.25 <= 1.0001; k++) {
+      const t = lo + k * 0.25;
+      svg.appendChild(svgEl('line', { x1: left, x2: left + plotW, y1: y(t), y2: y(t), class: t === lo ? 'viz-baseline' : 'viz-grid' }));
+      svg.appendChild(svgEl('text', { x: left - 6, y: y(t) + 4, class: 'viz-axis-label', 'text-anchor': 'end' }, `${Math.round(t * 100)}%`));
+    }
+    svg.appendChild(svgEl('line', { x1: left, x2: left + plotW, y1: y(st.desiredRetention), y2: y(st.desiredRetention), class: 'viz-reference' }));
+    svg.appendChild(svgEl('text', { x: left + plotW + 6, y: y(st.desiredRetention) + 4, class: 'viz-axis-label' }, `Target ${Math.round(st.desiredRetention * 100)}%`));
+    // The line breaks over weeks without reviews.
+    let d = '';
+    weeks.forEach((w, i) => { if (w.rate != null) d += `${d && weeks[i - 1]?.rate != null ? 'L' : 'M'}${x(i)},${y(w.rate)} `; });
+    if (d) svg.appendChild(svgEl('path', { d, class: 'viz-line' }));
+    weeks.forEach((w, i) => { if (w.rate != null) svg.appendChild(svgEl('circle', { cx: x(i), cy: y(w.rate), r: 4, class: 'viz-dot' })); });
+    const last = weeks.map((w, i) => [w, i]).filter(([w]) => w.rate != null).pop();
+    if (last) svg.appendChild(svgEl('text', { x: x(last[1]) - 6, y: y(last[0].rate) - 9, class: 'viz-value', 'text-anchor': 'end' }, `${Math.round(last[0].rate * 100)}%`));
+    for (const i of [0, Math.floor((weeks.length - 1) / 2), weeks.length - 1]) {
+      svg.appendChild(svgEl('text', { x: x(i), y: height - 6, class: 'viz-axis-label', 'text-anchor': i === 0 ? 'start' : i === weeks.length - 1 ? 'end' : 'middle' }, shortDay(weeks[i].start)));
+    }
+    // The crosshair finds the nearest week.
+    const cross = svgEl('line', { y1: top, y2: top + plotH, class: 'viz-crosshair', visibility: 'hidden' });
+    svg.appendChild(cross);
+    const overlay = svgEl('rect', { x: left, y: top, width: plotW, height: plotH, class: 'viz-hit' });
+    const at = clientX => {
+      const box = svg.getBoundingClientRect();
+      return Math.max(0, Math.min(weeks.length - 1, Math.round(((clientX - box.left - left) / plotW) * (weeks.length - 1))));
+    };
+    overlay.addEventListener('pointermove', e => {
+      const i = at(e.clientX), w = weeks[i];
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+      vizTip.show([{ value: w.rate == null ? 'No reviews' : `${Math.round(w.rate * 100)}% remembered`, label: `Week from ${shortDay(w.start)}` },
+        ...(w.reviews ? [{ value: plural(w.reviews, 'review'), label: `${w.reviews - w.recalled} forgotten` }] : [])], e.clientX, e.clientY);
+    });
+    overlay.addEventListener('pointerleave', () => { cross.setAttribute('visibility', 'hidden'); vizTip.hide(); });
+    svg.appendChild(overlay);
+    el.replaceChildren(svg);
+  },
+};
+
+// Draws every chart on the page at its box's current width.
+function drawCharts() {
+  if (state.view !== 'stats' || !state.statsDetail) return;
+  vizTip.hide();
+  document.querySelectorAll('[data-chart]').forEach(el => charts[el.dataset.chart]?.(el, el.clientWidth));
+}
+let chartResize = null;
+window.addEventListener('resize', () => { clearTimeout(chartResize); chartResize = setTimeout(drawCharts, 150); });
+window.addEventListener('scroll', () => vizTip.hide(), { passive: true });   // it's placed at the pointer, so it would be left behind
+
+// A table twin for a chart: rows of [label, ...values].
+function vizTable(caption, head, rows) {
+  return h('details', { cls: 'viz-table' },
+    h('summary', {}, 'Show as a table'),
+    h('table', { cls: 'data-table' },
+      h('caption', { cls: 'visually-hidden' }, caption),
+      h('thead', {}, h('tr', {}, ...head.map((label, i) => h('th', { scope: 'col', cls: i ? 'num' : null }, label)))),
+      h('tbody', {}, ...rows.map(r => h('tr', {}, ...r.map((v, i) => h(i ? 'td' : 'th', i ? { cls: 'num' } : { scope: 'row' }, String(v)))))),
+    ));
+}
+
+function viewStats() {
+  const wrap = h('div', { cls: 'fade-in' });
+  wrap.appendChild(buildHeader());
+  const main = h('main', { cls: 'main stats-page', id: 'main' });
+  main.appendChild(h('div', { cls: 'page-title' }, h('h1', {}, 'Stats'), h('p', {}, 'How your studying is going')));
+  const st = state.statsDetail;
+  if (state.statsError) {
+    main.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, `Couldn’t load stats: ${state.statsError}`,
+      h('button', { cls: 'btn btn-ghost', onclick: () => loadStats() }, 'Try again')));
+  }
+  if (!st) {
+    if (!state.statsError) main.appendChild(h('div', { cls: 'cards-loading', role: 'status' }, 'Loading…'));
+    wrap.appendChild(main);
+    return wrap;
+  }
+
+  const month = st.activity.filter(a => a.day >= Scheduler.addStudyDays(Date.now(), -29, TZ));
+  const answers30 = month.reduce((n, a) => n + a.reviews, 0);
+  const { reviews: reviews30, recalled: recalled30 } = st.retention30;
+  const tile = (label, value, sub) => h('div', { cls: 'stat-cell' },
+    h('div', { cls: 'stat-cell-label' }, label), h('div', { cls: 'stat-cell-value' }, value), h('div', { cls: 'stat-cell-sub' }, sub));
+  main.appendChild(h('section', { cls: 'stats-strip', 'aria-label': 'Summary' },
+    tile('Streak', plural(st.streak.current, 'day'), `Longest: ${plural(st.streak.longest, 'day')}`),
+    tile('Answers (30 days)', answers30.toLocaleString(), `on ${plural(st.time.studyDays30, 'day')} of 30`),
+    tile('Time studied (30 days)', fmtMinutes(st.time.month),
+      st.time.studyDays30 ? `${fmtMinutes(st.time.month / st.time.studyDays30)} a study day · ${fmtMinutes(st.time.today)} today` : `${fmtMinutes(st.time.total)} in all`),
+    tile('Remembered (30 days)', reviews30 ? `${pct(recalled30, reviews30)}%` : '·', `of ${plural(reviews30, 'review')} · target ${Math.round(st.desiredRetention * 100)}%`),
+  ));
+
+  const section = (title, sub, ...kids) => h('section', { cls: 'viz-card' },
+    h('h2', { cls: 'viz-title' }, title), sub ? h('p', { cls: 'viz-sub' }, sub) : null, ...kids);
+
+  // Activity heatmap, with a month-by-month table.
+  const months = new Map();
+  for (const a of st.activity) {
+    const key = new Date(a.day).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+    const m = months.get(key) ?? { days: 0, answers: 0, minutes: 0 };
+    m.days++; m.answers += a.reviews; m.minutes += a.minutes;
+    months.set(key, m);
+  }
+  main.appendChild(section('Activity', 'Answers per day over the last year, darker for quieter days and brighter for busier ones.',
+    h('div', { cls: 'viz', 'data-chart': 'heatmap' }),
+    vizTable('Answers per month', ['Month', 'Days studied', 'Answers', 'Minutes'],
+      [...months].reverse().map(([k, m]) => [k, m.days, m.answers, m.minutes])),
+  ));
+
+  const next7 = st.forecast.slice(0, 7).reduce((n, d) => n + d.due, 0);
+  main.appendChild(h('div', { cls: 'viz-pair' },
+    section('Coming up', `${plural(next7, 'review')} due in the next 7 days, ${st.forecast[0].due} of them today.`,
+      h('div', { cls: 'viz', 'data-chart': 'forecast' }),
+      vizTable('Reviews due per day', ['Day', 'Reviews due'], st.forecast.map((d, i) => [i ? fmtDay(d.day) : 'Today', d.due]))),
+    section('Remembered each week', 'Share of reviews not marked Again, for the last 12 weeks.',
+      h('div', { cls: 'viz', 'data-chart': 'retention' }),
+      vizTable('Reviews remembered per week', ['Week from', 'Reviews', 'Remembered'],
+        st.retention.map(w => [fmtDay(w.start), w.reviews, w.reviews ? `${pct(w.recalled, w.reviews)}%` : '·']))),
+  ));
+
+  // Answer buttons: one small chart for new and learning cards, one for reviews.
+  const split = (title, counts) => {
+    const total = counts.reduce((a, b) => a + b, 0);
+    return h('div', { cls: 'button-split' },
+      h('h3', {}, title, h('span', {}, ` · ${plural(total, 'answer')}`)),
+      ...['Again', 'Hard', 'Good', 'Easy'].map((label, i) => h('div', { cls: 'split-row' },
+        h('span', { cls: 'split-label' }, label),
+        h('span', { cls: 'split-track' }, h('span', { cls: 'split-bar', style: `width:${total ? (100 * counts[i] / total).toFixed(1) : 0}%` })),
+        h('span', { cls: 'split-value' }, total ? `${pct(counts[i], total)}%` : '·', h('span', {}, ` ${counts[i]}`)))));
+  };
+  main.appendChild(section('Answer buttons', 'How you graded cards in the last 30 days (practice not included).',
+    h('div', { cls: 'split-pair' }, split('New and learning', st.buttons.learning), split('Reviews', st.buttons.review))));
+
+  // Decks, in tree order.
+  const byParent = new Map();
+  for (const d of st.decks) byParent.set(d.parentId ?? null, [...(byParent.get(d.parentId ?? null) ?? []), d]);
+  const ordered = [];
+  const ids = new Set(st.decks.map(d => d.id));
+  const walk = (parentId, depth) => (byParent.get(parentId) ?? []).sort(byName).forEach(d => { ordered.push([d, depth]); walk(d.id, depth + 1); });
+  walk(null, 0);
+  for (const d of st.decks) if (d.parentId && !ids.has(d.parentId)) ordered.push([d, 0]);
+  main.appendChild(section('Decks', 'Each deck’s own cards. Young reviews come back within three weeks; mature ones after longer.',
+    h('div', { cls: 'table-scroll' }, h('table', { cls: 'data-table' },
+      h('thead', {}, h('tr', {}, ...['Deck', 'Cards', 'New', 'Young', 'Mature', 'Suspended', 'Due now', 'Remembered (30d)', 'Time (30d)']
+        .map((label, i) => h('th', { scope: 'col', cls: i ? 'num' : null }, label)))),
+      h('tbody', {}, ...ordered.map(([d, depth]) => h('tr', {},
+        h('th', { scope: 'row', style: `padding-left:${10 + depth * 16}px` }, h('a', { href: '#' + paths.deck(d.id) }, d.name)),
+        ...[d.cards, d.new, d.young, d.mature, d.suspended, d.dueToday,
+          d.reviews30 ? `${pct(d.recalled30, d.reviews30)}% of ${d.reviews30}` : '·', d.minutes30 ? `${d.minutes30} min` : '·']
+          .map(v => h('td', { cls: 'num' }, String(v)))))),
+    )),
+  ));
+
+  main.appendChild(section('Most forgotten', 'The cards you’ve forgotten most often. Consider rewriting or splitting them.',
+    st.forgotten.length ? h('div', { cls: 'table-scroll' }, h('table', { cls: 'data-table' },
+      h('thead', {}, h('tr', {}, ...['Card', 'Deck', 'Forgotten', 'Last studied'].map((label, i) => h('th', { scope: 'col', cls: i > 1 ? 'num' : null }, label)))),
+      h('tbody', {}, ...st.forgotten.map(c => h('tr', {},
+        h('th', { scope: 'row' }, h('a', { href: '#' + paths.deck(c.deckId), onclick: () => { state.focusCardId = c.noteId; } },
+          noteText(c.template === 'reverse' && c.ord === 1 ? c.back : c.front).slice(0, 120) || '(empty)')),
+        h('td', {}, c.deckName),
+        h('td', { cls: 'num' }, `${c.lapses}×`),
+        h('td', { cls: 'num' }, fmtDate(c.lastReview))))),
+    )) : h('p', { cls: 'viz-sub' }, 'Nothing forgotten yet.'),
+  ));
+
+  wrap.appendChild(main);
+  return wrap;
+}
+
+async function loadStats() {
+  const request = ++statsRequest, epoch = authEpoch;
+  state.statsError = null;
+  try {
+    const detail = await api.get('/api/stats/detail');
+    if (epoch !== authEpoch || request !== statsRequest) return;
+    state.statsDetail = detail;
+  } catch (e) {
+    if (epoch !== authEpoch || request !== statsRequest) return;
+    state.statsError = e.message;
+  }
+  if (state.view === 'stats') render();
+}
+
 // ── Modals ─────────────────────────────────────────────────────────────────
 // Each modal keeps what's typed in modal.draft (bound with bindDraft), so it survives
 // re-renders, and asks before discarding changes.
@@ -2860,6 +3209,7 @@ function viewShortcutsOverlay() {
           row('Close / cancel',  kbd('Esc')),
           row('Go home',         kbd('g'), kbd('h')),
           row('Go to exams',     kbd('g'), kbd('e')),
+          row('Go to stats',     kbd('g'), kbd('s')),
           row('Save a dialog',   kbd(cmdKey), kbd('Enter')),
         ),
       ),
@@ -2917,7 +3267,7 @@ function render() {
   const modalScroll = app.querySelector('.modal')?.scrollTop ?? null;
 
   app.innerHTML = '';
-  const views = { loading: viewLoading, error: viewError, auth: viewAuth, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams };
+  const views = { loading: viewLoading, error: viewError, auth: viewAuth, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
   app.appendChild((views[state.view] || viewHome)());
   const modal = viewModal();
   if (modal) app.appendChild(modal);
@@ -2935,10 +3285,13 @@ function render() {
   }
   if (modalScroll != null) { const m = app.querySelector('.modal'); if (m) m.scrollTop = modalScroll; }
 
-  const titles = { deck: state.activeDeck?.name, exams: 'Exams', study: 'Studying', results: 'Session complete' };
+  const titles = { deck: state.activeDeck?.name, exams: 'Exams', stats: 'Stats', study: 'Studying', results: 'Session complete' };
   document.title = titles[state.view] ? `${titles[state.view]} · GetFlashed` : 'GetFlashed, a study notebook';
 
   // Live countdown ticker: only when something on screen needs it
+  if (state.view === 'stats') requestAnimationFrame(drawCharts);
+  else vizTip.hide();
+
   if (document.querySelector('[data-countdown]')) startCountdownTicker();
   else stopCountdownTicker();
 }
@@ -2979,6 +3332,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'g' && !gPending) { gPending = true; setTimeout(() => { gPending = false; }, 700); return; }
   if (gPending && e.key === 'h') { gPending = false; go(paths.home); return; }
   if (gPending && e.key === 'e') { gPending = false; go(paths.exams); return; }
+  if (gPending && e.key === 's') { gPending = false; go(paths.stats); return; }
   gPending = false;
 
   if (state.view === 'study' && state.study?.current) {
