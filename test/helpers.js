@@ -85,8 +85,11 @@ async function signedIn(base, defaults = {}) {
 
 // A stand-in for the Anthropic and OpenAI APIs: keys containing "good" are accepted. A
 // request to explain a card gets an explanation that quotes the prompt's question; any
-// other message request gets two fixed cards back.
+// other message request gets two fixed cards back. Every request is kept in `received`,
+// and `handler(parsedBody, { openai })` may answer instead: return { status, json } or
+// { status, text }, or nothing to fall through to the defaults.
 function startMockProvider() {
+  const mock = { received: [], handler: null };
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
@@ -95,22 +98,28 @@ function startMockProvider() {
       res.setHeader('content-type', 'application/json');
       if (!key.includes('good')) { res.statusCode = 401; return res.end('{"error":{"type":"authentication_error"}}'); }
       if (req.method === 'GET' && req.url === '/v1/models') return res.end('{"data":[]}');
-      if (req.method === 'POST' && req.url === '/v1/messages') {
-        const prompt = JSON.parse(body).messages?.[0]?.content ?? '';
-        if (prompt.includes('Explain the answer')) {
+      const openai = req.url === '/v1/chat/completions';
+      if (req.method === 'POST' && (openai || req.url === '/v1/messages')) {
+        const parsed = JSON.parse(body);
+        mock.received.push({ url: req.url, headers: req.headers, body: parsed });
+        const custom = mock.handler?.(parsed, { openai });
+        if (custom) { res.statusCode = custom.status ?? 200; return res.end(custom.text ?? JSON.stringify(custom.json ?? {})); }
+        const reply = text => res.end(JSON.stringify(openai ? { choices: [{ message: { content: text } }] } : { content: [{ type: 'text', text }] }));
+        const prompt = parsed.messages?.[0]?.content ?? '';
+        if (typeof prompt === 'string' && prompt.includes('Explain the answer')) {
           const question = prompt.match(/Question:\n"""\n([\s\S]*?)\n"""/)?.[1] ?? '';
-          return res.end(JSON.stringify({ content: [{ type: 'text', text: `**Because** of how "${question}" works.` }] }));
+          return reply(`**Because** of how "${question}" works.`);
         }
         const cards = { cards: [{ front: 'Mitochondria', back: 'Makes ATP.' }, { front: 'Ribosome', back: 'Makes proteins.' }] };
-        return res.end(JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(cards) }] }));
+        return reply(JSON.stringify(cards));
       }
       res.statusCode = 404; res.end('{}');
     });
   });
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(Object.assign(mock, {
     url: `http://127.0.0.1:${server.address().port}`,
-    close: () => new Promise(r => server.close(r)),
-  })));
+    close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
+  }))));
 }
 
 // A stand-in for ntfy/Discord/Slack that records what it's sent. /redirect answers 302,
@@ -208,5 +217,5 @@ function startFakeTidal() {
 
 module.exports = {
   ROOT, rnd, tempDir, freePort, startServer, client, signedIn, startMockProvider,
-  startHookServer, waitFor, tidalAvailable, startTidal, startFakeTidal,
+  startHookServer, waitFor, tidalAvailable, startTidal, startFakeTidal, SYNC_KEY,
 };
