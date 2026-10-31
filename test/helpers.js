@@ -113,4 +113,100 @@ function startMockProvider() {
   })));
 }
 
-module.exports = { ROOT, rnd, tempDir, freePort, startServer, client, signedIn, startMockProvider };
+// A stand-in for ntfy/Discord/Slack that records what it's sent. /redirect answers 302,
+// /broken 500, and /slow never answers.
+function startHookServer() {
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      if (req.url === '/slow') return;
+      received.push({ url: req.url, headers: req.headers, body });
+      if (req.url === '/redirect') { res.writeHead(302, { location: 'http://example.com/' }); return res.end(); }
+      res.writeHead(req.url === '/broken' ? 500 : 200);
+      res.end('{}');
+    });
+  });
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
+    url: `http://127.0.0.1:${server.address().port}`, received,
+    close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
+  })));
+}
+
+// Polls until check() is truthy (or an async check resolves truthy), failing after `ms`.
+const waitFor = async (check, ms = 4000, what = 'timed out waiting') => {
+  for (const until = Date.now() + ms; Date.now() < until; await new Promise(r => setTimeout(r, 50))) if (await check()) return;
+  throw new Error(what);
+};
+
+// ── Tidal, for the sync tests ─────────────────────────────────────────────────
+const SYNC_KEY = 'k'.repeat(40);
+const TIDAL_SERVER = path.join(process.env.TIDAL_SRC || path.join(ROOT, '..', 'tidal'), 'server', 'server.mjs');
+const tidalAvailable = fs.existsSync(TIDAL_SERVER);
+
+// The real Tidal server on a free port with its own data folder. `api` is its signed-in
+// browser API, `state()` what its page shows.
+async function startTidal() {
+  const dir = tempDir();
+  const port = await freePort();
+  const proc = spawn(process.execPath, [TIDAL_SERVER], {
+    env: { ...process.env, TIDAL_DATA: dir, TIDAL_PASSWORD: 'test-password-1', TIDAL_SYNC_KEY: SYNC_KEY, PORT: String(port), HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  proc.stderr.on('data', d => { output += d; });
+  await new Promise((resolve, reject) => {
+    proc.on('exit', code => reject(new Error(`Tidal exited early (${code}): ${output}`)));
+    proc.stdout.on('data', d => { output += d; if (output.includes('Tidal is running')) resolve(); });
+  });
+  const url = `http://127.0.0.1:${port}`;
+  const login = await fetch(`${url}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'test-password-1' }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const api = async (method, route, body) => {
+    const r = await fetch(`${url}/api${route}`, { method, headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  return {
+    url, key: SYNC_KEY, api,
+    state: async () => (await api('GET', '/state')).body,
+    stop: () => new Promise(resolve => { proc.once('exit', () => { fs.rmSync(dir, { recursive: true, force: true }); resolve(); }); proc.kill('SIGTERM'); }),
+  };
+}
+
+// A small fake of Tidal's two sync routes that records every call. Subjects: empty replies.
+// Exams: `reply(body)` (sync or async) returns the actions to send back; `down` makes both
+// routes answer 503.
+function startFakeTidal() {
+  const fake = { calls: [], down: false, reply: () => ({}) };
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', async () => {
+      const send = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+      if (req.headers.authorization !== `Bearer ${SYNC_KEY}`) return send(401, {});
+      if (fake.down) return send(503, {});
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.url === '/internal/reconcile/flashcards') {
+        fake.calls.push({ route: 'subjects', body });
+        return send(200, { actions: { create: [], update: [], remove: [] } });
+      }
+      if (req.url === '/internal/exams/flashcards') {
+        fake.calls.push({ route: 'exams', body });
+        const actions = { create: [], update: [], remove: [], ...(await fake.reply(body)) };
+        return send(200, { actions });
+      }
+      send(404, {});
+    });
+  });
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(Object.assign(fake, {
+    url: `http://127.0.0.1:${server.address().port}`, key: SYNC_KEY,
+    exams: () => fake.calls.filter(c => c.route === 'exams').map(c => c.body),
+    close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
+  }))));
+}
+
+module.exports = {
+  ROOT, rnd, tempDir, freePort, startServer, client, signedIn, startMockProvider,
+  startHookServer, waitFor, tidalAvailable, startTidal, startFakeTidal,
+};

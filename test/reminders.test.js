@@ -1,41 +1,15 @@
 // Reminders (ntfy, Discord, Slack) and calendar files.
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const S = require('../public/scheduler.js');
 const webhooks = require('../lib/webhooks.js');
-const { startServer, signedIn } = require('./helpers');
+const { startServer, signedIn, startHookServer, waitFor } = require('./helpers');
 
 const TZ = 'Europe/London';
 let ipCounter = 0;
 const visitor = () => ({ 'cf-connecting-ip': `198.18.0.${++ipCounter}`, 'x-timezone': TZ });
-
-// A stand-in for ntfy/Discord/Slack that records what it's sent. /redirect answers 302,
-// /broken 500, and /slow never answers.
-function startHookServer() {
-  const received = [];
-  const server = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', () => {
-      if (req.url === '/slow') return;
-      received.push({ url: req.url, headers: req.headers, body });
-      if (req.url === '/redirect') { res.writeHead(302, { location: 'http://example.com/' }); return res.end(); }
-      res.writeHead(req.url === '/broken' ? 500 : 200);
-      res.end('{}');
-    });
-  });
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
-    url: `http://127.0.0.1:${server.address().port}`, received,
-    close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
-  })));
-}
-const waitFor = async (check, ms = 4000) => {
-  for (const until = Date.now() + ms; Date.now() < until; await new Promise(r => setTimeout(r, 50))) if (check()) return;
-  assert.fail('timed out waiting');
-};
 
 describe('sending to webhooks', () => {
   let hook;

@@ -342,6 +342,25 @@ const MIGRATIONS = [
       ALTER TABLE decks ADD COLUMN updated_at INTEGER;
     `);
   },
+
+  // 9: coursework as well as exams, kept in step with Tidal, which holds the master list.
+  //    updated_at lets the newest edit win; exams already here get their created_at, since
+  //    Tidal ignores an entry without one. subject_deck_id is the top-level deck shown as the
+  //    subject (display only: it never sets decks.exam_id). exam_tombstones remembers deletions
+  //    until Tidal has been told, so a restart can't lose one.
+  () => {
+    db.exec(`
+      ALTER TABLE exams ADD COLUMN kind            TEXT NOT NULL DEFAULT 'exam';
+      ALTER TABLE exams ADD COLUMN updated_at      INTEGER;
+      ALTER TABLE exams ADD COLUMN subject_deck_id TEXT;
+      UPDATE exams SET updated_at = created_at;
+      CREATE TABLE exam_tombstones (
+        id         TEXT    PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        deleted_at INTEGER NOT NULL
+      );
+    `);
+  },
 ];
 
 // Older versions kept the session secret and the API-key encryption key in this
@@ -388,6 +407,8 @@ removeLegacySecrets();
 migrate();
 const tidalSync = createTidalSync({
   db, url: process.env.TIDAL_URL, key: process.env.TIDAL_SYNC_KEY, user: process.env.TIDAL_SYNC_USER, nameMax: LIMITS.deckName,
+  everyMs: Number(process.env.TIDAL_SYNC_EVERY_MS) || undefined,
+  examLimits: { name: LIMITS.examName, location: LIMITS.examLocation, notes: LIMITS.examNotes },
 });
 dailyBackup();
 setInterval(dailyBackup, 60 * MINUTE_MS).unref();
@@ -645,16 +666,17 @@ function subtree(userId, deckId) {
 }
 
 // The exam a deck is studying for: its own, or else its nearest parent's (sub-decks inherit it).
+// Coursework never counts, even if a sync turned a linked exam into coursework.
 function deckExam(deckId) {
   return db.prepare(`WITH RECURSIVE up(id, parent_id, exam_id, depth) AS (
       SELECT id, parent_id, exam_id, 0 FROM decks WHERE id = ?
       UNION ALL SELECT d.id, d.parent_id, d.exam_id, up.depth + 1 FROM decks d JOIN up ON d.id = up.parent_id WHERE up.depth < 100)
-    SELECT e.* FROM up JOIN exams e ON e.id = up.exam_id ORDER BY up.depth LIMIT 1`).get(deckId) ?? null;
+    SELECT e.* FROM up JOIN exams e ON e.id = up.exam_id AND e.kind = 'exam' ORDER BY up.depth LIMIT 1`).get(deckId) ?? null;
 }
 // The same for all of a user's decks at once: Map deck id → exam row or null.
 function deckExams(userId) {
   const decks = new Map(db.prepare('SELECT id, parent_id, exam_id FROM decks WHERE user_id = ?').all(userId).map(d => [d.id, d]));
-  const exams = new Map(db.prepare('SELECT * FROM exams WHERE user_id = ?').all(userId).map(e => [e.id, e]));
+  const exams = new Map(db.prepare(`SELECT * FROM exams WHERE user_id = ? AND kind = 'exam'`).all(userId).map(e => [e.id, e]));
   const out = new Map();
   for (const d of decks.values()) {
     let at = d;
@@ -714,7 +736,7 @@ const mapDeck = (d, limit = 0, now = null, tz = null) => {
     speechFront:   d.speech_front ?? '',              // read-aloud languages, e.g. "fr-FR"
     speechBack:    d.speech_back ?? '',
     examId:        d.exam_id ?? null,             // the deck's own exam
-    effectiveExamId: d.effective_exam_id ?? d.exam_id ?? null,   // its own, or inherited from a parent
+    effectiveExamId: d.effective_exam_id === undefined ? d.exam_id ?? null : d.effective_exam_id,   // its own, or inherited from a parent (null for coursework)
     cardCount:     d.card_count ?? 0,
     suspendedCount: d.suspended_count ?? 0,
     newCount,                                  // new cards available to learn today
@@ -768,10 +790,14 @@ function deckSummaries(userId, now, tz, deckIds = null) {
   });
 }
 
+const EXAM_KINDS = ['exam', 'coursework'];
+
 // Validate that examId (if given) belongs to this user. Returns valid id or null.
+// Coursework has no exam day to study towards, so it can't be linked.
 function resolveExamId(userId, examId) {
   if (typeof examId !== 'string' || examId === '') return null;
-  const row = db.prepare('SELECT id FROM exams WHERE id = ? AND user_id = ?').get(examId, userId);
+  const row = db.prepare('SELECT id, kind FROM exams WHERE id = ? AND user_id = ?').get(examId, userId);
+  if (row?.kind === 'coursework') fail(400, 'Coursework can’t be linked to a deck');
   return row ? row.id : null;
 }
 
@@ -783,6 +809,9 @@ const mapExam = e => ({
   examAt:      e.exam_at,
   durationMin: e.duration_min ?? null,
   createdAt:   e.created_at,
+  kind:        e.kind ?? 'exam',
+  subjectDeckId: e.subject_deck_id ?? null,
+  updatedAt:   e.updated_at ?? e.created_at,
 });
 
 const mapCard = c => ({
@@ -982,7 +1011,8 @@ app.delete('/api/account', requireAuth, passwordLimiter, async (req, res) => {
 // ── Full backup of an account ─────────────────────────────────────────────────
 // Everything in an account as one JSON file: settings, exams, decks, cards with their
 // schedules, the answer history and the images (not the password or the AI key).
-// Restoring one replaces everything in the account; every record gets a new id.
+// Restoring one replaces everything in the account; every record gets a new id, except in
+// the account that syncs with Tidal, where exams and decks keep theirs so Tidal still knows them.
 const BACKUP_FORMAT = 'getflashed-backup';
 
 function exportAccount(userId) {
@@ -1029,7 +1059,19 @@ function restoreAccount(userId, data) {
     return v;
   };
   const oldId = (v, what) => (typeof v === 'string' && v && v.length <= 64 ? v : bad(`${what} has an invalid id`));
-  const remap = (map, value, what) => { const key = oldId(value, what); if (map.has(key)) bad(`${what} appears twice`); map.set(key, uid()); return map.get(key); };
+  // The synced account keeps the ids of exams and decks (`table`), unless another account already holds one.
+  const keepIds = tidalSync.isSyncedUser(userId);
+  const taken = (table, id) => db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND user_id != ?`).get(id, userId);
+  const remap = (map, value, what, table) => {
+    const key = oldId(value, what);
+    if (map.has(key)) bad(`${what} appears twice`);
+    map.set(key, keepIds && table && !taken(table, key) ? key : uid());
+    return map.get(key);
+  };
+  const before = keepIds ? {
+    exams: db.prepare('SELECT id, COALESCE(updated_at, created_at) AS at FROM exams WHERE user_id = ?').all(userId),
+    decks: db.prepare('SELECT id FROM decks WHERE user_id = ?').all(userId).map(d => d.id),
+  } : null;
 
   const s = data.settings ?? {};
   const { minRetention, maxRetention } = Scheduler.CONFIG;
@@ -1043,28 +1085,41 @@ function restoreAccount(userId, data) {
   };
 
   const examIds = new Map(), deckIds = new Map(), cardIds = new Map(), noteIds = new Map(), mediaIds = new Map();
-  const exams = list('exams', 10000).map((e, i) => ({
-    id: remap(examIds, e.id, `exam ${i + 1}`),
-    name: text(e.name, LIMITS.examName, `exam ${i + 1}’s name`, true),
-    location: text(e.location, LIMITS.examLocation, `exam ${i + 1}’s location`),
-    notes: text(e.notes, LIMITS.examNotes, `exam ${i + 1}’s notes`),
-    examAt: num(e.examAt, `exam ${i + 1}’s date`, { min: 0 }),
-    durationMin: num(e.durationMin, `exam ${i + 1}’s duration`, { min: 0, max: 24 * 60, int: true, nullable: true }),
-    createdAt: num(e.createdAt ?? 0, `exam ${i + 1}`, { min: 0 }),
-  }));
+  const rawExams = list('exams', 10000);
+  rawExams.forEach((e, i) => remap(examIds, e.id, `exam ${i + 1}`, 'exams'));
   const rawDecks = list('decks', 20000);
-  rawDecks.forEach((d, i) => remap(deckIds, d.id, `deck ${i + 1}`));
+  rawDecks.forEach((d, i) => remap(deckIds, d.id, `deck ${i + 1}`, 'decks'));
+  const courseworkKey = new Set(rawExams.filter(e => e.kind === 'coursework').map(e => e.id));
   const decks = rawDecks.map((d, i) => ({
     id: deckIds.get(d.id),
     parentId: d.parentId == null ? null : deckIds.get(d.parentId) ?? bad(`deck ${i + 1} is inside a deck that isn’t in the backup`),
     name: text(d.name, LIMITS.deckName, `deck ${i + 1}’s name`, true),
     description: text(d.description, LIMITS.deckDesc, `deck ${i + 1}’s description`),
-    examId: d.examId == null ? null : examIds.get(d.examId) ?? null,
+    examId: d.examId == null || courseworkKey.has(d.examId) ? null : examIds.get(d.examId) ?? null,
     createdAt: num(d.createdAt ?? 0, `deck ${i + 1}`, { min: 0 }),
     lastStudied: num(d.lastStudied, `deck ${i + 1}`, { min: 0, nullable: true }),
     speechFront: isLangTag(d.speechFront) ? d.speechFront : '',
     speechBack: isLangTag(d.speechBack) ? d.speechBack : '',
   }));
+  const topLevel = new Set(decks.filter(d => !d.parentId).map(d => d.id));
+  const exams = rawExams.map((e, i) => {
+    const what = `exam ${i + 1}`;
+    const kind = e.kind ?? 'exam';
+    if (!EXAM_KINDS.includes(kind)) bad(`${what} has an unknown type`);
+    const createdAt = num(e.createdAt ?? 0, what, { min: 0 });
+    return {
+      id: examIds.get(e.id), kind,
+      name: text(e.name, LIMITS.examName, `${what}’s name`, true),
+      location: kind === 'coursework' ? '' : text(e.location, LIMITS.examLocation, `${what}’s location`),
+      notes: text(e.notes, LIMITS.examNotes, `${what}’s notes`),
+      examAt: num(e.examAt, `${what}’s date`, { min: 0 }),
+      durationMin: kind === 'coursework' ? null : num(e.durationMin, `${what}’s duration`, { min: 0, max: 24 * 60, int: true, nullable: true }),
+      subjectDeckId: topLevel.has(deckIds.get(e.subjectDeckId)) ? deckIds.get(e.subjectDeckId) : null,
+      createdAt,
+      // From the backup, so the newest edit still wins against Tidal. An old backup has none: its createdAt stands in.
+      updatedAt: num(e.updatedAt ?? createdAt, `${what}’s edit time`, { min: 0 }) || Date.now(),
+    };
+  });
   // A deck can't end up inside itself.
   const parentOf = new Map(decks.map(d => [d.id, d.parentId]));
   for (const d of decks) {
@@ -1143,8 +1198,9 @@ function restoreAccount(userId, data) {
     db.prepare('DELETE FROM media WHERE user_id = ?').run(userId);
     db.prepare('UPDATE users SET new_per_day = ?, desired_retention = ?, fsrs_params = ?, fsrs_optimized_at = ? WHERE id = ?')
       .run(settings.newPerDay, settings.retention, settings.params, settings.optimizedAt, userId);
-    const addExam = db.prepare('INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-    for (const e of exams) addExam.run(e.id, userId, e.name, e.location, e.notes, e.examAt, e.durationMin, e.createdAt);
+    const addExam = db.prepare(`INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at, kind, subject_deck_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const e of exams) addExam.run(e.id, userId, e.name, e.location, e.notes, e.examAt, e.durationMin, e.createdAt, e.kind, e.subjectDeckId, e.updatedAt);
     const addDeck = db.prepare(`INSERT INTO decks (id, user_id, name, description, created_at, last_studied, exam_id, speech_front, speech_back)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     for (const d of decks) addDeck.run(d.id, userId, d.name, d.description, d.createdAt, d.lastStudied, d.examId, d.speechFront, d.speechBack);
@@ -1160,7 +1216,20 @@ function restoreAccount(userId, data) {
     const addReview = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, duration_ms)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     for (const r of reviews) addReview.run(r.cardId, userId, r.rating, r.kind, r.prevInterval, r.newInterval, r.ts, r.durationMs);
+    if (before) {
+      // Tidal hears only about exams that went; one that is back needs no deletion waiting to be sent.
+      const kept = new Set(exams.map(e => e.id));
+      db.prepare('DELETE FROM exam_tombstones WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))').run(userId, JSON.stringify([...kept]));
+      const now = Date.now();
+      tidalSync.examsDeleted(userId, before.exams.filter(e => !kept.has(e.id)).map(e => ({ id: e.id, at: Math.max(now, e.at) })));
+    }
   })();
+  if (before) {
+    const keptDecks = new Set(decks.map(d => d.id));
+    tidalSync.deleted(before.decks.filter(id => !keptDecks.has(id)));   // not the ones that came back
+    tidalSync.changed();
+    tidalSync.examsChanged();
+  }
   return { exams: exams.length, decks: decks.length, cards: cards.length, reviews: reviews.length, images: media.length };
 }
 
@@ -1895,45 +1964,80 @@ app.get('/api/exams', requireAuth, (req, res) => {
   res.json(rows.map(mapExam));
 });
 
-function validateExamInput(body) {
+// `existing` is the saved row when editing: anything the body leaves out stays as it is.
+function validateExamInput(userId, body, existing = null) {
   const { name, examAt, location, notes, durationMin } = body ?? {};
   const ts = Number(examAt);
   if (!Number.isFinite(ts) || ts <= 0) fail(400, 'Valid date and time required');
   let dur = durationMin == null || durationMin === '' ? null : parseInt(durationMin, 10);
   if (dur != null && (!Number.isFinite(dur) || dur < 0 || dur > 24 * 60)) fail(400, 'Invalid duration');
+  const kind = body?.kind === undefined ? existing?.kind ?? 'exam' : body.kind;
+  if (!EXAM_KINDS.includes(kind)) fail(400, 'Kind must be exam or coursework');
+  // The subject is a top-level deck, for display only.
+  let subjectDeckId = existing?.subject_deck_id ?? null;
+  if (body?.subjectDeckId !== undefined) {
+    subjectDeckId = body.subjectDeckId === null || body.subjectDeckId === '' ? null : body.subjectDeckId;
+    if (subjectDeckId !== null && !(typeof subjectDeckId === 'string'
+      && db.prepare('SELECT 1 FROM decks WHERE id = ? AND user_id = ? AND parent_id IS NULL').get(subjectDeckId, userId))) {
+      fail(400, 'Pick one of your own top-level decks as the subject');
+    }
+  }
+  const place = textField(location, 'Location', { max: LIMITS.examLocation, required: false });
   return {
+    kind,
     name:         textField(name,     'Name',     { max: LIMITS.examName }),
-    location:     textField(location, 'Location', { max: LIMITS.examLocation, required: false }),
+    location:     kind === 'coursework' ? '' : place,
     notes:        textField(notes,    'Notes',    { max: LIMITS.examNotes,    required: false }),
     examAt:       ts,
-    durationMin:  dur,
+    durationMin:  kind === 'coursework' ? null : dur,
+    subjectDeckId,
   };
 }
 
 app.post('/api/exams', requireAuth, (req, res) => {
-  const v = validateExamInput(req.body);
+  const userId = req.session.userId;
+  const v = validateExamInput(userId, req.body);
   const id = uid(); const now = Date.now();
   db.prepare(`
-    INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, req.session.userId, v.name, v.location, v.notes, v.examAt, v.durationMin, now);
-  res.json(mapExam({ id, name: v.name, location: v.location, notes: v.notes, exam_at: v.examAt, duration_min: v.durationMin, created_at: now }));
+    INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at, kind, updated_at, subject_deck_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, userId, v.name, v.location, v.notes, v.examAt, v.durationMin, now, v.kind, now, v.subjectDeckId);
+  tidalSync.examsChanged();
+  res.json(mapExam({ id, name: v.name, location: v.location, notes: v.notes, exam_at: v.examAt, duration_min: v.durationMin, created_at: now,
+    kind: v.kind, updated_at: now, subject_deck_id: v.subjectDeckId }));
 });
 
 app.put('/api/exams/:id', requireAuth, (req, res) => {
-  const v = validateExamInput(req.body);
-  const r = db.prepare(`
-    UPDATE exams SET name = ?, location = ?, notes = ?, exam_at = ?, duration_min = ?
-    WHERE id = ? AND user_id = ?
-  `).run(v.name, v.location, v.notes, v.examAt, v.durationMin, req.params.id, req.session.userId);
-  if (r.changes === 0) return res.status(404).json({ error: 'Exam not found' });
+  const userId = req.session.userId;
+  const existing = db.prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+  if (!existing) return res.status(404).json({ error: 'Exam not found' });
+  const v = validateExamInput(userId, req.body, existing);
+  // Always moves forward, so a sync never takes a newer edit for an older one. A new date
+  // means the day-before reminder is due again.
+  const stamp = Math.max(Date.now(), (existing.updated_at ?? existing.created_at) + 1);
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE exams SET name = ?, location = ?, notes = ?, duration_min = ?, kind = ?, subject_deck_id = ?, updated_at = ?,
+        reminded_at = CASE WHEN exam_at = ? THEN reminded_at END, exam_at = ?
+      WHERE id = ? AND user_id = ?
+    `).run(v.name, v.location, v.notes, v.durationMin, v.kind, v.subjectDeckId, stamp, v.examAt, v.examAt, existing.id, userId);
+    // Coursework can't be linked to decks, so turning an exam into coursework lets go of them.
+    if (v.kind === 'coursework') db.prepare('UPDATE decks SET exam_id = NULL WHERE exam_id = ? AND user_id = ?').run(existing.id, userId);
+  })();
+  tidalSync.examsChanged();
   res.json({ ok: true });
 });
 
 app.delete('/api/exams/:id', requireAuth, (req, res) => {
-  // The exams_unlink_decks trigger clears the link on any decks that pointed at it.
-  const r = db.prepare('DELETE FROM exams WHERE id = ? AND user_id = ?').run(req.params.id, req.session.userId);
-  if (r.changes === 0) return res.status(404).json({ error: 'Exam not found' });
+  const userId = req.session.userId;
+  const existing = db.prepare('SELECT id, created_at, updated_at FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+  if (!existing) return res.status(404).json({ error: 'Exam not found' });
+  db.transaction(() => {
+    // The exams_unlink_decks trigger clears the link on any decks that pointed at it.
+    db.prepare('DELETE FROM exams WHERE id = ? AND user_id = ?').run(existing.id, userId);
+    // Never older than the exam's last edit, so Tidal's copy can't win it back.
+    tidalSync.examsDeleted(userId, [{ id: existing.id, at: Math.max(Date.now(), existing.updated_at ?? existing.created_at) }]);
+  })();
   res.json({ ok: true });
 });
 
@@ -1982,6 +2086,7 @@ app.get('/api/exams/:id/prep', requireAuth, (req, res) => {
   const userId = req.session.userId;
   const exam = db.prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, userId);
   if (!exam) fail(404, 'Exam not found');
+  if (exam.kind === 'coursework') fail(400, 'Coursework has no exam prep');
   const now = Date.now();
   if (exam.exam_at <= now) fail(409, 'This exam has already started');
   if (exam.exam_at - now > PREP_DAYS * DAY_MS) fail(409, `Exam prep opens ${PREP_DAYS} days before the exam`);
@@ -2238,12 +2343,15 @@ async function checkReminders(now = Date.now()) {
           if (localDate(e.exam_at, tz) !== tomorrow) continue;
           db.prepare('UPDATE exams SET reminded_at = ? WHERE id = ?').run(now, e.id);
           const at = new Date(e.exam_at).toLocaleTimeString('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit' });
-          messages.push({
-            title: `Exam tomorrow: ${e.name}`,
-            message: `${e.name} is tomorrow at ${at}${e.location ? `, ${e.location}` : ''}. Good luck!`,
-            tags: ['warning'],
-            link: PUBLIC_URL ? `${PUBLIC_URL}/#/exams` : null,
-          });
+          const link = PUBLIC_URL ? `${PUBLIC_URL}/#/exams` : null;
+          messages.push(e.kind === 'coursework'
+            ? { title: `Due tomorrow: ${e.name}`, message: `${e.name} is due tomorrow at ${at}.`, tags: ['warning'], link }
+            : {
+              title: `Exam tomorrow: ${e.name}`,
+              message: `${e.name} is tomorrow at ${at}${e.location ? `, ${e.location}` : ''}. Good luck!`,
+              tags: ['warning'],
+              link,
+            });
         }
       }
       let error = null;
