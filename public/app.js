@@ -4034,7 +4034,8 @@ function render() {
 // Starting a study session starts Tidal on that deck's subject (or carries on if it's
 // already running for it); the pill pauses, resumes and ends it, and shows today's total.
 // Lives outside #app, so the page re-rendering doesn't touch it.
-const tidal = { data: null, syncedAt: 0, open: false, busy: false, requested: false, el: null };
+// `reachable` is whether the last ask got an answer: the pill keeps old data through a hiccup, the card must not.
+const tidal = { data: null, syncedAt: 0, open: false, busy: false, requested: false, el: null, reachable: false };
 const TIDAL_SOURCES = { notes: 'Notes', flashcards: 'GetFlashed' };
 
 function tidalClock(ms) {
@@ -4055,8 +4056,8 @@ const tidalElapsed = () => {
 
 async function tidalLoad() {
   if (!state.user) return;
-  try { tidal.data = await api.get('/api/tidal'); tidal.syncedAt = Date.now(); }
-  catch (e) { if (e.status === 404 || e.status === 401) tidal.data = null; }
+  try { tidal.data = await api.get('/api/tidal'); tidal.syncedAt = Date.now(); tidal.reachable = true; }
+  catch (e) { tidal.reachable = false; if (e.status === 404 || e.status === 401) tidal.data = null; }
   renderTidal();
   studyPromptCheck();
 }
@@ -4064,7 +4065,7 @@ async function tidalLoad() {
 // True when Tidal took it.
 async function tidalAct(action, extra = {}, { quiet = false } = {}) {
   tidal.busy = true; renderTidal();
-  try { tidal.data = await api.post('/api/tidal', { action, ...extra }); tidal.syncedAt = Date.now(); return true; }
+  try { tidal.data = await api.post('/api/tidal', { action, ...extra }); tidal.syncedAt = Date.now(); tidal.reachable = true; return true; }
   catch (e) { if (!quiet && !e.stale) toast(e.message, { type: 'error' }); return false; }
   finally { tidal.busy = false; renderTidal(); }
 }
@@ -4192,7 +4193,7 @@ for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstar
 // the subject list; Not now covers the rest of that session on this device.
 const STUDY_PROMPT_SNOOZE = 30 * 60 * 1000;
 // A cached index.html from before this script was added would leave StudyActivity undefined: no card then, but the page works.
-const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0,
+const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0, wasRunning: false,
   activity: globalThis.StudyActivity?.createStudyActivity() ?? { note() {}, due: () => false, reset() {} } };
 
 // A session over several decks starts no timer, so it gets the card at the start instead.
@@ -4203,7 +4204,7 @@ const inManyDecksSession = () => state.view === 'study' && !!state.study && !sta
 // paused for being idle (that carries on by itself), or a single-deck session.
 function studyPromptView() {
   const data = tidal.data, p = data?.prompt;
-  if (!data || !p || !p.enabled || state.view === 'auth') return null;
+  if (!data || !tidal.reachable || !p || !p.enabled || state.view === 'auth') return null;
   const now = Date.now();
   if (now < p.snoozedUntil || now < studyPrompt.hiddenUntil) return null;
   if (state.view === 'study' && state.study && (state.study.deckId || state.study.promptDone)) return null;
@@ -4226,16 +4227,28 @@ function studyPromptCheck() {
   if (document.visibilityState !== 'visible') return;
   const view = studyPromptView(), p = tidal.data?.prompt;
   if (!view) studyPrompt.shown = false;
-  else if (!studyPrompt.shown && studyPrompt.activity.due(Date.now(), p.afterMins)) studyPrompt.shown = true;
+  // A many-decks session is asked once, at its start (renderStudyPrompt), never from activity.
+  else if (!inManyDecksSession() && !studyPrompt.shown && studyPrompt.activity.due(Date.now(), p.afterMins)) studyPrompt.shown = true;
   renderStudyPrompt();
 }
 
 function renderStudyPrompt() {
+  // When the timer stops or is paused, the count starts again from nothing.
+  const running = tidalRunning();
+  if (studyPrompt.wasRunning && !running) studyPrompt.activity.reset();
+  studyPrompt.wasRunning = running;
+
   const view = studyPromptView();
-  if (!view) studyPrompt.shown = false;
-  else if (inManyDecksSession()) studyPrompt.shown = true;
+  if (inManyDecksSession()) {
+    // Decided once, at the start. If the question stops applying (timer started elsewhere, snoozed
+    // there) the offer is over: a snooze ending or a Pause later in the session doesn't revive it.
+    const s = state.study;
+    if (s.promptOffered === undefined) s.promptOffered = Boolean(view);
+    else if (!view) s.promptOffered = false;
+    studyPrompt.shown = s.promptOffered;
+  } else if (!view) studyPrompt.shown = false;
   const show = studyPrompt.shown ? view : null;
-  const key = show ? JSON.stringify([show.kind, show.subject?.id, show.subject?.name, show.subjects.map(s => [s.id, s.name]), tidal.busy]) : '';
+  const key = show ? JSON.stringify([show.kind, show.subject?.id, show.subject?.name, show.subjects.map(s => [s.id, s.name]), tidal.busy, inManyDecksSession()]) : '';
   if (key === studyPrompt.key) return;
   studyPrompt.key = key;
   studyPrompt.el?.remove();
@@ -4250,7 +4263,7 @@ function renderStudyPrompt() {
   const buttons = show.kind === 'pick'
     ? show.subjects.map(s => btn(s.name, () => studyPromptAct(show, s), 'is-subject', s.color))
     : [show.kind === 'resume' ? btn('Resume', () => studyPromptAct(show), 'is-primary') : btn('Start', () => studyPromptAct(show, show.subject), 'is-primary')];
-  studyPrompt.el = document.body.appendChild(h('div', { cls: 'study-prompt', role: 'status' },
+  studyPrompt.el = document.body.appendChild(h('div', { cls: `study-prompt${inManyDecksSession() ? ' in-session' : ''}`, role: 'status' },
     h('p', { cls: 'study-prompt-text' }, text),
     h('div', { cls: 'study-prompt-actions' }, ...buttons, btn('Not now', studyPromptNotNow))));
 }
@@ -4275,7 +4288,8 @@ function studyPromptNotNow() {
 // Not pointermove: a brush of the mouse is not studying. Hidden tabs don't count.
 for (const type of ['keydown', 'pointerdown', 'wheel', 'touchstart', 'scroll']) {
   document.addEventListener(type, () => {
-    if (document.visibilityState === 'visible') studyPrompt.activity.note(Date.now());
+    // Work while the timer runs is already being timed, so it doesn't count towards asking.
+    if (document.visibilityState === 'visible' && !tidalRunning()) studyPrompt.activity.note(Date.now());
   }, { capture: true, passive: true });
 }
 setInterval(studyPromptCheck, 15_000);

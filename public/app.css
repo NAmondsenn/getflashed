@@ -971,7 +971,13 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   width: min(300px, calc(100vw - 36px)); padding: 12px 14px; border-radius: var(--r-lg); font-size: 13.5px; color: var(--text);
   background: var(--surface-2); border: 1px solid var(--border-hover); box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
 .study-prompt-text { margin: 0 0 10px; line-height: 1.4; }
-.study-prompt-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.study-prompt-actions { display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow-y: auto; }
+/* On a phone the bottom of a study session is the answer buttons: dock the card under the header instead. */
+@media (max-width: 600px) {
+  .study-prompt.in-session { top: calc(64px + env(safe-area-inset-top)); bottom: auto; left: 12px; right: 12px; width: auto; padding: 8px 12px; }
+  .study-prompt.in-session .study-prompt-text { margin-bottom: 6px; }
+  .study-prompt.in-session .study-prompt-actions { max-height: 72px; }
+}
 .study-prompt-btn { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px; border: 0; border-radius: 999px;
   background: var(--surface-3); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
 .study-prompt-btn:hover:not(:disabled) { filter: brightness(1.12); }
