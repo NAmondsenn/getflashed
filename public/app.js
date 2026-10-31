@@ -2664,6 +2664,8 @@ function viewStudy() {
     ratingBtn(4, 'Easy'),
   );
 
+  // Where the "Studying?" row goes in a many-decks session (see renderStudyPrompt).
+  if (mixed) wrap.appendChild(h('div', { cls: 'study-prompt-slot' }));
   wrap.appendChild(h('main', { cls: 'study-content' }, flipWrap, hint, studyExtras(s), s.mode === 'choice' ? null : acts));
   setTimeout(() => {
     updateSyncStatus();
@@ -4189,11 +4191,12 @@ for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstar
 // After steady work with the timer off (study-activity.js), asks whether to start Tidal.
 // Its own element, redrawn only when what it says changes, so a button you tabbed to keeps
 // focus; it never takes focus itself. Not shown in a single-deck session (which starts the
-// timer itself). Study all decks and multi-deck exam prep show it once, at the start, with
-// the subject list; Not now covers the rest of that session on this device.
+// timer itself). Study all decks and multi-deck exam prep show it once, at the start, as one
+// row in the study view with a choice of subject; Not now covers the rest of that session on
+// this device.
 const STUDY_PROMPT_SNOOZE = 30 * 60 * 1000;
 // A cached index.html from before this script was added would leave StudyActivity undefined: no card then, but the page works.
-const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0, wasRunning: false,
+const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0, wasRunning: false, chosen: '',
   activity: globalThis.StudyActivity?.createStudyActivity() ?? { note() {}, due: () => false, reset() {} } };
 
 // A session over several decks starts no timer, so it gets the card at the start instead.
@@ -4201,10 +4204,12 @@ const inManyDecksSession = () => state.view === 'study' && !!state.study && !sta
 
 // What the card would offer now, or null when it must not show: no Tidal, or a Tidal older
 // than this page (no `prompt`), the question off or snoozed, a timer that is running or
-// paused for being idle (that carries on by itself), or a single-deck session.
-function studyPromptView() {
+// paused for being idle (that carries on by itself), or a single-deck session. With
+// `ignoreReach` a Tidal that didn't answer the last poll still counts: that only hides the
+// card for now, it is not a reason to stop offering.
+function studyPromptView(ignoreReach = false) {
   const data = tidal.data, p = data?.prompt;
-  if (!data || !tidal.reachable || !p || !p.enabled || state.view === 'auth') return null;
+  if (!data || !(tidal.reachable || ignoreReach) || !p || !p.enabled || state.view === 'auth') return null;
   const now = Date.now();
   if (now < p.snoozedUntil || now < studyPrompt.hiddenUntil) return null;
   if (state.view === 'study' && state.study && (state.study.deckId || state.study.promptDone)) return null;
@@ -4232,24 +4237,40 @@ function studyPromptCheck() {
   renderStudyPrompt();
 }
 
+// How long a many-decks session waits for Tidal's first answer before deciding not to ask.
+const STUDY_PROMPT_WAIT = 60 * 1000;
+
 function renderStudyPrompt() {
   // When the timer stops or is paused, the count starts again from nothing.
   const running = tidalRunning();
   if (studyPrompt.wasRunning && !running) studyPrompt.activity.reset();
   studyPrompt.wasRunning = running;
 
+  const many = inManyDecksSession();
   const view = studyPromptView();
-  if (inManyDecksSession()) {
-    // Decided once, at the start. If the question stops applying (timer started elsewhere, snoozed
-    // there) the offer is over: a snooze ending or a Pause later in the session doesn't revive it.
+  if (many) {
+    // Decided once, on Tidal's first answer in the first minute of the session. After that a failed
+    // poll only hides the row (it comes back with the next answer); the offer ends when Tidal
+    // answers and the question no longer applies (timer started elsewhere, snoozed there) or he
+    // has answered it. A snooze ending or a Pause later doesn't revive it.
     const s = state.study;
-    if (s.promptOffered === undefined) s.promptOffered = Boolean(view);
-    else if (!view) s.promptOffered = false;
-    studyPrompt.shown = s.promptOffered;
+    s.promptStartedAt ??= Date.now();
+    const applies = studyPromptView(true);
+    if (s.promptOffered === undefined) {
+      if (tidal.reachable) s.promptOffered = Boolean(applies);
+      else if (Date.now() - s.promptStartedAt > STUDY_PROMPT_WAIT) s.promptOffered = false;
+    } else if (s.promptOffered && tidal.reachable && !applies) s.promptOffered = false;
+    studyPrompt.shown = s.promptOffered === true && Boolean(view);
   } else if (!view) studyPrompt.shown = false;
   const show = studyPrompt.shown ? view : null;
-  const key = show ? JSON.stringify([show.kind, show.subject?.id, show.subject?.name, show.subjects.map(s => [s.id, s.name]), tidal.busy, inManyDecksSession()]) : '';
-  if (key === studyPrompt.key) return;
+  // A many-decks session shows it as one row in the study view's own slot, so it covers nothing.
+  const mount = many ? document.querySelector('.study-prompt-slot') : document.body;
+  const key = show ? JSON.stringify([show.kind, show.subject?.id, show.subject?.name, show.subjects.map(s => [s.id, s.name]), tidal.busy, many]) : '';
+  if (key === studyPrompt.key) {
+    // The study view is rebuilt on every answer; carry the row (and its choice) into the new slot.
+    if (studyPrompt.el && mount && studyPrompt.el.parentNode !== mount) mount.appendChild(studyPrompt.el);
+    return;
+  }
   studyPrompt.key = key;
   studyPrompt.el?.remove();
   studyPrompt.el = null;
@@ -4258,18 +4279,36 @@ function renderStudyPrompt() {
   const btn = (label, onclick, cls = '', dot = null) => h('button', { type: 'button', cls: `study-prompt-btn ${cls}`.trim(), disabled: tidal.busy, onclick },
     dot ? h('span', { cls: 'tidal-dot', style: `background:${dot}` }) : null, label);
   const name = show.subject?.name;
-  const text = show.kind === 'pick' ? 'Studying? Pick a subject to start the Tidal timer.'
+  const text = show.kind === 'pick' ? (many ? 'Studying? Start the Tidal timer.' : 'Studying? Pick a subject to start the Tidal timer.')
     : `Studying${name ? ` ${name}` : ''}? ${show.kind === 'resume' ? 'Resume' : 'Start'} the Tidal timer.`;
-  const buttons = show.kind === 'pick'
-    ? show.subjects.map(s => btn(s.name, () => studyPromptAct(show, s), 'is-subject', s.color))
-    : [show.kind === 'resume' ? btn('Resume', () => studyPromptAct(show), 'is-primary') : btn('Start', () => studyPromptAct(show, show.subject), 'is-primary')];
-  studyPrompt.el = document.body.appendChild(h('div', { cls: `study-prompt${inManyDecksSession() ? ' in-session' : ''}`, role: 'status' },
-    h('p', { cls: 'study-prompt-text' }, text),
-    h('div', { cls: 'study-prompt-actions' }, ...buttons, btn('Not now', studyPromptNotNow))));
+  const notNow = btn('Not now', studyPromptNotNow);
+  const kids = [h('p', { cls: 'study-prompt-text' }, text)];
+  if (show.kind === 'pick' && many) {
+    // One compact row: a choice of subject, then Start (waits for a choice) and Not now.
+    const choose = h('select', { cls: 'study-prompt-select', 'aria-label': 'Subject' },
+      h('option', { value: '' }, 'Choose a subject'),
+      ...show.subjects.map(s => h('option', { value: s.id }, s.name)));
+    if (show.subjects.some(s => s.id === studyPrompt.chosen)) choose.value = studyPrompt.chosen; else studyPrompt.chosen = '';
+    const start = btn('Start', () => studyPromptAct(show, show.subjects.find(s => s.id === choose.value)), 'is-primary');
+    start.disabled = tidal.busy || !choose.value;
+    choose.addEventListener('change', () => { studyPrompt.chosen = choose.value; start.disabled = tidal.busy || !choose.value; });
+    kids.push(choose, start, notNow);
+  } else if (show.kind === 'pick') {
+    // The subjects scroll in their own list; Not now stays below it, always in view.
+    kids.push(h('div', { cls: 'study-prompt-list' }, ...show.subjects.map(s => btn(s.name, () => studyPromptAct(show, s), 'is-subject', s.color))),
+      h('div', { cls: 'study-prompt-actions' }, notNow));
+  } else {
+    kids.push(h('div', { cls: 'study-prompt-actions' },
+      show.kind === 'resume' ? btn('Resume', () => studyPromptAct(show), 'is-primary') : btn('Start', () => studyPromptAct(show, show.subject), 'is-primary'),
+      notNow));
+  }
+  studyPrompt.el = h('div', { cls: `study-prompt${many ? ' in-session' : ''}`, role: 'status' }, ...kids);
+  if (mount) mount.appendChild(studyPrompt.el);
 }
 
 // Start or Resume. A failed start leaves the card up (the error shows as a toast).
 async function studyPromptAct(view, subject = null) {
+  if (view.kind === 'pick' && !subject) return;
   const deckId = subject && view.ctx && subject.itemId === view.ctx.root.id ? view.ctx.id : subject?.itemId;
   const ok = await (subject ? tidalAct('start', { deckId }) : tidalAct('resume'));
   studyPrompt.activity.reset();
