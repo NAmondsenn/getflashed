@@ -1077,7 +1077,8 @@ const A = {
   async updateExam(id, data) {
     try {
       await api.put(`/api/exams/${id}`, data);
-      await refreshExams();   // the server decides what a kind change drops (location, length, deck links)
+      // The server decides what a kind change drops (location, length, deck links), so read both again.
+      await Promise.all([refreshExams(), refreshDecks()]);
       state.modal = null;
       render();
     } catch (err) { toast(err.message, { type: 'error' }); }
@@ -1891,7 +1892,9 @@ async function refreshExams(redraw = false) {
     // Redrawing under an open dialog would lose what is being typed.
     const changed = JSON.stringify(exams) !== JSON.stringify(state.exams);
     state.exams = exams;
-    if (redraw && changed && state.view === 'exams' && !state.modal) render();
+    // The dialog of an entry that has gone closes (see viewModal), so it can't be saved back.
+    const gone = state.modal?.type === 'exam' && state.modal.editId && !exams.some(e => e.id === state.modal.editId);
+    if (redraw && changed && state.view === 'exams' && (!state.modal || gone)) render();
   } catch {}
 }
 async function refreshStats() {
@@ -2788,9 +2791,17 @@ function viewExams() {
     );
     const actions = h('div', { cls: 'exam-card-actions' },
       h('button', { cls: 'btn btn-icon', 'aria-label': `Edit ${exam.name}`, title: 'Edit', 'data-key': `edit-exam-${exam.id}`,
-        onclick: () => openModal({ type: 'exam', editId: exam.id }, {
-          kind: exam.kind ?? 'exam', name: exam.name, subject: subject?.id ?? '', when: dateToInput(exam.examAt), dur: exam.durationMin == null ? '' : String(exam.durationMin),
-          loc: exam.location ?? '', notes: exam.notes ?? '' }) }, h('span', { html: I.edit })),
+        onclick: async () => {
+          // The form is filled from what the server holds now: saving stamps "now", so a stale
+          // form would overwrite a newer edit made in Tidal.
+          await refreshExams();
+          const fresh = state.exams.find(x => x.id === exam.id);
+          if (!fresh) { toast('That entry was deleted elsewhere.'); render(); return; }
+          const sub = subjectDeckOf(fresh.subjectDeckId);
+          openModal({ type: 'exam', editId: fresh.id }, {
+            kind: fresh.kind ?? 'exam', name: fresh.name, subject: sub?.id ?? '', when: dateToInput(fresh.examAt), dur: fresh.durationMin == null ? '' : String(fresh.durationMin),
+            loc: fresh.location ?? '', notes: fresh.notes ?? '' });
+        } }, h('span', { html: I.edit })),
       h('button', { cls: 'btn btn-icon', 'aria-label': `Delete ${exam.name}`, title: 'Delete', onclick: () => A.deleteExam(exam.id) }, h('span', { html: I.trash })),
     );
     return h('div', { cls }, left, countdownEl, actions);
@@ -3181,6 +3192,16 @@ function openDeckModal(deck, parentId = null) {
 function viewModal() {
   const modal = state.modal;
   if (!modal) return null;
+  // An entry that went while its dialog was open (deleted in Tidal) can't be saved: that would
+  // post it as a new entry and bring it back.
+  if (modal.type === 'exam' && modal.editId && !state.exams.some(e => e.id === modal.editId)) {
+    setTimeout(() => {
+      if (state.modal !== modal) return;
+      closeModal({ force: true });
+      toast('That entry was deleted elsewhere.');
+    }, 0);
+    return null;
+  }
   const close = () => closeModal();
   let downOnBackdrop = false;
   const overlay = h('div', { cls: 'modal-overlay fade-in-fast',
@@ -3208,7 +3229,7 @@ function viewModal() {
       .sort((a, b) => a.examAt - b.examAt);
     const examIn = h('select', { cls: 'form-input' },
       h('option', { value: '' }, 'No exam'),
-      ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} — ${isCoursework(ex) ? 'due ' : ''}${fmtExamWhen(ex.examAt)}`)),
+      ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} · ${isCoursework(ex) ? 'due ' : ''}${fmtExamWhen(ex.examAt)}`)),
     );
     bindDraft(modal, examIn, 'examId');
     // Any deck except this one and those inside it, shown with its path.
@@ -4123,7 +4144,11 @@ setInterval(() => {
   const time = tidal.el.querySelector('.tidal-time');
   if (time) time.textContent = tidalClock(tidalElapsed());
 }, 1000);
-setInterval(() => { if (document.visibilityState === 'visible') tidalLoad(); }, 10_000);
+setInterval(() => {
+  if (document.visibilityState !== 'visible') return;
+  tidalLoad();
+  if (state.view === 'exams') refreshExams(true);   // changes made in Tidal arrive by sync
+}, 10_000);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   tidalLoad();
