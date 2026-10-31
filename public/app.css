@@ -985,4 +985,4 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .study-prompt-btn:hover:not(:disabled) { filter: brightness(1.12); }
 .study-prompt-btn:disabled { opacity: .5; cursor: default; }
 .study-prompt-btn.is-primary { background: var(--accent-strong); color: #fff; font-weight: 600; }
-@media print { .tidal, .study-prompt { display: none; } }
+@media print { .tidal, .study-prompt, .study-prompt.in-session { display: none; } }

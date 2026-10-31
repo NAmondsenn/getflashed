@@ -4196,7 +4196,7 @@ for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstar
 // this device.
 const STUDY_PROMPT_SNOOZE = 30 * 60 * 1000;
 // A cached index.html from before this script was added would leave StudyActivity undefined: no card then, but the page works.
-const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0, wasRunning: false, chosen: '',
+const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0, wasRunning: false, wasMany: false, chosen: '',
   activity: globalThis.StudyActivity?.createStudyActivity() ?? { note() {}, due: () => false, reset() {} } };
 
 // A session over several decks starts no timer, so it gets the card at the start instead.
@@ -4247,6 +4247,14 @@ function renderStudyPrompt() {
   studyPrompt.wasRunning = running;
 
   const many = inManyDecksSession();
+  // Leaving a many-decks session (back link, results, another page) ends its offer: the card state
+  // and the choice are cleared and the count starts again, so the normal rule applies from there.
+  if (studyPrompt.wasMany && !many) {
+    studyPrompt.shown = false;
+    studyPrompt.chosen = '';
+    studyPrompt.activity.reset();
+  }
+  studyPrompt.wasMany = many;
   const view = studyPromptView();
   if (many) {
     // Decided once, on Tidal's first answer in the first minute of the session. After that a failed
