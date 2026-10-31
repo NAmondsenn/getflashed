@@ -4058,12 +4058,14 @@ async function tidalLoad() {
   try { tidal.data = await api.get('/api/tidal'); tidal.syncedAt = Date.now(); }
   catch (e) { if (e.status === 404 || e.status === 401) tidal.data = null; }
   renderTidal();
+  studyPromptCheck();
 }
 
+// True when Tidal took it.
 async function tidalAct(action, extra = {}, { quiet = false } = {}) {
   tidal.busy = true; renderTidal();
-  try { tidal.data = await api.post('/api/tidal', { action, ...extra }); tidal.syncedAt = Date.now(); }
-  catch (e) { if (!quiet && !e.stale) toast(e.message, { type: 'error' }); }
+  try { tidal.data = await api.post('/api/tidal', { action, ...extra }); tidal.syncedAt = Date.now(); return true; }
+  catch (e) { if (!quiet && !e.stale) toast(e.message, { type: 'error' }); return false; }
   finally { tidal.busy = false; renderTidal(); }
 }
 
@@ -4086,6 +4088,7 @@ function renderTidal() {
     tidal.requested = true;
     tidalLoad();
   }
+  renderStudyPrompt();
   if (!tidal.el) tidal.el = document.body.appendChild(h('div', { cls: 'tidal' }));
   const el = tidal.el;
   el.innerHTML = '';
@@ -4181,6 +4184,102 @@ for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstar
   document.addEventListener(type, tidalActivity, { capture: true, passive: true });
 }
 
+// ── "Studying?" card ─────────────────────────────────────────────────────────
+// After steady work with the timer off (study-activity.js), asks whether to start Tidal.
+// Its own element, redrawn only when what it says changes, so a button you tabbed to keeps
+// focus; it never takes focus itself. Not shown in a single-deck session (which starts the
+// timer itself). Study all decks and multi-deck exam prep show it once, at the start, with
+// the subject list; Not now covers the rest of that session on this device.
+const STUDY_PROMPT_SNOOZE = 30 * 60 * 1000;
+// A cached index.html from before this script was added would leave StudyActivity undefined: no card then, but the page works.
+const studyPrompt = { el: null, key: '', shown: false, hiddenUntil: 0,
+  activity: globalThis.StudyActivity?.createStudyActivity() ?? { note() {}, due: () => false, reset() {} } };
+
+// A session over several decks starts no timer, so it gets the card at the start instead.
+const inManyDecksSession = () => state.view === 'study' && !!state.study && !state.study.deckId;
+
+// What the card would offer now, or null when it must not show: no Tidal, or a Tidal older
+// than this page (no `prompt`), the question off or snoozed, a timer that is running or
+// paused for being idle (that carries on by itself), or a single-deck session.
+function studyPromptView() {
+  const data = tidal.data, p = data?.prompt;
+  if (!data || !p || !p.enabled || state.view === 'auth') return null;
+  const now = Date.now();
+  if (now < p.snoozedUntil || now < studyPrompt.hiddenUntil) return null;
+  if (state.view === 'study' && state.study && (state.study.deckId || state.study.promptDone)) return null;
+  const t = data.timer;
+  const subjects = data.subjects.filter(s => s.itemId);
+  const ctx = tidalContextDeck();
+  const here = ctx ? subjects.find(s => s.itemId === ctx.root.id) : null;
+  if (t.active) {
+    if (!t.paused || t.idle) return null;
+    // Resuming would time the old subject, so another deck starts its own.
+    if (here && t.subject?.id !== here.id) return { kind: 'start', subject: here, subjects, ctx };
+    return { kind: 'resume', subject: t.subject, subjects, ctx };
+  }
+  if (here) return { kind: 'start', subject: here, subjects, ctx };
+  return subjects.length ? { kind: 'pick', subject: null, subjects, ctx } : null;
+}
+
+// Runs every 15 s and on each poll result.
+function studyPromptCheck() {
+  if (document.visibilityState !== 'visible') return;
+  const view = studyPromptView(), p = tidal.data?.prompt;
+  if (!view) studyPrompt.shown = false;
+  else if (!studyPrompt.shown && studyPrompt.activity.due(Date.now(), p.afterMins)) studyPrompt.shown = true;
+  renderStudyPrompt();
+}
+
+function renderStudyPrompt() {
+  const view = studyPromptView();
+  if (!view) studyPrompt.shown = false;
+  else if (inManyDecksSession()) studyPrompt.shown = true;
+  const show = studyPrompt.shown ? view : null;
+  const key = show ? JSON.stringify([show.kind, show.subject?.id, show.subject?.name, show.subjects.map(s => [s.id, s.name]), tidal.busy]) : '';
+  if (key === studyPrompt.key) return;
+  studyPrompt.key = key;
+  studyPrompt.el?.remove();
+  studyPrompt.el = null;
+  if (!show) return;
+
+  const btn = (label, onclick, cls = '', dot = null) => h('button', { type: 'button', cls: `study-prompt-btn ${cls}`.trim(), disabled: tidal.busy, onclick },
+    dot ? h('span', { cls: 'tidal-dot', style: `background:${dot}` }) : null, label);
+  const name = show.subject?.name;
+  const text = show.kind === 'pick' ? 'Studying? Pick a subject to start the Tidal timer.'
+    : `Studying${name ? ` ${name}` : ''}? ${show.kind === 'resume' ? 'Resume' : 'Start'} the Tidal timer.`;
+  const buttons = show.kind === 'pick'
+    ? show.subjects.map(s => btn(s.name, () => studyPromptAct(show, s), 'is-subject', s.color))
+    : [show.kind === 'resume' ? btn('Resume', () => studyPromptAct(show), 'is-primary') : btn('Start', () => studyPromptAct(show, show.subject), 'is-primary')];
+  studyPrompt.el = document.body.appendChild(h('div', { cls: 'study-prompt', role: 'status' },
+    h('p', { cls: 'study-prompt-text' }, text),
+    h('div', { cls: 'study-prompt-actions' }, ...buttons, btn('Not now', studyPromptNotNow))));
+}
+
+// Start or Resume. A failed start leaves the card up (the error shows as a toast).
+async function studyPromptAct(view, subject = null) {
+  const deckId = subject && view.ctx && subject.itemId === view.ctx.root.id ? view.ctx.id : subject?.itemId;
+  const ok = await (subject ? tidalAct('start', { deckId }) : tidalAct('resume'));
+  studyPrompt.activity.reset();
+  if (ok && state.study) state.study.promptDone = true;
+}
+
+function studyPromptNotNow() {
+  studyPrompt.hiddenUntil = Date.now() + STUDY_PROMPT_SNOOZE;   // covers a snooze that Tidal didn't take
+  studyPrompt.shown = false;
+  studyPrompt.activity.reset();
+  if (state.study) state.study.promptDone = true;
+  renderStudyPrompt();
+  tidalAct('snooze', {}, { quiet: true });
+}
+
+// Not pointermove: a brush of the mouse is not studying. Hidden tabs don't count.
+for (const type of ['keydown', 'pointerdown', 'wheel', 'touchstart', 'scroll']) {
+  document.addEventListener(type, () => {
+    if (document.visibilityState === 'visible') studyPrompt.activity.note(Date.now());
+  }, { capture: true, passive: true });
+}
+setInterval(studyPromptCheck, 15_000);
+
 // ── Keyboard ───────────────────────────────────────────────────────────────
 let gPending = false;
 document.addEventListener('keydown', e => {
@@ -4205,6 +4304,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (inField || state.modal || state.overlay === 'search') return;
+  if (e.target.closest?.('.study-prompt')) return;   // the card's own buttons, not study shortcuts
   if (e.ctrlKey || e.metaKey || e.altKey) return;   // leave browser shortcuts (Ctrl+N, Cmd+A, …) alone
 
   if (state.overlay === 'shortcuts') {

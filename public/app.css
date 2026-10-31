@@ -965,4 +965,16 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .tidal-what small { font-size: 12px; color: var(--text-3); }
 .tidal-open { display: inline-block; margin-top: 8px; color: var(--accent-hover); font-weight: 500; text-decoration: none; }
 .tidal-open:hover { text-decoration: underline; }
-@media print { .tidal { display: none; } }
+
+/* The "Studying?" card: above the pill, never a dialog, never focused for you. */
+.study-prompt { position: fixed; right: calc(18px + env(safe-area-inset-right)); bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 59;
+  width: min(300px, calc(100vw - 36px)); padding: 12px 14px; border-radius: var(--r-lg); font-size: 13.5px; color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--border-hover); box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
+.study-prompt-text { margin: 0 0 10px; line-height: 1.4; }
+.study-prompt-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.study-prompt-btn { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px; border: 0; border-radius: 999px;
+  background: var(--surface-3); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+.study-prompt-btn:hover:not(:disabled) { filter: brightness(1.12); }
+.study-prompt-btn:disabled { opacity: .5; cursor: default; }
+.study-prompt-btn.is-primary { background: var(--accent-strong); color: #fff; font-weight: 600; }
+@media print { .tidal, .study-prompt { display: none; } }
