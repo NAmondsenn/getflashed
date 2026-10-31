@@ -117,6 +117,7 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `PUBLIC_URL` | *(unset)* | The address you reach the app at, e.g. `https://cards.example.com`. Reminders and calendar files link to it. |
 | `ALLOW_PRIVATE_WEBHOOKS` | *(unset)* | `true` lets reminders go to addresses on private networks, such as an ntfy server on your homelab. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI" and "Explain this answer". |
+| `ANTHROPIC_SUMMARY_MODEL` | `claude-sonnet-5-5` | Anthropic model for the AI summary of a note in Notes only (it reads pictures and handwriting). Must accept images and the `effort` setting. OpenAI accounts use `OPENAI_MODEL` for it. |
 | `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
 
 Keep `.env` private. It's git-ignored, and it should not go in the same backup as `data/`.

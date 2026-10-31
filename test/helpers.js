@@ -87,7 +87,7 @@ async function signedIn(base, defaults = {}) {
 // request to explain a card gets an explanation that quotes the prompt's question; any
 // other message request gets two fixed cards back. Every request is kept in `received`,
 // and `handler(parsedBody, { openai })` may answer instead: return { status, json } or
-// { status, text }, or nothing to fall through to the defaults.
+// { status, text }, or nothing to fall through to the defaults (it may be async, to hold a request).
 function startMockProvider() {
   const mock = { received: [], handler: null };
   const server = http.createServer((req, res) => {
@@ -102,16 +102,17 @@ function startMockProvider() {
       if (req.method === 'POST' && (openai || req.url === '/v1/messages')) {
         const parsed = JSON.parse(body);
         mock.received.push({ url: req.url, headers: req.headers, body: parsed });
-        const custom = mock.handler?.(parsed, { openai });
-        if (custom) { res.statusCode = custom.status ?? 200; return res.end(custom.text ?? JSON.stringify(custom.json ?? {})); }
-        const reply = text => res.end(JSON.stringify(openai ? { choices: [{ message: { content: text } }] } : { content: [{ type: 'text', text }] }));
-        const prompt = parsed.messages?.[0]?.content ?? '';
-        if (typeof prompt === 'string' && prompt.includes('Explain the answer')) {
-          const question = prompt.match(/Question:\n"""\n([\s\S]*?)\n"""/)?.[1] ?? '';
-          return reply(`**Because** of how "${question}" works.`);
-        }
-        const cards = { cards: [{ front: 'Mitochondria', back: 'Makes ATP.' }, { front: 'Ribosome', back: 'Makes proteins.' }] };
-        return reply(JSON.stringify(cards));
+        return Promise.resolve(mock.handler?.(parsed, { openai })).then(custom => {
+          if (custom) { res.statusCode = custom.status ?? 200; return res.end(custom.text ?? JSON.stringify(custom.json ?? {})); }
+          const reply = text => res.end(JSON.stringify(openai ? { choices: [{ message: { content: text } }] } : { content: [{ type: 'text', text }] }));
+          const prompt = parsed.messages?.[0]?.content ?? '';
+          if (typeof prompt === 'string' && prompt.includes('Explain the answer')) {
+            const question = prompt.match(/Question:\n"""\n([\s\S]*?)\n"""/)?.[1] ?? '';
+            return reply(`**Because** of how "${question}" works.`);
+          }
+          const cards = { cards: [{ front: 'Mitochondria', back: 'Makes ATP.' }, { front: 'Ribosome', back: 'Makes proteins.' }] };
+          return reply(JSON.stringify(cards));
+        });
       }
       res.statusCode = 404; res.end('{}');
     });

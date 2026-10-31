@@ -32,6 +32,8 @@ const SESSION_SECRET    = process.env.SESSION_SECRET || '';
 const DATA_KEY_HEX      = process.env.DATA_KEY || '';
 const ALLOW_SIGNUP      = process.env.ALLOW_SIGNUP;   // 'true' | 'false' | unset = first account only
 const ANTHROPIC_MODEL   = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
+// Only the note summary uses this one: it reads pictures and handwriting, so it gets a stronger model.
+const ANTHROPIC_SUMMARY_MODEL = process.env.ANTHROPIC_SUMMARY_MODEL || 'claude-sonnet-5-5';
 const OPENAI_MODEL      = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
 const ANTHROPIC_API_URL = (process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
 const OPENAI_API_URL    = (process.env.OPENAI_API_URL    || 'https://api.openai.com').replace(/\/+$/, '');
@@ -507,10 +509,12 @@ app.get('/vendor/mammoth/mammoth.browser.min.js', (req, res) =>
   res.sendFile(path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js')));
 
 // Internal routes come before the session and the 100 kB JSON parser: the caller is Notes
-// on this machine, with no cookie, and a note with pictures is big. The limiter runs last, so
-// only requests that would reach the provider count, and it is the same one the owner's other
-// AI calls use (it is defined further down, hence the wrapper).
-app.post('/internal/ai/summary', internalCaller, express.json({ limit: '14mb' }), summaryRequest,
+// on this machine, with no cookie, and a note with pictures is big. After the key check, one
+// summary runs at a time (the body alone is up to 11 MB, several copies of it live at once).
+// The body is then checked, and only a request that would reach the provider uses up the
+// owner's AI limit: the same limiter their other AI calls use (it is defined further down,
+// hence the wrapper).
+app.post('/internal/ai/summary', internalCaller, oneSummaryAtATime, express.json({ limit: '11mb' }), summaryRequest,
   (req, res, next) => generateLimiter(req, res, next), summarise);
 
 // Larger bodies only where they're needed; everything else is capped at 100 kB.
@@ -2465,15 +2469,25 @@ function checkImages(images, max = LIMITS.summaryImages) {
     }
     const found = imageType(Buffer.from(b64.slice(0, 16), 'base64'));
     if ((found !== 'image/png' && found !== 'image/jpeg') || found !== img.mime) fail(400, 'Only PNG and JPEG pictures can be read');
+    // The size the picture will be once decoded, worked out from the text without decoding it.
+    const bytes = b64.length / 4 * 3 - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0);
+    if (bytes > LIMITS.imageBytes) fail(400, `A picture is too large (max ${LIMITS.imageBytes / 1024 / 1024} MB each)`);
   }
   return images;
 }
 
 // Sends one prompt to the user's AI provider and returns the text of its reply. Failures
-// are HttpErrors with a message meant for the user. `images` is [{ mime, base64 }] sent after
-// the prompt; with none, the request is exactly what it always was. `quiet` keeps whatever
-// the provider says out of the log, for prompts that carry someone's notes.
-async function askModel(userId, prompt, { json = false, maxTokens = 8192, images = [], quiet = false } = {}) {
+// are HttpErrors with a message meant for the user. Options, all optional:
+//   images        [{ mime, base64 }] sent after the prompt; with none, the request is exactly what it always was.
+//   closing       text that comes after the images (or straight after the prompt when there are none).
+//   quiet         keeps whatever the provider says out of the log, for prompts that carry someone's notes.
+//   model, effort the Anthropic model to use instead of ANTHROPIC_MODEL, and its output_config effort.
+//   openaiMaxTokens  max_completion_tokens for OpenAI, which otherwise sets no cap.
+//   detail        return { text, stop } instead of the text; stop is 'refusal', 'max_tokens' or null.
+async function askModel(userId, prompt, {
+  json = false, maxTokens = 8192, images = [], closing = '', quiet = false,
+  model = ANTHROPIC_MODEL, effort = null, openaiMaxTokens = null, detail = false,
+} = {}) {
   checkImages(images);
   const user = db.prepare('SELECT api_key_enc, api_provider FROM users WHERE id = ?').get(userId);
   if (!user?.api_key_enc) fail(400, 'No API key. Add one in Settings.');
@@ -2481,14 +2495,22 @@ async function askModel(userId, prompt, { json = false, maxTokens = 8192, images
   try { apiKey = decryptSecret(user.api_key_enc); }
   catch { fail(400, 'Could not read your saved API key. Re-enter it in Settings.'); }
   const openai = user.api_provider === 'openai';
-  const content = !images.length ? prompt : [{ type: 'text', text: prompt }, ...images.map(img => (openai
-    ? { type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.base64}` } }
-    : { type: 'image', source: { type: 'base64', media_type: img.mime, data: img.base64 } }))];
+  const content = !images.length ? prompt + closing : [
+    { type: 'text', text: prompt },
+    ...images.map(img => (openai
+      ? { type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.base64}` } }
+      : { type: 'image', source: { type: 'base64', media_type: img.mime, data: img.base64 } })),
+    ...(closing ? [{ type: 'text', text: closing }] : []),
+  ];
   const [url, headers, body] = openai
     ? [`${OPENAI_API_URL}/v1/chat/completions`, { authorization: `Bearer ${apiKey}` },
-      { model: OPENAI_MODEL, messages: [{ role: 'user', content }], ...(json ? { response_format: { type: 'json_object' } } : {}) }]
+      {
+        model: OPENAI_MODEL, messages: [{ role: 'user', content }],
+        ...(json ? { response_format: { type: 'json_object' } } : {}),
+        ...(openaiMaxTokens ? { max_completion_tokens: openaiMaxTokens } : {}),
+      }]
     : [`${ANTHROPIC_API_URL}/v1/messages`, { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-      { model: ANTHROPIC_MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content }] }];
+      { model, max_tokens: maxTokens, messages: [{ role: 'user', content }], ...(effort ? { output_config: { effort } } : {}) }];
   let resp;
   try {
     resp = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(AI_TIMEOUT_MS) });
@@ -2504,7 +2526,16 @@ async function askModel(userId, prompt, { json = false, maxTokens = 8192, images
     fail(502, `${who} API: ${resp.status}`);
   }
   const data = await resp.json().catch(() => null);
-  return (openai ? data?.choices?.[0]?.message?.content : data?.content?.[0]?.text) || '';
+  // Anthropic may put thinking blocks before the answer, or split it over several text blocks.
+  const text = (openai
+    ? data?.choices?.[0]?.message?.content
+    : (Array.isArray(data?.content) ? data.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('') : '')) || '';
+  if (!detail) return text;
+  const choice = data?.choices?.[0];
+  const stop = openai
+    ? (choice?.finish_reason === 'length' ? 'max_tokens' : choice?.finish_reason === 'content_filter' || choice?.message?.refusal ? 'refusal' : null)
+    : (data?.stop_reason === 'refusal' || data?.stop_reason === 'max_tokens' ? data.stop_reason : null);
+  return { text, stop };
 }
 
 // ── AI summary of a note (called by Notes) ────────────────────────────────────
@@ -2527,8 +2558,24 @@ function internalCaller(req, res, next) {
   next();
 }
 
-// A literal <note> or </note> in the text can't open or close the note's own tag.
-const defang = s => s.replace(/<\s*\/?\s*note\b/gi, m => '<\\' + m.slice(1));
+// One summary at a time: the body is big, and the provider call is slow. Released when the
+// connection closes, however the request ended (answered, failed, refused or abandoned).
+let summaryBusy = false;
+function oneSummaryAtATime(req, res, next) {
+  if (summaryBusy) return res.status(429).json({ error: 'Another summary is in progress. Try again in a moment.' });
+  summaryBusy = true;
+  res.once('close', () => {
+    summaryBusy = false;
+    // A request this size leaves a lot of garbage, and Node frees big buffers late. Collecting
+    // now keeps the container's memory down. Only works when started with --expose-gc.
+    setImmediate(() => globalThis.gc?.());
+  });
+  next();
+}
+
+// A literal <note> or </note> in the text can't open or close the note's own tag. The gaps
+// are capped: an open-ended \s* here made a long run of spaces take minutes.
+const defang = s => s.replace(/<\s{0,8}\/?\s{0,8}note\b/gi, m => '<\\' + m.slice(1));
 
 function summaryRequest(req, res, next) {
   const b = req.body ?? {};
@@ -2537,18 +2584,27 @@ function summaryRequest(req, res, next) {
   const text = textField(b.text, 'Note text', { max: LIMITS.summaryText, required: false });
   const images = checkImages(b.images);
   if (!text && !images.length) fail(400, 'Nothing to summarise.');
+  // The closing tag comes after the pictures, so what is written in a picture is inside the note too.
   req.summary = {
-    prompt: `${SUMMARY_PROMPT}\n\n<note>\n${title ? `Title: ${defang(title)}\n\n` : ''}${defang(text)}\n</note>`,
+    prompt: `${SUMMARY_PROMPT}\n\n<note>\n${defang((title ? `Title: ${title}\n\n` : '') + text)}`,
+    closing: '\n</note>',
     images,
   };
   next();
 }
 
 async function summarise(req, res) {
-  const { prompt, images } = req.summary;
-  const text = (await askModel(req.aiUserId, prompt, { images, maxTokens: 1024, quiet: true })).trim();
-  if (!text) fail(502, 'The AI provider sent back no summary. Try again.');
-  res.json({ text });
+  const { prompt, closing, images } = req.summary;
+  const { text, stop } = await askModel(req.aiUserId, prompt, {
+    images, closing, quiet: true, detail: true,
+    model: ANTHROPIC_SUMMARY_MODEL, maxTokens: 4096, effort: 'low', openaiMaxTokens: 1024,
+  });
+  if (stop === 'refusal') fail(502, 'The AI provider couldn\'t summarise this note.');
+  // A cut-off summary would read as if it were whole, so it is never passed on.
+  if (stop === 'max_tokens') fail(502, 'The summary was cut off before the end, so it was not kept. Try again, or with a shorter note.');
+  const trimmed = text.trim();
+  if (!trimmed) fail(502, 'The AI provider sent back no summary. Try again.');
+  res.json({ text: trimmed });
 }
 
 // A short explanation of why a card's answer is right, to make it easier to remember.
