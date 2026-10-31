@@ -2722,6 +2722,7 @@ function viewResults() {
   );
 }
 
+let openingExamForm = false;
 function viewExams() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
@@ -2792,9 +2793,13 @@ function viewExams() {
     const actions = h('div', { cls: 'exam-card-actions' },
       h('button', { cls: 'btn btn-icon', 'aria-label': `Edit ${exam.name}`, title: 'Edit', 'data-key': `edit-exam-${exam.id}`,
         onclick: async () => {
+          if (openingExamForm) return;   // a second click while the read is still out
+          openingExamForm = true;
           // The form is filled from what the server holds now: saving stamps "now", so a stale
           // form would overwrite a newer edit made in Tidal.
-          await refreshExams();
+          try { await refreshExams(); } finally { openingExamForm = false; }
+          // The read can be slow: if something else was opened or the page changed meanwhile, drop this.
+          if (state.modal || state.view !== 'exams') return;
           const fresh = state.exams.find(x => x.id === exam.id);
           if (!fresh) { toast('That entry was deleted elsewhere.'); render(); return; }
           const sub = subjectDeckOf(fresh.subjectDeckId);
@@ -3405,8 +3410,10 @@ function viewModal() {
         // A subject deleted since is no subject: a dead id would be refused.
         subjectDeckId: subjectDeckOf(d.subject)?.id ?? null,
       };
-      if (existing) A.updateExam(existing.id, data);
-      else          A.createExam(data);
+      // One request at a time: a double-click on a slow link must not make two entries.
+      if (modal.saving) return;
+      modal.saving = true;
+      (existing ? A.updateExam(existing.id, data) : A.createExam(data)).finally(() => { modal.saving = false; });
     };
     modal.submit = submit;
     nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); whenIn.focus(); } });
