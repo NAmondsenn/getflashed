@@ -520,6 +520,16 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
   color: var(--text-3); font-weight: 600; margin: 20px 0 10px;
 }
 .exam-form-row { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; }
+.exam-kind {
+  margin-left: 10px; padding: 2px 8px; border-radius: 10px; vertical-align: 2px;
+  background: var(--surface-3); border: 1px solid var(--border);
+  font-size: 11px; font-weight: 500; letter-spacing: 0; color: var(--text-2);
+}
+.btn-label-short { display: none; }
+@media (min-width: 701px) and (max-width: 1000px) {
+  .btn-label-full { display: none; }
+  .btn-label-short { display: inline; }
+}
 .form-input[type="datetime-local"] { font-family: var(--mono); font-size: 13px; }
 
 @media (max-width: 700px) {

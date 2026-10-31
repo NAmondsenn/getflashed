@@ -130,11 +130,14 @@ const fmtTime = ts => new Date(ts).toLocaleTimeString(undefined, { hour: 'numeri
 const fmtDay  = ts => new Date(ts).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 // Exam prep (the weakest cards, as practice) opens a week before the exam.
 const PREP_DAYS = 7;
-const prepOpen = ex => !!ex && ex.examAt > Date.now() && ex.examAt - Date.now() <= PREP_DAYS * DAY;
+const prepOpen = ex => !!ex && ex.kind !== 'coursework' && ex.examAt > Date.now() && ex.examAt - Date.now() <= PREP_DAYS * DAY;
 // "~12 new cards a day to be ready by Tue 3 Nov", for a deck pacing itself towards an exam.
 const paceText = pace => `~${plural(pace.perDay, 'new card')} a day to be ready by ${fmtDay(pace.examAt)}`;
-// When an exam finishes (2 hours if no duration was given).
-const examEnd = ex => ex.examAt + (ex.durationMin ?? 120) * 60000;
+// When an exam finishes (2 hours if no duration was given). Coursework is over at its due time.
+const examEnd = ex => ex.examAt + (ex.kind === 'coursework' ? 0 : (ex.durationMin ?? 120) * 60000);
+const isCoursework = ex => ex.kind === 'coursework';
+// A subject is a top-level deck. One that has since been deleted counts as no subject.
+const subjectDeckOf = id => { const d = id ? deckById(id) : null; return d && !d.parentId ? d : null; };
 function fmtCountdown(start, end) {
   const t = Date.now();
   if (t >= end)   return { main: 'Past', sub: fmtExamWhen(start), past: true, urgency: 0 };
@@ -467,6 +470,7 @@ async function route() {
   if (path !== '/exams' && path !== '/stats' && path !== '/') history.replaceState(null, '', '#/');
   if (state.view === 'stats') loadStats();
   render();
+  if (state.view === 'exams') refreshExams(true);
   window.scrollTo(0, 0);
 }
 
@@ -1073,9 +1077,7 @@ const A = {
   async updateExam(id, data) {
     try {
       await api.put(`/api/exams/${id}`, data);
-      const e = state.exams.find(x => x.id === id);
-      if (e) Object.assign(e, { name: data.name, location: data.location, notes: data.notes, examAt: data.examAt, durationMin: data.durationMin });
-      state.exams.sort((a, b) => a.examAt - b.examAt);
+      await refreshExams();   // the server decides what a kind change drops (location, length, deck links)
       state.modal = null;
       render();
     } catch (err) { toast(err.message, { type: 'error' }); }
@@ -1880,6 +1882,18 @@ async function loadHome() {
     render();
   }
 }
+// Entries made in Tidal reach the server by sync, so the page asks again when it is opened.
+async function refreshExams(redraw = false) {
+  try {
+    const hidden = hiddenIds();
+    const exams = (await api.get('/api/exams')).filter(e => !hidden.has(e.id));
+    exams.sort((a, b) => a.examAt - b.examAt);
+    // Redrawing under an open dialog would lose what is being typed.
+    const changed = JSON.stringify(exams) !== JSON.stringify(state.exams);
+    state.exams = exams;
+    if (redraw && changed && state.view === 'exams' && !state.modal) render();
+  } catch {}
+}
 async function refreshStats() {
   try { state.stats = await api.get('/api/stats'); } catch {}
 }
@@ -2049,8 +2063,10 @@ function buildHeader() {
       ),
       h('a', { cls: `btn btn-ghost${onStats ? ' current' : ''}`, href: '#/stats', 'aria-current': onStats ? 'page' : null, 'aria-label': 'Stats' },
         h('span', { html: I.chart }), h('span', { cls: 'btn-label' }, 'Stats')),
-      h('a', { cls: `btn btn-ghost${onExams ? ' current' : ''}`, href: '#/exams', 'aria-current': onExams ? 'page' : null, 'aria-label': 'Exams' },
-        h('span', { html: I.calendar }), h('span', { cls: 'btn-label' }, 'Exams')),
+      h('a', { cls: `btn btn-ghost${onExams ? ' current' : ''}`, href: '#/exams', 'aria-current': onExams ? 'page' : null, 'aria-label': 'Exams / Coursework', title: 'Exams / Coursework' },
+        h('span', { html: I.calendar }),
+        // The short label takes over on narrower screens, before the labels go altogether.
+        h('span', { cls: 'btn-label btn-label-full' }, 'Exams / Coursework'), h('span', { cls: 'btn-label btn-label-short' }, 'Exams')),
       h('button', { cls: 'btn btn-primary', 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
         h('span', { html: I.plus }), h('span', { cls: 'btn-label' }, 'New deck')),
       buildMenu(),
@@ -2236,7 +2252,7 @@ function viewHome() {
         h('div', { cls: 'exam-banner-text' },
           h('div', { cls: 'exam-banner-name' }, `${c.live ? 'Happening now' : 'Next'}: ${nextExam.name}`),
           h('div', { cls: 'exam-banner-sub' },
-            (c.live ? `Ends ${fmtTime(examEnd(nextExam))}` : fmtExamWhen(nextExam.examAt)) + (nextExam.location ? ' · ' + nextExam.location : '')),
+            (c.live ? `Ends ${fmtTime(examEnd(nextExam))}` : (isCoursework(nextExam) ? 'Due ' : '') + fmtExamWhen(nextExam.examAt)) + (nextExam.location ? ' · ' + nextExam.location : '')),
         ),
       ),
       h('div', { cls: 'exam-banner-count', ...countdownAttrs(nextExam) },
@@ -2707,25 +2723,25 @@ function viewExams() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
   const main = h('main', { cls: 'main', id: 'main' });
-  const newExam = () => openModal({ type: 'exam', editId: null }, { name: '', when: defaultExamInput(), dur: '', loc: '', notes: '' });
+  const newExam = () => openModal({ type: 'exam', editId: null }, { kind: 'exam', name: '', subject: '', when: defaultExamInput(), dur: '', loc: '', notes: '' });
 
   main.appendChild(h('div', { cls: 'page-title' },
     h('div', {},
-      h('h1', {}, 'Exams'),
+      h('h1', {}, 'Exams / Coursework'),
       h('p', {}, state.exams.length === 0
-        ? 'Track exam dates and watch the countdowns'
-        : plural(state.exams.length, 'exam') + ' tracked'),
+        ? 'Track exam dates and coursework deadlines, and watch the countdowns'
+        : plural(state.exams.length, 'entry', 'entries') + ' tracked'),
     ),
     h('button', { cls: 'btn btn-primary', 'data-key': 'btn-new-exam', onclick: newExam },
-      h('span', { html: I.plus }), 'New exam'),
+      h('span', { html: I.plus }), 'New entry'),
   ));
 
   if (state.exams.length === 0) {
     main.appendChild(h('div', { cls: 'empty-state' },
       h('div', { cls: 'empty-state-icon', html: `<svg width="44" height="44" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.4"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>` }),
-      h('h2', {}, 'No exams yet'),
-      h('p', {}, 'Add an exam to see a live countdown, and link decks to it'),
-      h('button', { cls: 'btn btn-primary btn-lg', onclick: newExam }, h('span', { html: I.plus }), 'Add an exam'),
+      h('h2', {}, 'Nothing here yet'),
+      h('p', {}, 'Add an exam or a piece of coursework to see a live countdown. Decks can be linked to exams.'),
+      h('button', { cls: 'btn btn-primary btn-lg', onclick: newExam }, h('span', { html: I.plus }), 'Add an entry'),
     ));
     wrap.appendChild(main);
     return wrap;
@@ -2739,10 +2755,13 @@ function viewExams() {
     const c = examCountdown(exam);
     const cls = `exam-card${c.past ? ' past' : c.urgency ? ' ' + urgencyClass(c.urgency) : ''}`;
     const decks = state.decks.filter(d => d.examId === exam.id);
+    const work = isCoursework(exam);
+    const subject = subjectDeckOf(exam.subjectDeckId);
     const metaRows = [
       h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.clock }),
-        h('span', {}, fmtExamWhen(exam.examAt) + (exam.durationMin ? ` · ${exam.durationMin} min` : ''))),
+        h('span', {}, (work ? 'Due ' : '') + fmtExamWhen(exam.examAt) + (!work && exam.durationMin ? ` · ${exam.durationMin} min` : ''))),
     ];
+    if (subject) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, deckColorDot(subject), h('span', {}, subject.name)));
     if (exam.location) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.pin }), h('span', {}, exam.location)));
     if (decks.length) metaRows.push(h('div', { cls: 'exam-card-meta-row' }, h('span', { html: I.book }),
       ...decks.flatMap((d, i) => [i ? ', ' : null, h('a', { href: '#' + paths.deck(d.id) }, d.name)]).filter(Boolean)));
@@ -2752,7 +2771,7 @@ function viewExams() {
     const perDay = paced.reduce((n, d) => n + d.examPace.perDay, 0);
 
     const left = h('div', { cls: 'exam-card-left' },
-      h('h3', { cls: 'exam-card-name' }, exam.name),
+      h('h3', { cls: 'exam-card-name' }, exam.name, work ? h('span', { cls: 'exam-kind' }, 'Coursework') : null),
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
       perDay ? h('div', { cls: 'exam-card-pace' }, paceText({ perDay, examAt: exam.examAt }) + (paced.length > 1 ? `, across ${plural(paced.length, 'deck')}` : '')) : null,
@@ -2770,7 +2789,7 @@ function viewExams() {
     const actions = h('div', { cls: 'exam-card-actions' },
       h('button', { cls: 'btn btn-icon', 'aria-label': `Edit ${exam.name}`, title: 'Edit', 'data-key': `edit-exam-${exam.id}`,
         onclick: () => openModal({ type: 'exam', editId: exam.id }, {
-          name: exam.name, when: dateToInput(exam.examAt), dur: exam.durationMin == null ? '' : String(exam.durationMin),
+          kind: exam.kind ?? 'exam', name: exam.name, subject: subject?.id ?? '', when: dateToInput(exam.examAt), dur: exam.durationMin == null ? '' : String(exam.durationMin),
           loc: exam.location ?? '', notes: exam.notes ?? '' }) }, h('span', { html: I.edit })),
       h('button', { cls: 'btn btn-icon', 'aria-label': `Delete ${exam.name}`, title: 'Delete', onclick: () => A.deleteExam(exam.id) }, h('span', { html: I.trash })),
     );
@@ -2786,7 +2805,7 @@ function viewExams() {
   if (past.length > 0) {
     main.appendChild(h('button', { cls: 'exams-past-toggle', 'aria-expanded': String(state.showPastExams),
       onclick: () => { state.showPastExams = !state.showPastExams; render(); } },
-      state.showPastExams ? `Hide ${plural(past.length, 'past exam')}` : `Show ${plural(past.length, 'past exam')}`));
+      `${state.showPastExams ? 'Hide' : 'Show'} ${plural(past.length, 'past entry', 'past entries')}`));
     if (state.showPastExams) {
       const list = h('div', { cls: 'exams-list' });
       past.forEach(e => list.appendChild(renderExamCard(e)));
@@ -3182,13 +3201,14 @@ function viewModal() {
     const existing = modal.editId ? (state.decks.find(x => x.id === modal.editId) ?? state.activeDeck) : null;
     const nameIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Biology Chapter 4', maxlength: '100' }), 'name');
     const descIn = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Optional description', maxlength: '1000' }), 'desc');
-    // Upcoming exams, plus whichever one the deck is already linked to.
+    // Upcoming exams, plus whichever entry the deck is already linked to. Coursework can't be
+    // picked, but one the deck already has stays, so the deck can still be saved.
     const linkable = state.exams
-      .filter(ex => examEnd(ex) > Date.now() || ex.id === existing?.examId)
+      .filter(ex => ex.id === existing?.examId || (!isCoursework(ex) && examEnd(ex) > Date.now()))
       .sort((a, b) => a.examAt - b.examAt);
     const examIn = h('select', { cls: 'form-input' },
       h('option', { value: '' }, 'No exam'),
-      ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} — ${fmtExamWhen(ex.examAt)}`)),
+      ...linkable.map(ex => h('option', { value: ex.id }, `${ex.name} — ${isCoursework(ex) ? 'due ' : ''}${fmtExamWhen(ex.examAt)}`)),
     );
     bindDraft(modal, examIn, 'examId');
     // Any deck except this one and those inside it, shown with its path.
@@ -3244,9 +3264,9 @@ function viewModal() {
     }
     box.appendChild(field('Linked exam', examIn, inherited
       ? `Uses “${inherited.name}” from the deck it’s inside, unless you pick another here.`
-      : state.exams.length
+      : linkable.length
         ? 'Pick the exam this deck is for. Its countdown shows on the deck, and decks inside it use it too.'
-        : 'No exams yet. Add one on the Exams page to link it here.'));
+        : 'No exams yet. Add one on the Exams / Coursework page to link it here.'));
     box.appendChild(h('div', { cls: 'form-actions' },
       h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Cancel'),
       h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Create deck'),
@@ -3333,11 +3353,21 @@ function viewModal() {
 
   } else if (modal.type === 'exam') {
     const existing = modal.editId ? state.exams.find(e => e.id === modal.editId) : null;
-    const nameIn  = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. CS101 Final Exam', maxlength: '200' }), 'name');
+    const work = d.kind === 'coursework';
+    const nameIn  = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: work ? 'e.g. CS101 Essay' : 'e.g. CS101 Final Exam', maxlength: '200' }), 'name');
     const whenIn  = bindDraft(modal, h('input', { cls: 'form-input', type: 'datetime-local' }), 'when');
     const durIn   = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '0', max: '1440', placeholder: 'e.g. 120' }), 'dur');
     const locIn   = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', placeholder: 'e.g. Hall B, Building 4', maxlength: '200' }), 'loc');
     const notesIn = bindDraft(modal, h('textarea', { cls: 'form-textarea', placeholder: 'Optional notes (topics to focus on, materials allowed…)', maxlength: '2000' }), 'notes');
+    // Subjects are the top-level decks.
+    const subjectIn = bindDraft(modal, h('select', { cls: 'form-input' },
+      h('option', { value: '' }, 'No subject'),
+      ...state.decks.filter(x => !x.parentId).sort(byName).map(x => h('option', { value: x.id }, x.name))), 'subject');
+    const typeRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Type' });
+    for (const [k, label] of [['exam', 'Exam'], ['coursework', 'Coursework']]) {
+      typeRow.appendChild(h('button', { type: 'button', cls: `bulk-sep-option${k === d.kind ? ' active' : ''}`, role: 'radio', 'aria-checked': String(k === d.kind),
+        onclick: () => { d.kind = k; render(); } }, label));
+    }
 
     const submit = () => {
       const name = d.name.trim();
@@ -3345,11 +3375,14 @@ function viewModal() {
       const ts = inputToTs(d.when);
       if (!Number.isFinite(ts)) { whenIn.focus(); return; }
       const data = {
+        kind: work ? 'coursework' : 'exam',
         name,
         examAt: ts,
-        location: d.loc.trim(),
+        location: work ? '' : d.loc.trim(),
         notes:    d.notes.trim(),
-        durationMin: d.dur ? parseInt(d.dur, 10) : null,
+        durationMin: !work && d.dur ? parseInt(d.dur, 10) : null,
+        // A subject deleted since is no subject: a dead id would be refused.
+        subjectDeckId: subjectDeckOf(d.subject)?.id ?? null,
       };
       if (existing) A.updateExam(existing.id, data);
       else          A.createExam(data);
@@ -3357,15 +3390,19 @@ function viewModal() {
     modal.submit = submit;
     nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); whenIn.focus(); } });
 
-    box.appendChild(title(existing ? 'Edit exam' : 'New exam'));
+    box.appendChild(title(existing ? 'Edit entry' : 'New entry'));
+    box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Type'), typeRow));
     box.appendChild(field('Name', nameIn));
-    box.appendChild(h('div', { cls: 'exam-form-row' }, field('Date & time', whenIn), field('Duration (minutes)', durIn)));
-    box.appendChild(field('Location', locIn));
+    box.appendChild(field('Subject', subjectIn, 'Shown on the entry and in Tidal. It doesn’t link a deck or change your schedule.'));
+    box.appendChild(work
+      ? field('Due', whenIn)
+      : h('div', { cls: 'exam-form-row' }, field('Date & time', whenIn), field('Duration (minutes)', durIn)));
+    if (!work) box.appendChild(field('Location', locIn));
     box.appendChild(field('Notes', notesIn));
     box.appendChild(h('div', { cls: 'form-actions' },
       existing ? h('button', { cls: 'btn btn-danger', onclick: () => { state.modal = null; A.deleteExam(existing.id); } }, 'Delete') : null,
       h('button', { cls: 'btn btn-ghost',   onclick: close  }, 'Cancel'),
-      h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Add exam'),
+      h('button', { cls: 'btn btn-primary', onclick: submit }, existing ? 'Save' : 'Add entry'),
     ));
 
   } else if (modal.type === 'settings') {
@@ -3485,12 +3522,12 @@ function viewModal() {
     };
     box.appendChild(h('h3', { cls: 'settings-section-label' }, 'Reminders'));
     box.appendChild(h('p', { cls: 'form-hint', style: 'margin: -4px 0 12px;' },
-      'A message each day with what’s due and any exams coming up, and one the day before each exam.'));
+      'A message each day with what’s due and any exams coming up, and one the day before each exam or piece of coursework.'));
     box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Send with'), serviceRow));
     box.appendChild(field(r.hasUrl ? 'Replace the address' : 'Address', urlIn, helpText[rem.service]));
     box.appendChild(h('div', { cls: 'form-group inline-field' },
       h('label', { cls: 'form-label', for: timeIn.id = timeIn.id || `f${++fieldSeq}`, style: 'margin: 0;' }, 'Every day at'), timeIn,
-      h('label', { cls: 'check-row' }, examsIn, h('span', {}, 'and the day before each exam'))));
+      h('label', { cls: 'check-row' }, examsIn, h('span', {}, 'and the day before each exam or deadline'))));
     box.appendChild(h('div', { cls: `reminder-status${r.lastError ? ' failed' : ''}`, role: 'status' },
       r.hasUrl
         ? `Sending to ${r.where}${r.time ? ` every day at ${r.time}${r.timeZone && r.timeZone !== TZ ? ` (${r.timeZone} time)` : ''}` : ', but no daily time is set'}.`
@@ -3952,7 +3989,7 @@ function render() {
   }
   if (modalScroll != null) { const m = app.querySelector('.modal'); if (m) m.scrollTop = modalScroll; }
 
-  const titles = { deck: state.activeDeck?.name, exams: 'Exams', stats: 'Stats', study: 'Studying', results: 'Session complete' };
+  const titles = { deck: state.activeDeck?.name, exams: 'Exams / Coursework', stats: 'Stats', study: 'Studying', results: 'Session complete' };
   document.title = titles[state.view] ? `${titles[state.view]} · GetFlashed` : 'GetFlashed, a study notebook';
 
   // Live countdown ticker: only when something on screen needs it
@@ -4087,7 +4124,11 @@ setInterval(() => {
   if (time) time.textContent = tidalClock(tidalElapsed());
 }, 1000);
 setInterval(() => { if (document.visibilityState === 'visible') tidalLoad(); }, 10_000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tidalLoad(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  tidalLoad();
+  if (state.view === 'exams') refreshExams(true);
+});
 document.addEventListener('pointerdown', e => {
   if (tidal.open && tidal.el && !tidal.el.contains(e.target)) { tidal.open = false; renderTidal(); }
 });
