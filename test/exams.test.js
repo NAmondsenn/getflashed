@@ -38,6 +38,27 @@ const item = (over = {}) => ({
   id: 'tidal-1', kind: 'exam', name: 'From Tidal', subjectItemId: null, at: later(), location: 'Hall A', notes: '',
   durationMin: 90, createdAt: 1000, updatedAt: 2000, ...over,
 });
+// A forwarder in front of Tidal that can be switched off (it then answers 503), to stand in for Tidal being unreachable.
+function startGate(target) {
+  const gate = { down: false, passed: 0 };
+  const server = require('node:http').createServer((req, res) => {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', async () => {
+      if (gate.down) { res.writeHead(503); return res.end('{}'); }
+      try {
+        const r = await fetch(target + req.url, { method: req.method, headers: { authorization: req.headers.authorization, 'content-type': 'application/json' }, body: req.method === 'GET' ? undefined : body });
+        gate.passed++;
+        res.writeHead(r.status, { 'content-type': 'application/json' });
+        res.end(await r.text());
+      } catch { res.writeHead(502); res.end('{}'); }
+    });
+  });
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(Object.assign(gate, {
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
+  }))));
+}
 // Sync follows the first account made, so the test makes it before anyone else.
 const ownerOn = srv => signedIn(srv.base, visitor());
 
@@ -390,6 +411,29 @@ describe('syncing exams with a scripted Tidal', () => {
     } finally { await srv.stop(); }
   });
 
+  test('a deck whose exam became coursework can still be edited', async () => {
+    const c = await fresh();
+    try {
+      const made = (await exam(c, { name: 'Final' })).json;
+      const deck = (await c('POST', '/api/decks', { name: 'Biology', examId: made.id })).json;
+      await waitFor(() => sentItem(made.id));
+      once(() => ({ update: [item({ id: made.id, kind: 'coursework', name: 'Final', at: made.examAt, createdAt: made.createdAt, updatedAt: made.updatedAt + 10 })] }));
+      await waitFor(() => examRow(srv, made.id).kind === 'coursework');
+      // The editor sends the deck's exam back with every save: a plain rename must go through.
+      const renamed = await c('PUT', `/api/decks/${deck.id}`, { name: 'Biology 2', description: '', examId: made.id });
+      assert.equal(renamed.status, 200, renamed.text);
+      const now = (await c('GET', '/api/decks')).json.find(d => d.id === deck.id);
+      assert.deepEqual([now.name, now.examId], ['Biology 2', made.id]);
+      // But coursework is still refused for a deck that isn't already linked to it.
+      const other = (await c('POST', '/api/decks', { name: 'Chemistry' })).json;
+      assert.equal((await c('PUT', `/api/decks/${other.id}`, { name: 'Chemistry', description: '', examId: made.id })).status, 400);
+      assert.equal((await c('POST', '/api/decks', { name: 'New', examId: made.id })).status, 400);
+      // Clearing the link still works.
+      assert.equal((await c('PUT', `/api/decks/${deck.id}`, { name: 'Biology 2', description: '', examId: null })).status, 200);
+      assert.equal((await c('GET', '/api/decks')).json.find(d => d.id === deck.id).examId, null);
+    } finally { await srv.stop(); }
+  });
+
   test('a sync that moves the date clears reminded_at', async () => {
     const c = await fresh();
     try {
@@ -406,7 +450,7 @@ describe('syncing exams with a scripted Tidal', () => {
     } finally { await srv.stop(); }
   });
 
-  test('restore into the synced account keeps ids and tells Tidal only what went', async () => {
+  test('restore into the synced account keeps ids and deletes nothing in Tidal', async () => {
     const c = await fresh();
     try {
       const top = (await c('POST', '/api/decks', { name: 'Maths' })).json;
@@ -431,13 +475,13 @@ describe('syncing exams with a scripted Tidal', () => {
       assert.equal(now[0].subjectDeckId, top.id);
       assert.deepEqual((await c('GET', '/api/decks')).json.map(d => d.id), [top.id]);
 
-      await waitFor(() => fake.calls.slice(sentBefore).some(x => x.route === 'exams' && x.body.deleted.length));
+      // The next rounds run; none of them reports a deletion, for exams or for decks.
+      await waitFor(() => fake.calls.slice(sentBefore).filter(x => x.route === 'exams').length >= 2);
+      await new Promise(r => setTimeout(r, 400));
       const after = fake.calls.slice(sentBefore);
-      const told = after.filter(x => x.route === 'exams').flatMap(x => x.body.deleted);
-      assert.deepEqual(told.map(d => d.id).sort(), [e2.id, e3.id].sort());
-      for (const t of told) assert.ok(t.at >= (t.id === e2.id ? e2 : e3).updatedAt, 'a deletion is never older than the last edit');
-      const decksTold = after.filter(x => x.route === 'subjects').flatMap(x => x.body.deleted);
-      assert.deepEqual(decksTold.sort(), [other.id, gone.id].sort(), 'only decks that really went are reported');
+      assert.deepEqual(after.filter(x => x.route === 'exams').flatMap(x => x.body.deleted), []);
+      assert.deepEqual(after.filter(x => x.route === 'subjects').flatMap(x => x.body.deleted), []);
+      assert.deepEqual(tombstones(srv), []);
       assert.equal(after.some(x => x.route === 'exams' && x.body.items.some(i => i.id === e1.id && i.updatedAt !== e1.updatedAt)), false);
 
       // Another account keeps today’s behaviour: new ids, and nothing reaches Tidal.
@@ -523,8 +567,7 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   });
 
   test('restore into the synced account creates no duplicate subjects or entries', async () => {
-    // A long interval: rounds then run only after a change, so a Tidal-only exam waits for the restore.
-    const { tidal, srv, stop } = await rig({ TIDAL_SYNC_EVERY_MS: '60000' });
+    const { tidal, srv, stop } = await rig();
     try {
       const c = await ownerOn(srv);
       const top = (await c('POST', '/api/decks', { name: 'Chemistry' })).json;
@@ -537,14 +580,16 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
       assert.equal(subjectsBefore.length, 1);
 
       const backup = (await c('GET', '/api/account/export')).json;
-      // Made in Tidal after the backup, before the restore: it must survive.
+      // Made in Tidal after the backup and already synced down: the restore must not delete it from Tidal.
       await tidal.api('POST', '/exams', { name: 'Tidal only', at: later() });
       const only = (await tidal.state()).exams.find(e => e.name === 'Tidal only');
+      await waitFor(async () => (await c('GET', '/api/exams')).json.some(e => e.id === only.id), 5000, 'the Tidal-only exam never synced down');
 
       const r = await c('POST', '/api/account/restore', { password: c.creds.password, backup });
       assert.equal(r.status, 200, r.text);
       await waitFor(async () => (await c('GET', '/api/exams')).json.some(e => e.id === only.id), 8000, 'the Tidal-only exam did not come back');
       await settled(1500);
+      assert.ok(await tidalExam(tidal, only.id), 'still in Tidal');
 
       const after = await tidal.state();
       assert.deepEqual(after.subjects.filter(s => !s.deletedAt).map(s => s.id).sort(), subjectsBefore, 'no duplicate subjects');
@@ -554,6 +599,74 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
       assert.deepEqual(local.map(e => e.id).sort(), [e1.id, e2.id, only.id].sort());
       for (const e of local) assert.equal(after.exams.find(x => x.id === e.id).updatedAt, e.updatedAt, 'both sides agree');
       assert.deepEqual((await c('GET', '/api/decks')).json.map(d => d.id).sort(), [top.id, backup.decks.find(d => d.name === 'Acids').id].sort());
+    } finally { await stop(); }
+  });
+
+  test('a subject made after the backup survives a restore, and its deck comes back', async () => {
+    const { tidal, srv, stop } = await rig();
+    try {
+      const c = await ownerOn(srv);
+      await c('POST', '/api/decks', { name: 'Chemistry' });
+      await waitFor(async () => (await liveSubjects(tidal)).length === 1);
+      const backup = (await c('GET', '/api/account/export')).json;
+      await tidal.api('POST', '/subjects', { name: 'Latin' });
+      let latin;
+      await waitFor(async () => (latin = (await c('GET', '/api/decks')).json.find(d => d.name === 'Latin')), 5000, 'the Latin deck never arrived');
+      const r = await c('POST', '/api/account/restore', { password: c.creds.password, backup });
+      assert.equal(r.status, 200, r.text);
+      assert.equal((await c('GET', '/api/decks')).json.some(d => d.name === 'Latin'), false, 'the restore removed it here');
+      await waitFor(async () => (await c('GET', '/api/decks')).json.some(d => d.id === latin.id), 5000, 'the Latin deck did not come back');
+      await settled(1000);
+      const subjects = await liveSubjects(tidal);
+      assert.deepEqual(subjects.map(s => s.name).sort(), ['Chemistry', 'Latin']);
+      assert.equal((await tidal.state()).subjects.some(s => s.deletedAt), false, 'nothing was deleted in Tidal');
+    } finally { await stop(); }
+  });
+
+  test('a deck deleted while Tidal is unreachable, then restored, keeps its subject', async () => {
+    const tidal = await startTidal();
+    const gate = await startGate(tidal.url);
+    const srv = await startServer({ ...syncEnv(tidal), TIDAL_URL: gate.url });
+    try {
+      const c = await ownerOn(srv);
+      const deck = (await c('POST', '/api/decks', { name: 'Physics' })).json;
+      await waitFor(async () => (await liveSubjects(tidal)).length === 1);
+      const subjectId = (await liveSubjects(tidal))[0].id;
+      const backup = (await c('GET', '/api/account/export')).json;
+      gate.down = true;
+      assert.equal((await c('DELETE', `/api/decks/${deck.id}`)).status, 200);
+      assert.equal((await c('POST', '/api/account/restore', { password: c.creds.password, backup })).status, 200);
+      await settled(600);
+      gate.down = false;
+      await waitFor(() => gate.passed > 0, 4000, 'Tidal was never reached again');
+      await settled(1200);
+      assert.deepEqual((await liveSubjects(tidal)).map(s => s.id), [subjectId], 'the same subject, not a new one');
+      assert.equal((await tidal.state()).subjects.some(s => s.deletedAt), false, 'nothing was deleted in Tidal');
+      assert.deepEqual((await c('GET', '/api/decks')).json.map(d => d.id), [deck.id]);
+    } finally { await srv.stop(); await gate.close(); await tidal.stop(); }
+  });
+
+  test('an exam deleted earlier and then restored comes back in both apps, deck link included', async () => {
+    const { tidal, srv, stop } = await rig();
+    try {
+      const c = await ownerOn(srv);
+      const deck = (await c('POST', '/api/decks', { name: 'Biology' })).json;
+      const made = (await exam(c, { name: 'Final', subjectDeckId: deck.id })).json;
+      await c('PUT', `/api/decks/${deck.id}`, { name: 'Biology', description: '', examId: made.id });
+      await waitFor(() => tidalExam(tidal, made.id));
+      const backup = (await c('GET', '/api/account/export')).json;
+      await settled(20);
+      await c('DELETE', `/api/exams/${made.id}`);
+      await waitFor(async () => !(await tidalExam(tidal, made.id)), 5000, 'Tidal never dropped the exam');
+      assert.equal((await c('GET', '/api/decks')).json[0].examId, null);
+      const r = await c('POST', '/api/account/restore', { password: c.creds.password, backup });
+      assert.equal(r.status, 200, r.text);
+      await waitFor(() => tidalExam(tidal, made.id), 5000, 'Tidal did not take the exam back');
+      await settled(1500);
+      const local = (await c('GET', '/api/exams')).json;
+      assert.deepEqual(local.map(e => e.id), [made.id]);
+      assert.equal(local[0].updatedAt, (await tidalExam(tidal, made.id)).updatedAt);
+      assert.equal((await c('GET', '/api/decks')).json[0].examId, made.id);
     } finally { await stop(); }
   });
 });

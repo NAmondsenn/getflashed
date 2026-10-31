@@ -794,10 +794,12 @@ const EXAM_KINDS = ['exam', 'coursework'];
 
 // Validate that examId (if given) belongs to this user. Returns valid id or null.
 // Coursework has no exam day to study towards, so it can't be linked.
-function resolveExamId(userId, examId) {
+// `currentId` is the exam the deck already has: a sync may have made it coursework, and the deck
+// must still be editable, so keeping that same link is allowed.
+function resolveExamId(userId, examId, currentId = null) {
   if (typeof examId !== 'string' || examId === '') return null;
   const row = db.prepare('SELECT id, kind FROM exams WHERE id = ? AND user_id = ?').get(examId, userId);
-  if (row?.kind === 'coursework') fail(400, 'Coursework can’t be linked to a deck');
+  if (row?.kind === 'coursework' && row.id !== currentId) fail(400, 'Coursework can’t be linked to a deck');
   return row ? row.id : null;
 }
 
@@ -1068,10 +1070,8 @@ function restoreAccount(userId, data) {
     map.set(key, keepIds && table && !taken(table, key) ? key : uid());
     return map.get(key);
   };
-  const before = keepIds ? {
-    exams: db.prepare('SELECT id, COALESCE(updated_at, created_at) AS at FROM exams WHERE user_id = ?').all(userId),
-    decks: db.prepare('SELECT id FROM decks WHERE user_id = ?').all(userId).map(d => d.id),
-  } : null;
+  // The exams here just before the restore (synced account only).
+  const hadExams = keepIds ? new Set(db.prepare('SELECT id FROM exams WHERE user_id = ?').all(userId).map(e => e.id)) : null;
 
   const s = data.settings ?? {};
   const { minRetention, maxRetention } = Scheduler.CONFIG;
@@ -1117,7 +1117,10 @@ function restoreAccount(userId, data) {
       subjectDeckId: topLevel.has(deckIds.get(e.subjectDeckId)) ? deckIds.get(e.subjectDeckId) : null,
       createdAt,
       // From the backup, so the newest edit still wins against Tidal. An old backup has none: its createdAt stands in.
-      updatedAt: num(e.updatedAt ?? createdAt, `${what}’s edit time`, { min: 0 }) || Date.now(),
+      // An exam that wasn't here a moment ago may have been deleted since, and Tidal remembers that:
+      // stamping it now is what lets Tidal bring it back instead of deleting it again.
+      updatedAt: hadExams && !hadExams.has(examIds.get(e.id)) ? Date.now()
+        : num(e.updatedAt ?? createdAt, `${what}’s edit time`, { min: 0 }) || Date.now(),
     };
   });
   // A deck can't end up inside itself.
@@ -1216,18 +1219,14 @@ function restoreAccount(userId, data) {
     const addReview = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts, duration_ms)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     for (const r of reviews) addReview.run(r.cardId, userId, r.rating, r.kind, r.prevInterval, r.newInterval, r.ts, r.durationMs);
-    if (before) {
-      // Tidal hears only about exams that went; one that is back needs no deletion waiting to be sent.
-      const kept = new Set(exams.map(e => e.id));
-      db.prepare('DELETE FROM exam_tombstones WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))').run(userId, JSON.stringify([...kept]));
-      const now = Date.now();
-      tidalSync.examsDeleted(userId, before.exams.filter(e => !kept.has(e.id)).map(e => ({ id: e.id, at: Math.max(now, e.at) })));
+    // A restore never deletes anything elsewhere: what the backup lacks comes back from Tidal.
+    // A deletion waiting to be sent for something that is back would delete it again.
+    if (hadExams) {
+      db.prepare('DELETE FROM exam_tombstones WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))').run(userId, JSON.stringify(exams.map(e => e.id)));
     }
   })();
-  if (before) {
-    const keptDecks = new Set(decks.map(d => d.id));
-    tidalSync.deleted(before.decks.filter(id => !keptDecks.has(id)));   // not the ones that came back
-    tidalSync.changed();
+  if (hadExams) {
+    tidalSync.restored(decks.map(d => d.id));
     tidalSync.examsChanged();
   }
   return { exams: exams.length, decks: decks.length, cards: cards.length, reviews: reviews.length, images: media.length };
@@ -1322,12 +1321,12 @@ app.post('/api/decks/import', requireAuth, (req, res) => {
 app.put('/api/decks/:id', requireAuth, (req, res) => {
   const body = req.body ?? {};
   const userId = req.session.userId;
-  const current = db.prepare('SELECT name, color FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+  const current = db.prepare('SELECT name, color, exam_id FROM decks WHERE id = ? AND user_id = ?').get(req.params.id, userId);
   if (!current) fail(404, 'Deck not found');
   const name        = textField(body.name,        'Name',        { max: LIMITS.deckName });
   const description = textField(body.description, 'Description', { max: LIMITS.deckDesc, required: false });
   const color = deckColor(body.color);
-  const linkedExam = resolveExamId(userId, body.examId);
+  const linkedExam = resolveExamId(userId, body.examId, current.exam_id);
   const parentId = body.parentId === undefined ? undefined : resolveParentId(userId, body.parentId, req.params.id);
   const speechFront = body.speechFront === undefined ? undefined : speechLang(body.speechFront, 'The front’s read-aloud language');
   const speechBack  = body.speechBack === undefined ? undefined : speechLang(body.speechBack, 'The back’s read-aloud language');
