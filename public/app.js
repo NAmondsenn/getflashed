@@ -4056,10 +4056,23 @@ const tidalElapsed = () => {
   return t ? t.elapsedMs + (tidalRunning() ? Date.now() - tidal.syncedAt : 0) : 0;
 };
 
+// Answers can arrive out of order (a poll, then a Pause, then the poll's late answer). The latest
+// request that has been answered wins: an older one that lands after it, success or failure, is dropped.
+let tidalSent = 0, tidalAnswered = 0;
+const tidalTicket = () => ++tidalSent;
+const tidalIsLatest = n => n > tidalAnswered && (tidalAnswered = n, true);
+
 async function tidalLoad() {
   if (!state.user) return;
-  try { tidal.data = await api.get('/api/tidal'); tidal.syncedAt = Date.now(); tidal.reachable = true; }
-  catch (e) { tidal.reachable = false; if (e.status === 404 || e.status === 401) tidal.data = null; }
+  const n = tidalTicket();
+  try {
+    const data = await api.get('/api/tidal');
+    if (!tidalIsLatest(n)) return;
+    tidal.data = data; tidal.syncedAt = Date.now(); tidal.reachable = true;
+  } catch (e) {
+    if (!tidalIsLatest(n)) return;
+    tidal.reachable = false; if (e.status === 404 || e.status === 401) tidal.data = null;
+  }
   renderTidal();
   studyPromptCheck();
 }
@@ -4067,7 +4080,12 @@ async function tidalLoad() {
 // True when Tidal took it.
 async function tidalAct(action, extra = {}, { quiet = false } = {}) {
   tidal.busy = true; renderTidal();
-  try { tidal.data = await api.post('/api/tidal', { action, ...extra }); tidal.syncedAt = Date.now(); tidal.reachable = true; return true; }
+  const n = tidalTicket();
+  try {
+    const data = await api.post('/api/tidal', { action, ...extra });
+    if (tidalIsLatest(n)) { tidal.data = data; tidal.syncedAt = Date.now(); tidal.reachable = true; }
+    return true;
+  }
   catch (e) { if (!quiet && !e.stale) toast(e.message, { type: 'error' }); return false; }
   finally { tidal.busy = false; renderTidal(); }
 }
@@ -4178,9 +4196,9 @@ function tidalActivity() {
   const t = tidal.data?.timer;
   if (!t?.active || (t.paused && !t.idle) || Date.now() - tidalActivitySentAt < 30_000) return;
   tidalActivitySentAt = Date.now();
-  const wasIdle = t.idle;
+  const wasIdle = t.idle, n = tidalTicket();
   api.post('/api/tidal', { action: 'activity' })
-    .then(data => { tidal.data = data; tidal.syncedAt = Date.now(); if (wasIdle) renderTidal(); })
+    .then(data => { if (!tidalIsLatest(n)) return; tidal.data = data; tidal.syncedAt = Date.now(); if (wasIdle) renderTidal(); })
     .catch(() => {});
 }
 for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstart', 'scroll']) {
