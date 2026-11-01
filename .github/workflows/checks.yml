@@ -1,0 +1,41 @@
+# Runs on every push and pull request: the test suite on Node 22, the line package.json
+# draws (>=22.13). The tests that need the sibling Tidal checkout (../tidal, or TIDAL_SRC) or
+# the bench's copy of real data skip themselves when those aren't there, as they aren't on
+# a runner, so a green run covers everything else.
+#
+# npm audit also runs on every push, and once a week, since advisories turn up without the
+# code changing at all.
+name: Checks
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 7 * * 1"
+
+# It only reads the code, so its token can do no more than that.
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Tests
+        run: npm test
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the packages the server uses for known vulnerabilities
+        run: npm audit --omit=dev --audit-level=high
