@@ -35,6 +35,8 @@ if (has('users') && copy.prepare('PRAGMA table_info(users)').all().some(c => c.n
   copy.prepare('UPDATE users SET api_key_enc = NULL').run();
 }
 if (has('sessions')) copy.prepare('DELETE FROM sessions').run();
+// The current table (`sessions` above is the old version's): a backup shouldn't carry sign-ins.
+if (has('auth_sessions')) copy.prepare('DELETE FROM auth_sessions').run();
 copy.exec('VACUUM');   // so deleted values don't linger in free pages
 copy.close();
 console.log(`Backed up to ${file}`);
