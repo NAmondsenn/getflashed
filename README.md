@@ -4,7 +4,7 @@ A personal flashcard notebook: decks and sub-decks, basic, reverse and cloze car
 
 ## Run it
 
-Requires Node.js 20.12 or newer; 22.15 or newer (24 recommended) to import current Anki packages, which are compressed with zstd.
+Requires Node.js 22.13 or newer; 22.15 or newer (24 recommended) to import current Anki packages, which are compressed with zstd.
 
 ```bash
 npm install
@@ -14,9 +14,11 @@ npm start          # http://127.0.0.1:3000
 
 `npm test` runs the test suite: unit tests for the scheduler, optimiser, CSV reader and webhooks, plus integration tests that each start a real server on a throwaway database (the AI providers and reminder services are faked, so no keys or network are needed).
 
-### Coming from the old version
+Two groups of tests skip themselves when what they need isn't there. The 7 tests of syncing with the real Tidal need Tidal's source at `../tidal`, or wherever `TIDAL_SRC` points. One more test, which upgrades a copy of the real database, needs Tidal too and `../bench/data/getflashed/data.db`, the copy that `copy-live.sh` in the study-bench repo makes (real data, never committed). Everything else runs without them.
 
-`data/` already contains the database restored from the May 2026 backup. On first start the server:
+### Upgrading a database from before May 2026
+
+If you have a database written by the old version (before May 2026), put it at `data/data.db` before the first start. `data/` is git-ignored, so none comes with the code. On first start the server:
 
 - **removes the session secret and encryption key** that the old version stored inside the database, plus the old sessions;
 - **deletes the saved AI API key**, because it was readable by anyone with a copy of the database. Revoke it in the Anthropic console, create a new one, and add it in Settings;
@@ -119,78 +121,40 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI" and "Explain this answer". |
 | `ANTHROPIC_SUMMARY_MODEL` | `claude-sonnet-5-5` | Anthropic model for the AI summary of a note in Notes only (it reads pictures and handwriting). Must accept images and the `effort` setting. OpenAI accounts use `OPENAI_MODEL` for it. |
 | `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
+| `TIDAL_URL` | *(unset)* | Where Tidal answers, e.g. `http://127.0.0.1:8790`. Syncing with Tidal is off unless this and `TIDAL_SYNC_KEY` are set. See *Linking to Tidal and Notes*. |
+| `TIDAL_SYNC_KEY` | *(unset)* | The key Tidal was given. Notes sends it too, to ask for an AI summary. |
+| `TIDAL_SYNC_USER` | *(unset)* | The username to sync. The first account if not set. |
+| `TIDAL_SYNC_EVERY_MS` | `15000` | How often a sync round runs, in milliseconds. |
 
 Keep `.env` private. It's git-ignored, and it should not go in the same backup as `data/`.
 
-## Deploying to a home server
+## Linking to Tidal and Notes
 
-These steps assume a Linux machine with SSH; adjust the user and host names.
+Tidal (which times study) and Notes are separate apps. GetFlashed talks to Tidal only when `TIDAL_URL` and `TIDAL_SYNC_KEY` are set, using the key Tidal was given. Only one account syncs: `TIDAL_SYNC_USER`, or the first account if that isn't set. A sync round runs every 15 seconds (`TIDAL_SYNC_EVERY_MS`).
 
-1. **Copy the code, then the data and secrets separately.** Stop the server on the old machine first, so `data.db` is complete. From that machine (Git Bash on Windows):
+- **Subjects.** Top-level decks stay in step with Tidal's subjects, names and colours, and so with Notes. Decks inside them are topics that only GetFlashed knows. If a subject is deleted elsewhere, its deck goes only if it has no cards; otherwise it stays as an ordinary deck.
+- **Exams and coursework.** The Exams / Coursework page is kept in step with Tidal, which holds the master list. The newest edit wins in either app, and a deletion in either one sticks.
+- **Study timer.** Starting a study session starts Tidal on that deck's subject; the pill pauses, resumes and ends it, and a *Studying?* card offers to start it. These go through `/api/tidal`, which answers 404 when Tidal isn't set up for the account.
+- **AI summaries for Notes.** Notes asks `POST /internal/ai/summary` to summarise a note and its pictures, using the synced account's saved AI key and `ANTHROPIC_SUMMARY_MODEL`. It needs `TIDAL_SYNC_KEY` as a bearer token, and anything that came through the tunnel (it carries `CF-Connecting-IP`) is refused, so Notes has to call it on the same machine.
 
-   ```bash
-   cd ~/Downloads/getflashed
-   git archive --format=tar.gz -o ../getflashed.tar.gz HEAD     # tracked files only: no node_modules, data/ or .env
-   scp ../getflashed.tar.gz you@homelab:~
-   ssh you@homelab 'mkdir -p ~/getflashed && tar -xzf ~/getflashed.tar.gz -C ~/getflashed'
-   scp -r data .env you@homelab:~/getflashed/
-   ```
+## Deploying
 
-2. **Install and start it once** on the home server (Node 22.15+; 24 recommended):
+The live copy runs on CT 105 (on pve2) in `/opt/getflashed`, as the systemd service `getflashed` under its own `getflashed` user. The unit is `deploy/getflashed.service` in this repo, installed as `/etc/systemd/system/getflashed.service`. It runs `server.js` with the Node in `/opt/node24` and restarts it if it stops. Secrets and settings (`DATA_DIR`, `PORT`, `HOST`, `PUBLIC_URL` and so on) are in `/opt/getflashed/.env`, which isn't in the repo. The app listens on port 3005 and is reached through the `websites` Cloudflare Tunnel, which CT 105 shares between its sites.
 
-   ```bash
-   cd ~/getflashed
-   chmod 600 .env && chmod -R go-rwx data
-   npm ci
-   npm start        # upgrades data.db (keeping a copy in data/backups), then says it's running; Ctrl+C
-   ```
+### Updating
 
-3. **Keep it running with pm2**, including after a reboot:
+Use `deploy.sh` in the study-bench repo (`~/work/bench` on CT 109): `deploy.sh getflashed --dry-run` shows what would change and changes nothing, and `deploy.sh getflashed` does it. It refuses unless this checkout is clean, on `main` and level with `main` on GitHub. It backs up `/opt/getflashed`, copies the code across (never `.env` or `data/`), runs `npm ci --omit=dev` there if `package-lock.json` changed, and prints the restart and rollback commands. It never restarts anything, so restart the service yourself (`systemctl restart getflashed` on CT 105). Files in `public/` are served as soon as they are copied, before the restart. It doesn't copy the unit: after changing `deploy/getflashed.service`, install it by hand and run `systemctl daemon-reload`. The study-bench README has the details.
 
-   ```bash
-   sudo npm install -g pm2
-   pm2 start ecosystem.config.cjs
-   pm2 save
-   pm2 startup      # then run the command it prints
-   ```
+### Somewhere else
 
-   On Windows, instead of `pm2 startup`, create a Task Scheduler task that runs `pm2 resurrect` at logon.
-
-4. **Put it online with a named Cloudflare Tunnel and Cloudflare Access.** Quick tunnels (`--url`, random `trycloudflare.com` address) can't be protected by Access.
-
-   ```bash
-   cloudflared tunnel login
-   cloudflared tunnel create getflashed
-   cloudflared tunnel route dns getflashed cards.example.com
-   ```
-
-   In `~/.cloudflared/config.yml`:
-
-   ```yaml
-   tunnel: <the tunnel id it printed>
-   credentials-file: /home/you/.cloudflared/<the tunnel id>.json
-   ingress:
-     - hostname: cards.example.com
-       service: http://127.0.0.1:3000
-     - service: http_status:404
-   ```
-
-   Then `sudo cloudflared --config ~/.cloudflared/config.yml service install` to run it at boot. In the Cloudflare dashboard, go to Zero Trust → Access → Applications → Add → Self-hosted, for `cards.example.com`, with a policy that allows only your email. Visitors then have to pass Cloudflare's login before they can reach the app at all.
-
-5. **Tell the app its address:** add `PUBLIC_URL=https://cards.example.com` to `.env`, then `pm2 restart getflashed --update-env`.
-
-6. **Replace the AI key:** revoke the old Anthropic key in the Anthropic console, create a new one, and add it in Settings.
-
-7. **Set up reminders** in Settings → Reminders (see above), and press *Send a test*.
-
-The server trusts `X-Forwarded-*` and `CF-Connecting-IP` only from localhost, which is where cloudflared connects from. Cookies are marked `Secure` automatically when requests arrive over HTTPS.
+You need Node 22.13 or newer (24 recommended), the code in a folder the service user can read, `npm ci --omit=dev` run in it, a `.env` (`npm run setup` makes one with fresh secrets; add `PORT`, `DATA_DIR` and `PUBLIC_URL`), and a service that runs `node server.js` as that user, such as `deploy/getflashed.service` with its paths changed. Leave `HOST` at `127.0.0.1` and put a tunnel or reverse proxy in front of it. The server trusts `X-Forwarded-*` and `CF-Connecting-IP` only from localhost, which is where such a proxy connects from. Cookies are marked `Secure` automatically when requests arrive over HTTPS.
 
 ## Backups
 
 - **Automatic:** while the server runs, it writes one complete copy of the database per day to `data/backups/daily-YYYY-MM-DD.db` and keeps the last 14.
-- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up.
+- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up. It leaves out saved AI keys and sign-in sessions.
 - **Your account as one file:** Settings → *Download a full backup* (see *Importing and backing up*). It's independent of the server, so it can be restored into a fresh install.
-- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then. Backups contain your cards but no secrets.
+- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then, and keep it private. Backups hold your cards and each account's password hash, and the reminder address encrypted with `DATA_KEY`, which isn't in them. The daily copies are complete, so they also hold saved AI keys, encrypted the same way, and sign-in sessions.
 - **Restoring the database:** stop the server, replace `data/data.db` with a backup file (and delete `data.db-wal` and `data.db-shm` if present), then start it again.
 
 Don't copy `data/data.db` by itself while the server is running. Recent changes live in `data.db-wal` until they're merged, so a lone `data.db` can be missing them. The backup files above are always complete.

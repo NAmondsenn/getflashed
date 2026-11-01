@@ -10,7 +10,21 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
 const rnd = () => crypto.randomBytes(9).toString('base64url');
-const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'getflashed-test-'));
+
+// Every throwaway folder is removed when the test process ends, so a run leaves nothing in
+// the temp folder. A test file is one process, and its servers are stopped by then. A folder
+// that can't be removed (a file still open on Windows) is skipped rather than failing the run.
+const madeDirs = [];
+const tempDir = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'getflashed-test-'));
+  madeDirs.push(dir);
+  return dir;
+};
+process.on('exit', () => {
+  for (const dir of madeDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* left behind */ }
+  }
+});
 
 function freePort() {
   return new Promise(resolve => {

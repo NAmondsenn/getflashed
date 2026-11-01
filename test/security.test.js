@@ -2,11 +2,12 @@
 // Run with: npm test
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-const { ROOT, rnd, tempDir, freePort, startServer, client } = require('./helpers');
+const { ROOT, rnd, tempDir, freePort, startServer, client, signedIn } = require('./helpers');
 
 describe('hardened server', () => {
   let srv, A;
@@ -252,5 +253,32 @@ describe('startup', () => {
     assert.equal(check.prepare('SELECT COUNT(*) AS n FROM users WHERE api_key_enc IS NOT NULL').get().n, 0);
     check.close();
     assert.match(second.output(), /Removed legacy secrets/);
+  });
+});
+
+describe('npm run backup', () => {
+  test('leaves signed-in sessions out of the backup and the live database alone', async () => {
+    const srv = await startServer({ ALLOW_SIGNUP: 'true' });
+    await signedIn(srv.base);   // registering signs in, so there is an auth_sessions row
+    await srv.stop();
+
+    const count = (file, table) => {
+      const db = new Database(file, { readonly: true });
+      try { return db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n; } finally { db.close(); }
+    };
+    const live = path.join(srv.dataDir, 'data.db');
+    assert.ok(count(live, 'auth_sessions') >= 1);
+
+    const backupDir = tempDir();
+    const run = spawnSync(process.execPath, ['scripts/backup.js'], {
+      cwd: ROOT, encoding: 'utf8', env: { ...process.env, DATA_DIR: srv.dataDir, BACKUP_DIR: backupDir },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const [name] = fs.readdirSync(backupDir).filter(f => /^manual-.*\.db$/.test(f));
+    assert.ok(name, 'no backup was written');
+    const copy = path.join(backupDir, name);
+    assert.equal(count(copy, 'auth_sessions'), 0);
+    assert.equal(count(copy, 'users'), 1);                        // still a real copy of the data
+    assert.ok(count(live, 'auth_sessions') >= 1);                 // the server's own database is untouched
   });
 });
