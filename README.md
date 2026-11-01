@@ -152,9 +152,9 @@ You need Node 22.13 or newer (24 recommended), the code in a folder the service 
 ## Backups
 
 - **Automatic:** while the server runs, it writes one complete copy of the database per day to `data/backups/daily-YYYY-MM-DD.db` and keeps the last 14.
-- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up.
+- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up. It leaves out saved AI keys and sign-in sessions.
 - **Your account as one file:** Settings → *Download a full backup* (see *Importing and backing up*). It's independent of the server, so it can be restored into a fresh install.
-- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then. Backups contain your cards but no secrets.
+- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then, and keep it private. Backups hold your cards and each account's password hash, and the reminder address encrypted with `DATA_KEY`, which isn't in them. The daily copies are complete, so they also hold saved AI keys, encrypted the same way, and sign-in sessions.
 - **Restoring the database:** stop the server, replace `data/data.db` with a backup file (and delete `data.db-wal` and `data.db-shm` if present), then start it again.
 
 Don't copy `data/data.db` by itself while the server is running. Recent changes live in `data.db-wal` until they're merged, so a lone `data.db` can be missing them. The backup files above are always complete.
