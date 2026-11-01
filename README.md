@@ -14,9 +14,9 @@ npm start          # http://127.0.0.1:3000
 
 `npm test` runs the test suite: unit tests for the scheduler, optimiser, CSV reader and webhooks, plus integration tests that each start a real server on a throwaway database (the AI providers and reminder services are faked, so no keys or network are needed).
 
-### Coming from the old version
+### Upgrading a database from before May 2026
 
-`data/` already contains the database restored from the May 2026 backup. On first start the server:
+If you have a database written by the old version (before May 2026), put it at `data/data.db` before the first start. `data/` is git-ignored, so none comes with the code. On first start the server:
 
 - **removes the session secret and encryption key** that the old version stored inside the database, plus the old sessions;
 - **deletes the saved AI API key**, because it was readable by anyone with a copy of the database. Revoke it in the Anthropic console, create a new one, and add it in Settings;
