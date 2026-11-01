@@ -4,7 +4,7 @@ A personal flashcard notebook: decks and sub-decks, basic, reverse and cloze car
 
 ## Run it
 
-Requires Node.js 20.12 or newer; 22.15 or newer (24 recommended) to import current Anki packages, which are compressed with zstd.
+Requires Node.js 22.13 or newer; 22.15 or newer (24 recommended) to import current Anki packages, which are compressed with zstd.
 
 ```bash
 npm install
