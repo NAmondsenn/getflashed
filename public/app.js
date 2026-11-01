@@ -4062,13 +4062,20 @@ let tidalSent = 0, tidalAnswered = 0;
 const tidalTicket = () => ++tidalSent;
 const tidalIsLatest = n => n > tidalAnswered && (tidalAnswered = n, true);
 
+// What a poll does with an answer; the activity reply does the same.
+function tidalTake(data) {
+  tidal.data = data; tidal.syncedAt = Date.now(); tidal.reachable = true;
+  renderTidal();
+  studyPromptCheck();
+}
+
 async function tidalLoad() {
   if (!state.user) return;
   const n = tidalTicket();
   try {
     const data = await api.get('/api/tidal');
     if (!tidalIsLatest(n)) return;
-    tidal.data = data; tidal.syncedAt = Date.now(); tidal.reachable = true;
+    return tidalTake(data);
   } catch (e) {
     if (!tidalIsLatest(n)) return;
     tidal.reachable = false; if (e.status === 404 || e.status === 401) tidal.data = null;
@@ -4080,10 +4087,12 @@ async function tidalLoad() {
 // True when Tidal took it.
 async function tidalAct(action, extra = {}, { quiet = false } = {}) {
   tidal.busy = true; renderTidal();
-  const n = tidalTicket();
   try {
     const data = await api.post('/api/tidal', { action, ...extra });
-    if (tidalIsLatest(n)) { tidal.data = data; tidal.syncedAt = Date.now(); tidal.reachable = true; }
+    // Ticketed when the reply arrives, not when it was sent: a poll sent after the action can be answered
+    // before it with the state from before the action, and the reply is then the newest word on the timer.
+    tidalAnswered = tidalTicket();
+    tidal.data = data; tidal.syncedAt = Date.now(); tidal.reachable = true;
     return true;
   }
   catch (e) { if (!quiet && !e.stale) toast(e.message, { type: 'error' }); return false; }
@@ -4196,9 +4205,9 @@ function tidalActivity() {
   const t = tidal.data?.timer;
   if (!t?.active || (t.paused && !t.idle) || Date.now() - tidalActivitySentAt < 30_000) return;
   tidalActivitySentAt = Date.now();
-  const wasIdle = t.idle, n = tidalTicket();
+  const n = tidalTicket();
   api.post('/api/tidal', { action: 'activity' })
-    .then(data => { if (!tidalIsLatest(n)) return; tidal.data = data; tidal.syncedAt = Date.now(); if (wasIdle) renderTidal(); })
+    .then(data => { if (tidalIsLatest(n)) tidalTake(data); })
     .catch(() => {});
 }
 for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'touchstart', 'scroll']) {
