@@ -14,6 +14,8 @@ npm start          # http://127.0.0.1:3000
 
 `npm test` runs the test suite: unit tests for the scheduler, optimiser, CSV reader and webhooks, plus integration tests that each start a real server on a throwaway database (the AI providers and reminder services are faked, so no keys or network are needed).
 
+Two groups of tests skip themselves when what they need isn't there. The 7 tests of syncing with the real Tidal need Tidal's source at `../tidal`, or wherever `TIDAL_SRC` points. One more test, which upgrades a copy of the real database, needs Tidal too and `../bench/data/getflashed/data.db`, the copy that `copy-live.sh` in the study-bench repo makes (real data, never committed). Everything else runs without them.
+
 ### Upgrading a database from before May 2026
 
 If you have a database written by the old version (before May 2026), put it at `data/data.db` before the first start. `data/` is git-ignored, so none comes with the code. On first start the server:
