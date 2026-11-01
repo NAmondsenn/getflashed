@@ -122,68 +122,17 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 
 Keep `.env` private. It's git-ignored, and it should not go in the same backup as `data/`.
 
-## Deploying to a home server
+## Deploying
 
-These steps assume a Linux machine with SSH; adjust the user and host names.
+The live copy runs on CT 105 (on pve2) in `/opt/getflashed`, as the systemd service `getflashed` under its own `getflashed` user. The unit is `deploy/getflashed.service` in this repo, installed as `/etc/systemd/system/getflashed.service`. It runs `server.js` with the Node in `/opt/node24` and restarts it if it stops. Secrets and settings (`DATA_DIR`, `PORT`, `HOST`, `PUBLIC_URL` and so on) are in `/opt/getflashed/.env`, which isn't in the repo. The app listens on port 3005 and is reached through the `websites` Cloudflare Tunnel, which CT 105 shares between its sites.
 
-1. **Copy the code, then the data and secrets separately.** Stop the server on the old machine first, so `data.db` is complete. From that machine (Git Bash on Windows):
+### Updating
 
-   ```bash
-   cd ~/Downloads/getflashed
-   git archive --format=tar.gz -o ../getflashed.tar.gz HEAD     # tracked files only: no node_modules, data/ or .env
-   scp ../getflashed.tar.gz you@homelab:~
-   ssh you@homelab 'mkdir -p ~/getflashed && tar -xzf ~/getflashed.tar.gz -C ~/getflashed'
-   scp -r data .env you@homelab:~/getflashed/
-   ```
+Use `deploy.sh` in the study-bench repo (`~/work/bench` on CT 109): `deploy.sh getflashed --dry-run` shows what would change and changes nothing, and `deploy.sh getflashed` does it. It refuses unless this checkout is clean, on `main` and level with `main` on GitHub. It backs up `/opt/getflashed`, copies the code across (never `.env` or `data/`), runs `npm ci --omit=dev` there if `package-lock.json` changed, and prints the restart and rollback commands. It never restarts anything, so restart the service yourself (`systemctl restart getflashed` on CT 105). Files in `public/` are served as soon as they are copied, before the restart. It doesn't copy the unit: after changing `deploy/getflashed.service`, install it by hand and run `systemctl daemon-reload`. The study-bench README has the details.
 
-2. **Install and start it once** on the home server (Node 22.15+; 24 recommended):
+### Somewhere else
 
-   ```bash
-   cd ~/getflashed
-   chmod 600 .env && chmod -R go-rwx data
-   npm ci
-   npm start        # upgrades data.db (keeping a copy in data/backups), then says it's running; Ctrl+C
-   ```
-
-3. **Keep it running with pm2**, including after a reboot:
-
-   ```bash
-   sudo npm install -g pm2
-   pm2 start ecosystem.config.cjs
-   pm2 save
-   pm2 startup      # then run the command it prints
-   ```
-
-   On Windows, instead of `pm2 startup`, create a Task Scheduler task that runs `pm2 resurrect` at logon.
-
-4. **Put it online with a named Cloudflare Tunnel and Cloudflare Access.** Quick tunnels (`--url`, random `trycloudflare.com` address) can't be protected by Access.
-
-   ```bash
-   cloudflared tunnel login
-   cloudflared tunnel create getflashed
-   cloudflared tunnel route dns getflashed cards.example.com
-   ```
-
-   In `~/.cloudflared/config.yml`:
-
-   ```yaml
-   tunnel: <the tunnel id it printed>
-   credentials-file: /home/you/.cloudflared/<the tunnel id>.json
-   ingress:
-     - hostname: cards.example.com
-       service: http://127.0.0.1:3000
-     - service: http_status:404
-   ```
-
-   Then `sudo cloudflared --config ~/.cloudflared/config.yml service install` to run it at boot. In the Cloudflare dashboard, go to Zero Trust → Access → Applications → Add → Self-hosted, for `cards.example.com`, with a policy that allows only your email. Visitors then have to pass Cloudflare's login before they can reach the app at all.
-
-5. **Tell the app its address:** add `PUBLIC_URL=https://cards.example.com` to `.env`, then `pm2 restart getflashed --update-env`.
-
-6. **Replace the AI key:** revoke the old Anthropic key in the Anthropic console, create a new one, and add it in Settings.
-
-7. **Set up reminders** in Settings → Reminders (see above), and press *Send a test*.
-
-The server trusts `X-Forwarded-*` and `CF-Connecting-IP` only from localhost, which is where cloudflared connects from. Cookies are marked `Secure` automatically when requests arrive over HTTPS.
+You need Node 22.13 or newer (24 recommended), the code in a folder the service user can read, `npm ci --omit=dev` run in it, a `.env` (`npm run setup` makes one with fresh secrets; add `PORT`, `DATA_DIR` and `PUBLIC_URL`), and a service that runs `node server.js` as that user, such as `deploy/getflashed.service` with its paths changed. Leave `HOST` at `127.0.0.1` and put a tunnel or reverse proxy in front of it. The server trusts `X-Forwarded-*` and `CF-Connecting-IP` only from localhost, which is where such a proxy connects from. Cookies are marked `Secure` automatically when requests arrive over HTTPS.
 
 ## Backups
 
