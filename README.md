@@ -119,8 +119,21 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI" and "Explain this answer". |
 | `ANTHROPIC_SUMMARY_MODEL` | `claude-sonnet-5-5` | Anthropic model for the AI summary of a note in Notes only (it reads pictures and handwriting). Must accept images and the `effort` setting. OpenAI accounts use `OPENAI_MODEL` for it. |
 | `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
+| `TIDAL_URL` | *(unset)* | Where Tidal answers, e.g. `http://127.0.0.1:8790`. Syncing with Tidal is off unless this and `TIDAL_SYNC_KEY` are set. See *Linking to Tidal and Notes*. |
+| `TIDAL_SYNC_KEY` | *(unset)* | The key Tidal was given. Notes sends it too, to ask for an AI summary. |
+| `TIDAL_SYNC_USER` | *(unset)* | The username to sync. The first account if not set. |
+| `TIDAL_SYNC_EVERY_MS` | `15000` | How often a sync round runs, in milliseconds. |
 
 Keep `.env` private. It's git-ignored, and it should not go in the same backup as `data/`.
+
+## Linking to Tidal and Notes
+
+Tidal (which times study) and Notes are separate apps. GetFlashed talks to Tidal only when `TIDAL_URL` and `TIDAL_SYNC_KEY` are set, using the key Tidal was given. Only one account syncs: `TIDAL_SYNC_USER`, or the first account if that isn't set. A sync round runs every 15 seconds (`TIDAL_SYNC_EVERY_MS`).
+
+- **Subjects.** Top-level decks stay in step with Tidal's subjects, names and colours, and so with Notes. Decks inside them are topics that only GetFlashed knows. If a subject is deleted elsewhere, its deck goes only if it has no cards; otherwise it stays as an ordinary deck.
+- **Exams and coursework.** The Exams / Coursework page is kept in step with Tidal, which holds the master list. The newest edit wins in either app, and a deletion in either one sticks.
+- **Study timer.** Starting a study session starts Tidal on that deck's subject; the pill pauses, resumes and ends it, and a *Studying?* card offers to start it. These go through `/api/tidal`, which answers 404 when Tidal isn't set up for the account.
+- **AI summaries for Notes.** Notes asks `POST /internal/ai/summary` to summarise a note and its pictures, using the synced account's saved AI key and `ANTHROPIC_SUMMARY_MODEL`. It needs `TIDAL_SYNC_KEY` as a bearer token, and anything that came through the tunnel (it carries `CF-Connecting-IP`) is refused, so Notes has to call it on the same machine.
 
 ## Deploying
 
