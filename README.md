@@ -139,7 +139,7 @@ Tidal (which times study) and Notes are separate apps. GetFlashed talks to Tidal
 
 ## Deploying
 
-The live copy runs on CT 105 (on pve2) in `/opt/getflashed`, as the systemd service `getflashed` under its own `getflashed` user. The unit is `deploy/getflashed.service` in this repo, installed as `/etc/systemd/system/getflashed.service`. It runs `server.js` with the Node in `/opt/node24` and restarts it if it stops. Secrets and settings (`DATA_DIR`, `PORT`, `HOST`, `PUBLIC_URL` and so on) are in `/opt/getflashed/.env`, which isn't in the repo. The app listens on port 3005 and is reached through the `websites` Cloudflare Tunnel, which CT 105 shares between its sites.
+The live copy runs on CT 105 (on pve2) in `/opt/getflashed`, as the systemd service `getflashed` under its own `getflashed` user. The unit is `deploy/getflashed.service` in this repo, installed as `/etc/systemd/system/getflashed.service`. It runs `server.js` with the Node in `/opt/node24` and restarts it if it stops. It also passes `--expose-gc`, so memory is handed back straight after each AI summary for Notes: those requests can be about 10 MB each, and the container has 512 MB. Secrets and settings (`DATA_DIR`, `PORT`, `HOST`, `PUBLIC_URL` and so on) are in `/opt/getflashed/.env`, which isn't in the repo. The app listens on port 3005 and is reached through the `websites` Cloudflare Tunnel, which CT 105 shares between its sites.
 
 ### Updating
 
