@@ -149,17 +149,24 @@ describe('hardened server', () => {
   });
 
   test('password hashing does not stall other requests', async () => {
-    // Distinct visitor IPs (as cloudflared would report them) so the sign-in limiter stays out of the way.
-    const signIns = Array.from({ length: 8 }, (_, i) => fetch(srv.base + '/api/auth/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'cf-connecting-ip': `198.51.100.${i + 1}` },
-      body: JSON.stringify({ username: 'nobody_' + i, password: 'wrong-password' }),
-    }));
-    const t = performance.now();
-    await fetch(srv.base + '/api/auth/config');
-    const latency = performance.now() - t;
-    await Promise.all(signIns);
-    assert.ok(latency < 300, `trivial request took ${latency.toFixed(0)} ms while sign-ins were hashing`);
+    // One thread-pool slot makes this exact on any machine: the pause lets the sign-ins
+    // queue their hashes, so a request that needed a slot would wait behind nearly all of them.
+    const own = await startServer({ UV_THREADPOOL_SIZE: '1' });
+    try {
+      let finished = 0;
+      // Distinct visitor IPs (as cloudflared would report them) so the sign-in limiter stays out of the way.
+      const signIns = Array.from({ length: 8 }, (_, i) => fetch(own.base + '/api/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': `198.51.100.${i + 1}` },
+        body: JSON.stringify({ username: 'nobody_' + i, password: 'wrong-password' }),
+      }).then(r => { finished++; return r; }));
+      await new Promise(r => setTimeout(r, 30));
+      await fetch(own.base + '/api/auth/config');
+      assert.ok(finished < 4, `a trivial request waited for ${finished} of 8 sign-ins to finish hashing`);
+      await Promise.all(signIns);
+    } finally {
+      await own.stop();
+    }
   });
 
   test('logout ends the session', async () => {

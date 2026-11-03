@@ -493,7 +493,10 @@ app.use(helmet({
   strictTransportSecurity: { maxAge: 180 * 24 * 60 * 60, includeSubDomains: false },
 }));
 
-app.use(express.static(path.join(__dirname, 'public')));
+// API requests skip the static files: looking for one takes a thread-pool slot, and while
+// sign-ins are hashing passwords every slot can be busy, so API calls would wait behind them.
+const publicFiles = express.static(path.join(__dirname, 'public'));
+app.use((req, res, next) => (req.path.startsWith('/api/') ? next() : publicFiles(req, res, next)));
 // Browser libraries are served from node_modules (pinned by package-lock.json)
 // instead of a CDN, so a compromised CDN can't inject code into the app.
 const vendorDirs = {
