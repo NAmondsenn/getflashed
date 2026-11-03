@@ -22,10 +22,12 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          # No npm cache: each run installs fresh from the lock file.
+          package-manager-cache: false
       - run: npm ci
       - name: Tests
         run: npm test
@@ -33,9 +35,11 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          # No npm cache: each run installs fresh from the lock file.
+          package-manager-cache: false
       - name: Check the packages the server uses for known vulnerabilities
         run: npm audit --omit=dev --audit-level=high
