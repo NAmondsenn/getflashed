@@ -638,8 +638,12 @@ app.post('/internal/ai/summary', internalCaller, oneSummaryAtATime, express.json
 app.use('/api/decks/import',         express.json({ limit: '8mb' }));
 app.use('/api/decks/:id/generate',   express.json({ limit: '1mb' }));
 app.use('/api/decks/:id/cards/bulk', express.json({ limit: '2mb' }));
-// A full backup carries every image (as base64, a third larger), so it may be big.
-app.use('/api/account/restore',      express.json({ limit: `${Math.ceil(MEDIA_QUOTA_MB * 1.4) + 100}mb` }));
+// A full backup carries every image (as base64, a third larger), so it may be big: the account's picture quota plus
+// 100 MB for the rest, worked out from the signed-in account before the body is read (nobody signed in gets 100 kB).
+app.use('/api/account/restore', sessionMiddleware, (req, res, next) => {
+  const userId = req.session?.userId;
+  express.json({ limit: userId ? `${Math.ceil(imageQuotaMb(userId) * 1.4) + 100}mb` : '100kb' })(req, res, next);
+});
 app.use(express.json({ limit: '100kb' }));
 
 app.use(sessionMiddleware);
@@ -1252,7 +1256,10 @@ const isAdmin = userId => db.prepare('SELECT tidal_account_id FROM users WHERE i
 const imageQuotaMb = userId => isAdmin(userId) ? MEDIA_QUOTA_MB : MEDIA_QUOTA_USER_MB;
 // Bytes free on the disk holding data.db. Unknown (the call failed) counts as plenty, so a quirk can't stop every upload.
 function diskFreeBytes() {
-  try { const s = fs.statfsSync(DATA_DIR); return s.bavail * s.bsize; } catch { return Infinity; }
+  try { const s = fs.statfsSync(DATA_DIR); return s.bavail * s.bsize; } catch (e) {
+    if (!diskFreeBytes.warned) { diskFreeBytes.warned = true; console.error('Free disk space can’t be read, so it is treated as unlimited:', e.message); }
+    return Infinity;
+  }
 }
 // Whether new pictures are being refused for this account because the disk is nearly full (the admin is never refused).
 const diskTooFullFor = userId => !isAdmin(userId) && diskFreeBytes() < MIN_FREE_DISK_MB * 1024 * 1024;

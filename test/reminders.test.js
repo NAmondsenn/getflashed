@@ -47,6 +47,23 @@ describe('sending to webhooks', () => {
     assert.equal(hook.received.length, 0);
   });
 
+  test('a connection opened for an allowed private address is never reused for an account that isn’t allowed it', async () => {
+    // "ntfy.lan" is a name the private-address check can't see; it resolves to the hook on loopback.
+    const resolve = (host, options, cb) => host === 'ntfy.lan'
+      ? (options.all ? cb(null, [{ address: '127.0.0.1', family: 4 }]) : cb(null, '127.0.0.1', 4))
+      : cb(Object.assign(new Error('not found'), { code: 'ENOTFOUND' }));
+    const own = await startHookServer();   // its own, so the other tests' counts are not disturbed
+    try {
+      const url = `http://ntfy.lan:${new URL(own.url).port}/pooled`;
+      await webhooks.send(url, 'ntfy', msg, { allowPrivate: true, resolve });   // the admin's: leaves a connection that could be pooled
+      assert.equal(own.received.length, 1);
+      await assert.rejects(webhooks.send(url, 'ntfy', msg, { allowPrivate: false, resolve }), /private network/);
+      assert.equal(own.received.length, 1);
+      await assert.rejects(webhooks.send(url, 'ntfy', msg, { resolve }), /private network/);   // refused by default, too
+      assert.equal(own.received.length, 1);
+    } finally { await own.close(); }
+  });
+
   test('only http(s) URLs', () => {
     for (const bad of ['ftp://example.com/x', 'javascript:alert(1)', 'not a url', 'file:///etc/passwd']) {
       assert.throws(() => webhooks.parseWebhookUrl(bad), webhooks.WebhookError, bad);

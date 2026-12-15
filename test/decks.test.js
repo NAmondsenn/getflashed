@@ -3,6 +3,7 @@ const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const path = require('node:path');
+const http = require('node:http');
 const Database = require('better-sqlite3');
 const S = require('../public/scheduler.js');
 const { startServer, client, signedIn, startFakeTidal, tempDir } = require('./helpers');
@@ -256,6 +257,35 @@ describe('images', () => {
       // Without pictures to add, a user can still restore.
       delete backup.media;
       assert.equal((await user('POST', '/api/account/restore', { confirm: 'RESTORE', backup })).status, 200);
+    } finally { await own.stop(); }
+  });
+
+  test('the restore body limit follows the account: over it is a 413, refused before it is parsed', async () => {
+    // A user's limit is their picture quota plus 100 MB (here 100 MB); the admin's is MEDIA_QUOTA_MB plus 100 MB (380 MB).
+    const own = await startServer({ MEDIA_QUOTA_USER_MB: '0' });
+    try {
+      const user = await signedIn(own.base, visitor());
+      const admin = await signedIn(own.base, visitor(), own.tidal.admin);
+      const url = new URL(own.base);
+      const head = '{"confirm":"RESTORE","backup":"', tail = '"}';
+      const chunk = Buffer.alloc(1024 * 1024, 'a');
+      // Streams a JSON body of `mb` megabytes (valid JSON, so only its size can make it fail early).
+      const send = (c, mb) => new Promise((resolve, reject) => {
+        const total = Buffer.byteLength(head) + mb * chunk.length + Buffer.byteLength(tail);
+        const req = http.request({ host: url.hostname, port: url.port, method: 'POST', path: '/api/account/restore',
+          headers: { 'content-type': 'application/json', 'content-length': total, cookie: c.cookie(), origin: own.base, 'cf-connecting-ip': '198.51.100.251' } });
+        req.on('response', res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', reject);
+        let i = 0;
+        const pump = () => {
+          if (i === 0) { i++; if (!req.write(head)) return req.once('drain', pump); }
+          while (i <= mb) { i++; if (!req.write(chunk)) return req.once('drain', pump); }
+          req.end(tail);
+        };
+        pump();
+      });
+      assert.equal(await send(user, 101), 413);   // a 400 here would mean it was read and parsed
+      assert.equal(await send(admin, 101), 400);  // within the admin's limit: read, parsed, and refused as not a backup
     } finally { await own.stop(); }
   });
 
