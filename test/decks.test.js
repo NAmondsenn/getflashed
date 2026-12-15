@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 const S = require('../public/scheduler.js');
-const { startServer, client, signedIn } = require('./helpers');
+const { startServer, client, signedIn, startFakeTidal, tempDir } = require('./helpers');
 
 const TZ = 'Europe/London';
 let ipCounter = 0;
@@ -120,7 +120,7 @@ describe('sub-decks', () => {
 
 describe('images', () => {
   let srv;
-  before(async () => { srv = await startServer({ MEDIA_QUOTA_MB: '0.002' }); });   // about 2 kB each
+  before(async () => { srv = await startServer({ MEDIA_QUOTA_USER_MB: '0.002' }); });   // about 2 kB each for accounts that aren't the admin
   after(() => srv.stop());
   const account = async () => Object.assign(await signedIn(srv.base, visitor()), { base: srv.base });
 
@@ -164,6 +164,101 @@ describe('images', () => {
     assert.match(over.json.error, /already use/);
   });
 
+  test('the admin’s quota is MEDIA_QUOTA_MB', async () => {
+    const own = await startServer({ MEDIA_QUOTA_MB: '0.004', MEDIA_QUOTA_USER_MB: '0.002' });   // about 4 kB for the admin, 2 kB for the rest
+    try {
+      const three = Buffer.concat([PNG, Buffer.alloc(3000)]);
+      const user = Object.assign(await signedIn(own.base, visitor()), { base: own.base });
+      const admin = Object.assign(await signedIn(own.base, visitor(), own.tidal.admin), { base: own.base });
+      assert.equal((await upload(user, three)).status, 413);
+      assert.equal((await upload(admin, three)).status, 200);
+      assert.equal((await upload(admin, Buffer.concat([PNG, Buffer.alloc(2000)]))).status, 413);   // 3 kB and 2 kB together are over 4 kB
+    } finally { await own.stop(); }
+  });
+
+  test('default quotas are 25 MB and 200 MB', async () => {
+    const own = await startServer();
+    try {
+      const user = await signedIn(own.base, visitor());
+      const admin = await signedIn(own.base, visitor(), own.tidal.admin);
+      assert.equal((await user('GET', '/api/settings')).json.imageQuotaMb, 25);
+      assert.equal((await admin('GET', '/api/settings')).json.imageQuotaMb, 200);
+    } finally { await own.stop(); }
+  });
+
+  test('low disk stops new pictures for everyone but the admin', async () => {
+    const own = await startServer({ MIN_FREE_DISK_MB: '1000000000' });   // more than any disk has free
+    try {
+      const user = Object.assign(await signedIn(own.base, visitor()), { base: own.base });
+      const admin = Object.assign(await signedIn(own.base, visitor(), own.tidal.admin), { base: own.base });
+      const refused = await upload(user, png(1));
+      assert.equal(refused.status, 507);
+      assert.match(refused.json.error, /short of space/);
+      assert.equal((await upload(admin, png(1))).status, 200);
+      assert.equal((await upload(admin, png(2))).status, 200);
+      const db = new Database(path.join(own.dataDir, 'data.db'), { readonly: true });
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM media WHERE user_id != ?').get(db.prepare('SELECT id FROM users WHERE tidal_account_id = ?').get(own.tidal.admin.id).id).n, 0);
+      db.close();
+    } finally { await own.stop(); }
+  });
+
+  test('a picture the account already has still answers when the disk is low', async () => {
+    const tidal = await startFakeTidal();   // kept across the restart, so the same account signs in again
+    const dir = tempDir();
+    try {
+      const first = await startServer({}, dir, { tidal });
+      const account = tidal.addAccount();
+      let id;
+      try {
+        const c = Object.assign(await signedIn(first.base, visitor(), account), { base: first.base });
+        id = (await upload(c, png(7))).json.id;
+      } finally { await first.stop(); }
+      const low = await startServer({ MIN_FREE_DISK_MB: '1000000000' }, dir, { tidal });
+      try {
+        const c = Object.assign(await signedIn(low.base, visitor(), account), { base: low.base });
+        const same = await upload(c, png(7));
+        assert.equal(same.status, 200);
+        assert.equal(same.json.id, id);
+        assert.equal((await upload(c, png(8))).status, 507);
+      } finally { await low.stop(); }
+    } finally { await tidal.close(); }
+  });
+
+  test('a restore over the account’s quota is refused', async () => {
+    const own = await startServer({ MEDIA_QUOTA_USER_MB: '0.002' });
+    try {
+      const c = await signedIn(own.base, visitor());
+      await c('POST', '/api/decks', { name: 'Keep me' });
+      const backup = (await c('GET', '/api/account/export')).json;
+      backup.media = [{ id: 'aaaaaaaaaaaaaaaa', data: Buffer.concat([PNG, Buffer.alloc(3000)]).toString('base64'), createdAt: 1 }];
+      const r = await c('POST', '/api/account/restore', { confirm: 'RESTORE', backup });
+      assert.equal(r.status, 400);
+      assert.match(r.json.error, /2 kB|0\.002 MB/);
+      assert.equal((await c('GET', '/api/decks')).json.length, 1);
+      // Under the quota it goes through.
+      backup.media = [{ id: 'aaaaaaaaaaaaaaaa', data: png(1).toString('base64'), createdAt: 1 }];
+      assert.equal((await c('POST', '/api/account/restore', { confirm: 'RESTORE', backup })).status, 200);
+    } finally { await own.stop(); }
+  });
+
+  test('a restore that would add pictures on a nearly full disk is refused for an account that isn’t the admin', async () => {
+    const own = await startServer({ MIN_FREE_DISK_MB: '1000000000' });
+    try {
+      const user = await signedIn(own.base, visitor());
+      const admin = await signedIn(own.base, visitor(), own.tidal.admin);
+      for (const c of [user, admin]) await c('POST', '/api/decks', { name: 'Keep me' });
+      const backup = (await user('GET', '/api/account/export')).json;
+      backup.media = [{ id: 'aaaaaaaaaaaaaaaa', data: png(1).toString('base64'), createdAt: 1 }];
+      const refused = await user('POST', '/api/account/restore', { confirm: 'RESTORE', backup });
+      assert.equal(refused.status, 507);
+      assert.equal((await user('GET', '/api/decks')).json.length, 1);
+      assert.equal((await admin('POST', '/api/account/restore', { confirm: 'RESTORE', backup })).status, 200);
+      // Without pictures to add, a user can still restore.
+      delete backup.media;
+      assert.equal((await user('POST', '/api/account/restore', { confirm: 'RESTORE', backup })).status, 200);
+    } finally { await own.stop(); }
+  });
+
   test('images no card uses are deleted after a day', async () => {
     const dir = srv.dataDir;
     const c = await account();
@@ -177,7 +272,7 @@ describe('images', () => {
     db.close();
 
     await srv.stop();   // the clean-up runs when the server starts, and then daily
-    srv = await startServer({ MEDIA_QUOTA_MB: '0.002' }, dir);
+    srv = await startServer({ MEDIA_QUOTA_USER_MB: '0.002' }, dir);
     const check = new Database(path.join(dir, 'data.db'), { readonly: true });
     const left = check.prepare('SELECT id FROM media WHERE id IN (?, ?, ?)').all(used.id, unused.id, recent.id).map(r => r.id).sort();
     check.close();

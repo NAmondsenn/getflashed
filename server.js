@@ -5,7 +5,6 @@ const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const Database = require('better-sqlite3');
 const crypto = require('crypto');
 const fs = require('fs');
-const net = require('net');
 const path = require('path');
 const { Worker } = require('worker_threads');
 const Scheduler = require('./public/scheduler.js');
@@ -37,10 +36,17 @@ const ANTHROPIC_SUMMARY_MODEL = process.env.ANTHROPIC_SUMMARY_MODEL || 'claude-s
 const OPENAI_MODEL      = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
 const ANTHROPIC_API_URL = (process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
 const OPENAI_API_URL    = (process.env.OPENAI_API_URL    || 'https://api.openai.com').replace(/\/+$/, '');
-const MEDIA_QUOTA_MB    = Number.isFinite(parseFloat(process.env.MEDIA_QUOTA_MB)) ? parseFloat(process.env.MEDIA_QUOTA_MB) : 200;
+// Picture space: MEDIA_QUOTA_MB is the admin's, MEDIA_QUOTA_USER_MB every other account's. New pictures are refused for
+// everyone but the admin while the data disk has less than MIN_FREE_DISK_MB free (pictures live in data.db).
+const sizeSetting = (name, fallback) => Number.isFinite(parseFloat(process.env[name])) ? parseFloat(process.env[name]) : fallback;
+const MEDIA_QUOTA_MB      = sizeSetting('MEDIA_QUOTA_MB', 200);
+const MEDIA_QUOTA_USER_MB = sizeSetting('MEDIA_QUOTA_USER_MB', 25);
+const MIN_FREE_DISK_MB    = sizeSetting('MIN_FREE_DISK_MB', 1024);
 // The address the app is reached at (e.g. https://cards.example.com), for links in reminders and calendar files.
 const PUBLIC_URL        = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
-// Reminders may go to addresses on private networks (a homelab ntfy) only when this is set.
+// Reminders may go to addresses on private networks (a homelab ntfy) only when this is set, and then only for the admin:
+// the server makes those requests itself, so any other account could otherwise reach the LAN and the apps' own
+// 127.0.0.1 routes.
 const ALLOW_PRIVATE_WEBHOOKS = process.env.ALLOW_PRIVATE_WEBHOOKS === 'true';
 // Sign-in goes through Tidal (see the accounts design, 13.1). TIDAL_URL is for this server's own calls and
 // TIDAL_PUBLIC_URL where the browser is sent; the app key and the admin's account id come from Tidal.
@@ -1242,6 +1248,18 @@ function endSession(req, res) {
 // depends on what Tidal says right now.
 const isAdmin = userId => db.prepare('SELECT tidal_account_id FROM users WHERE id = ?').get(userId)?.tidal_account_id === TIDAL_ADMIN_ACCOUNT_ID;
 
+// What this account's pictures may take up, in MB.
+const imageQuotaMb = userId => isAdmin(userId) ? MEDIA_QUOTA_MB : MEDIA_QUOTA_USER_MB;
+// Bytes free on the disk holding data.db. Unknown (the call failed) counts as plenty, so a quirk can't stop every upload.
+function diskFreeBytes() {
+  try { const s = fs.statfsSync(DATA_DIR); return s.bavail * s.bsize; } catch { return Infinity; }
+}
+// Whether new pictures are being refused for this account because the disk is nearly full (the admin is never refused).
+const diskTooFullFor = userId => !isAdmin(userId) && diskFreeBytes() < MIN_FREE_DISK_MB * 1024 * 1024;
+const NO_SPACE = 'The server is short of space, so new pictures can’t be added right now.';
+// Whether reminders may go to private and loopback addresses for this account.
+const allowPrivateFor = userId => ALLOW_PRIVATE_WEBHOOKS && isAdmin(userId);
+
 // Ends every session the user has, and forgets their grant.
 function endAccountSessions(userId) {
   db.transaction(() => {
@@ -1503,7 +1521,10 @@ function restoreAccount(userId, data) {
     imageBytes += bytes.length;
     return [{ id, mime, bytes, sha256, createdAt: num(m.createdAt ?? Date.now(), `image ${i + 1}`, { min: 0 }) }];
   });
-  if (imageBytes > MEDIA_QUOTA_MB * 1024 * 1024) bad(`its images take more than the ${MEDIA_QUOTA_MB} MB each account may use`);
+  const quotaMb = imageQuotaMb(userId);
+  if (imageBytes > quotaMb * 1024 * 1024) bad(`its images take more than the ${quotaMb} MB this account may use`);
+  // The old pictures go with the restore, so only what it adds counts against a nearly full disk.
+  if (diskTooFullFor(userId) && imageBytes > db.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM media WHERE user_id = ?').get(userId).n) fail(507, NO_SPACE);
   const relink = s => s.replace(/\/media\/([0-9a-f]{16})/g, (whole, id) => mediaIds.has(id) ? `/media/${mediaIds.get(id)}` : whole);
 
   const STATES = ['new', 'learning', 'review', 'relearning'];
@@ -1849,7 +1870,9 @@ function storeImage(userId, buf) {
   const existing = db.prepare('SELECT id, mime, size FROM media WHERE user_id = ? AND sha256 = ?').get(userId, sha256);
   if (existing) return existing;
   const used = db.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM media WHERE user_id = ?').get(userId).n;
-  if (used + buf.length > MEDIA_QUOTA_MB * 1024 * 1024) fail(413, `Your images already use the ${MEDIA_QUOTA_MB} MB allowed. Remove some from cards; unused ones are deleted after a day.`);
+  const quotaMb = imageQuotaMb(userId);
+  if (used + buf.length > quotaMb * 1024 * 1024) fail(413, `Your images already use the ${quotaMb} MB allowed. Remove some from cards; unused ones are deleted after a day.`);
+  if (diskTooFullFor(userId)) fail(507, NO_SPACE);   // only a picture that would take new space gets here
   const id = uid();
   db.prepare('INSERT INTO media (id, user_id, mime, size, sha256, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(id, userId, mime, buf.length, sha256, buf, Date.now());
@@ -2476,6 +2499,7 @@ function settingsFor(userId) {
     optimizableReviews: db.prepare(`SELECT COUNT(*) AS n FROM reviews WHERE user_id = ? AND kind IN ('review', 'relearning')`).get(userId).n,
     minOptimizeReviews: MIN_OPTIMIZE_REVIEWS,
     reminders:        reminderSettings(userId),
+    imageQuotaMb:     imageQuotaMb(userId),
   };
 }
 
@@ -2644,7 +2668,7 @@ function reminderSettings(userId) {
     hasUrl: !!u?.reminder_url_enc, where,             // "ntfy.sh/…": enough to recognise it, not to use it
     service: u?.reminder_service || 'ntfy', time: u?.reminder_time || '', timeZone: u?.reminder_tz || null,
     examReminders: !!u?.reminder_exams, lastSent: u?.reminder_last_day || null, lastError: u?.reminder_error || null,
-    allowPrivate: ALLOW_PRIVATE_WEBHOOKS,
+    allowPrivate: allowPrivateFor(userId),
   };
 }
 
@@ -2653,7 +2677,13 @@ async function sendReminder(userId, content) {
   const u = db.prepare('SELECT reminder_url_enc, reminder_service FROM users WHERE id = ?').get(userId);
   if (!u?.reminder_url_enc) throw new webhooks.WebhookError('No reminder address saved');
   const url = decryptSecret(u.reminder_url_enc);
-  await webhooks.send(url, u.reminder_service, { ...content, link: content.link ?? (PUBLIC_URL || null) }, { allowPrivate: ALLOW_PRIVATE_WEBHOOKS });
+  try {
+    await webhooks.send(url, u.reminder_service, { ...content, link: content.link ?? (PUBLIC_URL || null) }, { allowPrivate: allowPrivateFor(userId) });
+  } catch (e) {
+    // The server setting named in the library's message is no use to an account that can never use it.
+    if (e.code === 'EPRIVATE' && !isAdmin(userId)) throw new webhooks.WebhookError('Reminders can’t go to addresses on a private network.');
+    throw e;
+  }
 }
 
 // Today's message: reviews due and new cards (from the same counts as the home page), and
@@ -2740,9 +2770,11 @@ app.put('/api/settings/reminders', requireAuth, (req, res) => {
       const raw = textField(url, 'The address', { max: 2000 });
       let parsed;
       try { parsed = webhooks.parseWebhookUrl(raw); } catch (e) { fail(400, e.message); }
-      const host = parsed.hostname.replace(/^\[|\]$/g, '');
-      if (!ALLOW_PRIVATE_WEBHOOKS && (host === 'localhost' || (net.isIP(host) && webhooks.isPrivateAddress(host)))) {
-        fail(400, 'That address is on a private network. Set ALLOW_PRIVATE_WEBHOOKS=true on the server to allow it.');
+      // The saved address is checked here for a message at once; sending checks again, on the connection itself (a name
+      // that resolves to a private address, or a redirect, is caught there), so this isn't what keeps the LAN safe.
+      if (!allowPrivateFor(userId) && webhooks.isPrivateHost(parsed.hostname)) {
+        fail(400, isAdmin(userId) ? 'That address is on a private network. Set ALLOW_PRIVATE_WEBHOOKS=true on the server to allow it.'
+          : 'Reminders can’t go to addresses on a private network.');
       }
       updates.reminder_url_enc = encryptSecret(parsed.href);
       updates.reminder_error = null;

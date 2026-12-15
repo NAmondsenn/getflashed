@@ -48,7 +48,7 @@ What you write is a *note*; the cards made from it are what you study, each with
 - **Tags** (space-separated) can be filtered in the card list and found by search.
 - In the card list, each note is one row with a status for each of its cards. Select notes to practise just those, move, **suspend** (left out of studying until unsuspended), **bury** (hidden until tomorrow), reset or delete them.
 - Bulk add treats any line containing a cloze as a cloze note; the other lines can be basic or basic + reverse.
-- **Pictures:** paste or drop an image into a card (or use *Image…* in the editor). PNG, JPEG, GIF and WebP up to 5 MB each, within a per-account quota (`MEDIA_QUOTA_MB`). They're stored in the database, so backups include them, and only you can see them. Images no card uses any more are deleted after a day.
+- **Pictures:** paste or drop an image into a card (or use *Image…* in the editor). PNG, JPEG, GIF and WebP up to 5 MB each, within a per-account quota (`MEDIA_QUOTA_USER_MB`, and `MEDIA_QUOTA_MB` for the admin). They're stored in the database, so backups include them, and only you can see them. Images no card uses any more are deleted after a day.
 - **Maths:** `$…$` and `\(…\)` inline, `$$…$$` and `\[…\]` on their own line.
 
 ## Decks inside decks
@@ -94,7 +94,7 @@ Menu → **Import…** (or Settings → *Import or restore…*) takes any of the
 
 Settings → *Reminders* sends a message every day at a time you choose (what's due, new cards, and exams in the next two weeks), and one the day before each exam. It works with:
 
-- **[ntfy](https://ntfy.sh)** (recommended): install the app, subscribe to a topic with a long, hard-to-guess name, and paste its address (e.g. `https://ntfy.sh/your-topic`). A self-hosted ntfy works too; if it's on your own network, set `ALLOW_PRIVATE_WEBHOOKS=true`.
+- **[ntfy](https://ntfy.sh)** (recommended): install the app, subscribe to a topic with a long, hard-to-guess name, and paste its address (e.g. `https://ntfy.sh/your-topic`). A self-hosted ntfy works too; if it's on your own network, set `ALLOW_PRIVATE_WEBHOOKS=true` (admin only).
 - **Discord** (a channel webhook URL) or **Slack** (an incoming webhook URL).
 
 *Send a test* checks it straight away. The address is stored encrypted with `DATA_KEY`. The server only sends to http(s) addresses, doesn't follow redirects, gives up after 10 seconds, and refuses addresses on private networks unless you allow them. Set `PUBLIC_URL` and messages link back to the app. Days are counted in the time zone of the browser you saved the setting from.
@@ -115,9 +115,11 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `ALLOW_SIGNUP` | *(unset)* | Unset: only the first account can be created. `true`: anyone can sign up. `false`: nobody can. |
 | `BACKUP_DIR` | `data/backups` | Where automatic and manual backups go. |
 | `BACKUP_KEEP` | `14` | Daily backups to keep. `0` turns automatic backups off. |
-| `MEDIA_QUOTA_MB` | `200` | Space each account's pictures may take up. |
+| `MEDIA_QUOTA_MB` | `200` | Space the admin's pictures may take up. |
+| `MEDIA_QUOTA_USER_MB` | `25` | Space each other account's pictures may take up. |
+| `MIN_FREE_DISK_MB` | `1024` | New pictures are refused for every account but the admin while the data disk has less than this free (pictures are kept in `data.db`). |
 | `PUBLIC_URL` | *(unset)* | The address you reach the app at, e.g. `https://cards.example.com`. Reminders and calendar files link to it. |
-| `ALLOW_PRIVATE_WEBHOOKS` | *(unset)* | `true` lets reminders go to addresses on private networks, such as an ntfy server on your homelab. |
+| `ALLOW_PRIVATE_WEBHOOKS` | *(unset)* | `true` lets the admin's reminders go to addresses on private networks, such as an ntfy server on your homelab. No other account can, whatever this is set to: the server makes those requests itself. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI" and "Explain this answer". |
 | `ANTHROPIC_SUMMARY_MODEL` | `claude-sonnet-5-5` | Anthropic model for the AI summary of a note in Notes only (it reads pictures and handwriting). Must accept images and the `effort` setting. OpenAI accounts use `OPENAI_MODEL` for it. |
 | `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |

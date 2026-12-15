@@ -24,6 +24,29 @@ describe('sending to webhooks', () => {
     for (const a of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(webhooks.isPrivateAddress(a), false, a);
   });
 
+  test('every spelling of a private address is recognised', () => {
+    const forms = [
+      'http://2130706433/', 'http://0177.0.0.1/', 'http://0x7f.1/', 'http://127.1/', 'http://0/',          // decimal, octal, hex, short IPv4
+      'http://[::1]/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:7f00:1]/', 'http://[::127.0.0.1]/',   // IPv6 forms of loopback
+      'http://[::ffff:0:7f00:1]/', 'http://[fc00::1]/', 'http://[fd12:3456::1]/', 'http://[fe80::1]/', 'http://[febf::1]/',
+      'http://[fec0::1]/', 'http://[2002:7f00:1::]/', 'http://[2002:a9fe:a9fe::]/', 'http://[64:ff9b::7f00:1]/', 'http://[64:ff9b:1::7f00:1]/',
+      'http://169.254.169.254/', 'http://[fd00:ec2::254]/', 'http://100.100.100.200/', 'http://[::ffff:a9fe:a9fe]/',
+      'http://localhost/', 'http://localhost./', 'http://LOCALHOST:8080/', 'http://a.localhost/', 'http://x.y.localhost./',
+    ];
+    for (const u of forms) assert.equal(webhooks.isPrivateHost(webhooks.parseWebhookUrl(u).hostname), true, u);
+    for (const u of ['https://ntfy.sh/x', 'http://8.8.8.8/', 'http://[2606:4700:4700::1111]/', 'http://[::ffff:8.8.8.8]/', 'http://localhostx.example/', 'http://mylocalhost.com/']) {
+      assert.equal(webhooks.isPrivateHost(webhooks.parseWebhookUrl(u).hostname), false, u);
+    }
+  });
+
+  test('sending refuses those forms before any connection, and DNS names that resolve there', async () => {
+    const port = new URL(hook.url).port;
+    for (const host of ['2130706433', '0177.0.0.1', '0x7f.1', '127.1', '[::ffff:127.0.0.1]', '[::ffff:7f00:1]', '[::127.0.0.1]', '[2002:7f00:1::]', '[::1]', 'localhost', 'localhost.', 'a.localhost']) {
+      await assert.rejects(webhooks.send(`http://${host}:${port}/topic`, 'ntfy', msg), /private network/, host);
+    }
+    assert.equal(hook.received.length, 0);
+  });
+
   test('only http(s) URLs', () => {
     for (const bad of ['ftp://example.com/x', 'javascript:alert(1)', 'not a url', 'file:///etc/passwd']) {
       assert.throws(() => webhooks.parseWebhookUrl(bad), webhooks.WebhookError, bad);
@@ -56,6 +79,12 @@ describe('sending to webhooks', () => {
     await assert.rejects(webhooks.send(`${hook.url}/slow`, 'ntfy', msg, { ...allow, timeoutMs: 200 }), /too long/);
     await assert.rejects(webhooks.send('http://127.0.0.1:9/closed', 'ntfy', msg, allow), /Couldn’t reach/);
   });
+
+  test('a redirect to a private address is not followed, even when private addresses are allowed', async () => {
+    const before = hook.received.length;
+    await assert.rejects(webhooks.send(`${hook.url}/redirect`, 'ntfy', msg, { allowPrivate: true }), /redirects/);
+    assert.equal(hook.received.length, before + 1);   // the redirecting request only; the new address was never asked
+  });
 });
 
 describe('reminders', () => {
@@ -80,11 +109,56 @@ describe('reminders', () => {
     } finally { await srv.stop(); }
   });
 
+  test('private addresses are the admin’s only, even when allowed', async () => {
+    const hook = await startHookServer();
+    const srv = await startServer({ ALLOW_PRIVATE_WEBHOOKS: 'true' });
+    try {
+      const user = await signedIn(srv.base, visitor());
+      const admin = await signedIn(srv.base, visitor(), srv.tidal.admin);
+      const refusal = 'Reminders can’t go to addresses on a private network.';
+      const hostile = [`${hook.url}/topic`, 'http://localhost/topic', 'http://localhost./topic', 'http://a.localhost/topic', 'http://2130706433:8080/topic',
+        'http://0177.0.0.1/topic', 'http://[::1]/topic', 'http://[::ffff:127.0.0.1]/topic', 'http://[fe80::1]/topic', 'http://[fc00::1]/topic',
+        'http://169.254.169.254/latest/meta-data', 'http://10.1.2.3/topic', 'http://192.168.1.5/topic'];
+      for (const url of hostile) {
+        const r = await user('PUT', '/api/settings/reminders', { url });
+        assert.equal(r.status, 400, url);
+        assert.equal(r.json.error, refusal, url);
+      }
+      assert.equal((await user('GET', '/api/settings')).json.reminders.hasUrl, false);
+
+      const saved = await admin('PUT', '/api/settings/reminders', { url: `${hook.url}/topic` });
+      assert.equal(saved.status, 200, saved.text);
+      assert.equal((await admin('POST', '/api/settings/reminders/test')).status, 200);
+      assert.equal(hook.received.length, 1);
+      assert.deepEqual([(await admin('GET', '/api/settings')).json.reminders.allowPrivate, (await user('GET', '/api/settings')).json.reminders.allowPrivate], [true, false]);
+
+      // An address saved before this rule (or by hand in the database) still can't be used by an account that isn't the admin.
+      const db = new Database(path.join(srv.dataDir, 'data.db'));
+      const row = db.prepare('SELECT reminder_url_enc, reminder_service FROM users WHERE tidal_account_id = ?').get(srv.tidal.admin.id);
+      db.prepare('UPDATE users SET reminder_url_enc = ?, reminder_service = ? WHERE tidal_account_id = ?').run(row.reminder_url_enc, row.reminder_service, user.account.id);
+      db.close();
+      assert.equal((await user('GET', '/api/settings')).json.reminders.hasUrl, true);
+      const sent = await user('POST', '/api/settings/reminders/test');
+      assert.equal(sent.status, 502);
+      assert.match(sent.json.error, /private network/);
+      assert.equal(hook.received.length, 1);
+    } finally { await srv.stop(); await hook.close(); }
+  });
+
+  test('without the setting nobody gets private addresses, the admin included', async () => {
+    const srv = await startServer();
+    try {
+      const admin = await signedIn(srv.base, visitor(), srv.tidal.admin);
+      assert.equal((await admin('PUT', '/api/settings/reminders', { url: 'http://127.0.0.1:8080/topic' })).status, 400);
+      assert.equal((await admin('GET', '/api/settings')).json.reminders.allowPrivate, false);
+    } finally { await srv.stop(); }
+  });
+
   test('the daily message and the day-before-exam reminder go out once each', async () => {
     const hook = await startHookServer();
     const srv = await startServer({ ALLOW_PRIVATE_WEBHOOKS: 'true', REMINDER_CHECK_MS: '100', PUBLIC_URL: 'https://cards.example/' });
     try {
-      const c = await signedIn(srv.base, visitor());
+      const c = await signedIn(srv.base, visitor(), srv.tidal.admin);
       const deck = (await c('POST', '/api/decks', { name: 'Bio' })).json;
       await c('POST', `/api/decks/${deck.id}/cards/bulk`, { cards: [1, 2, 3].map(i => ({ front: `q${i}`, back: `a${i}` })) });
       await c('POST', '/api/exams', { name: 'Final', examAt: Date.now() + S.DAY, location: 'Hall B' });

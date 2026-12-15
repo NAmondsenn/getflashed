@@ -152,7 +152,7 @@ describe('reminders for coursework', () => {
     const hook = await startHookServer();
     const srv = await startServer({ ALLOW_PRIVATE_WEBHOOKS: 'true', REMINDER_CHECK_MS: '100', PUBLIC_URL: 'https://cards.example/' });
     try {
-      const c = await signedIn(srv.base, visitor());
+      const c = await signedIn(srv.base, visitor(), srv.tidal.admin);   // private addresses are the admin's only
       await exam(c, { name: 'Essay', kind: 'coursework', examAt: Date.now() + DAY, location: 'ignored' });
       await exam(c, { name: 'Final', examAt: Date.now() + DAY, location: 'Hall B' });
       await c('PUT', '/api/settings/reminders', { url: `${hook.url}/hook`, service: 'ntfy', time: '00:00', examReminders: true });
