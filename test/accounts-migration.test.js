@@ -60,9 +60,9 @@ async function refused(...args) {
 describe('start-up settings', () => {
   for (const [name, value] of [
     ['TIDAL_URL', ''], ['TIDAL_PUBLIC_URL', 'nope'], ['TIDAL_APP_KEY', 'short'],
-    ['TIDAL_ADMIN_ACCOUNT_ID', 'nathaniel'], ['SUMMARY_KEY', 'short'],
+    ['TIDAL_ADMIN_ACCOUNT_ID', 'nathaniel'], ['TIDAL_ADMIN_ACCOUNT_ID', crypto.randomUUID().toUpperCase()], ['SUMMARY_KEY', 'short'],
   ]) {
-    test(`refuses to start with ${name} ${value ? 'wrong' : 'empty'}`, async () => {
+    test(`refuses to start with ${name} ${value ? `wrong (${value.length} characters)` : 'empty'}`, async () => {
       const err = await refused({ [name]: value });
       assert.match(err.message, new RegExp(name));
       assert.equal(err.exitCode, 1);
@@ -209,12 +209,13 @@ test('a new database starts empty at version 10', async () => {
 describe('migration 10 on a copy of the real database', () => {
   const REAL = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', '..', 'bench', 'data', 'getflashed', 'data.db');
   const present = fs.existsSync(REAL);
-  test('keeps every row and ties the one user to the admin', { skip: present ? false : 'no copy of the real database here' }, async () => {
+  test('keeps every row and ties the one user to the admin', { skip: present ? false : 'no copy of the real database here' }, async t => {
     const dir = tempDir();
     const src = new Database(REAL, { readonly: true });
     try { src.exec(`VACUUM INTO '${path.join(dir, 'data.db').replace(/'/g, "''")}'`); } finally { src.close(); }
     const start = withDb(dir, db => ({ version: db.pragma('user_version', { simple: true }), users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n }));
-    if (start.version !== 9 || start.users !== 1) return;   // only a one-user version 9 copy proves this path
+    // Only a one-user version 9 copy proves this path.
+    if (start.version !== 9 || start.users !== 1) return t.skip('the copy is not version 9 with one user');
     const before = fingerprints(dir);
     const counts = withDb(dir, db => Object.fromEntries(KEPT_TABLES.map(t => [t, db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n])));
     const oldCols = oldUserColumns(dir);

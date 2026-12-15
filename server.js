@@ -71,7 +71,9 @@ const settingProblems = [
   !TIDAL_URL && 'TIDAL_URL must be the address of Tidal, such as http://127.0.0.1:8790.',
   !TIDAL_PUBLIC_URL && 'TIDAL_PUBLIC_URL must be Tidal’s public address, such as https://tidal.example.com.',
   TIDAL_APP_KEY.length < 32 && 'TIDAL_APP_KEY must be the key Tidal gave this app (32 or more characters).',
-  !UUID_RE.test(TIDAL_ADMIN_ACCOUNT_ID) && 'TIDAL_ADMIN_ACCOUNT_ID must be the admin’s Tidal account id (a UUID).',
+  // Stored as given and matched exactly later, so a different case would make a second row for the admin.
+  (!UUID_RE.test(TIDAL_ADMIN_ACCOUNT_ID) || TIDAL_ADMIN_ACCOUNT_ID !== TIDAL_ADMIN_ACCOUNT_ID.toLowerCase())
+    && 'TIDAL_ADMIN_ACCOUNT_ID must be the admin’s Tidal account id (a UUID), exactly as Tidal shows it, in lowercase.',
   SUMMARY_KEY && SUMMARY_KEY.length < 32 && 'SUMMARY_KEY must be 32 or more characters, or left empty.',
 ].filter(Boolean);
 if (settingProblems.length) {
@@ -412,7 +414,7 @@ const MIGRATIONS = [
     if (!users.length) return;
     let admin = users[0];
     if (users.length > 1) {
-      // Which of several is his can't be guessed; TIDAL_SYNC_USER (read here and nowhere else) says.
+      // Which of several is his can't be guessed; TIDAL_SYNC_USER says (this is the only place this file reads it).
       const named = String(process.env.TIDAL_SYNC_USER || '').trim().toLowerCase();
       admin = users.find(u => u.username.toLowerCase() === named);
       if (!admin) {
