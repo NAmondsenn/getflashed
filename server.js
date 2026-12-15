@@ -1299,6 +1299,62 @@ app.delete('/api/account', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// ── Accounts Tidal deleted (section 6.4 of the accounts design) ───────────────
+// Tidal lists the accounts it deleted for 90 days. From the first check that sees one, its sessions end; 7 days after
+// Tidal deleted it, its data goes too (so an admin's mistake can still be put right from the daily copies in that week).
+// Only Tidal's explicit list ever deletes anything: a failed call, an odd reply or an id that is not a lowercase UUID
+// does nothing, and the admin's account is never deleted. Tidal lists an account for 90 days, so most checks meet one
+// whose data is already gone: that is silent.
+const DELETED_CHECK_EVERY_MS = Number(process.env.DELETED_CHECK_EVERY_MS) || 60 * MINUTE_MS;   // the tests shorten it
+const DELETED_KEEP_MS = 7 * DAY_MS;
+const LOWERCASE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Tidal's times are in milliseconds; anything smaller than this (seconds, say) is a reply we misread, never a reason to delete.
+const MIN_DELETED_AT = 1e12;
+
+async function checkDeletedAccounts(now = Date.now()) {
+  let list;
+  try {
+    list = await tidal.deletedAccounts();
+  } catch (err) {
+    console.log(`Tidal's list of deleted accounts could not be used (${err?.message ?? 'error'}); nothing was removed.`);
+    return;
+  }
+  for (const item of list) {
+    const { id, deletedAt } = item ?? {};
+    if (typeof id !== 'string' || !LOWERCASE_UUID.test(id)) continue;
+    if (!Number.isFinite(deletedAt) || deletedAt < MIN_DELETED_AT) continue;
+    try {
+      const row = db.prepare('SELECT id FROM users WHERE tidal_account_id = ?').get(id);
+      if (!row) continue;   // nothing of theirs is here
+      if (id === TIDAL_ADMIN_ACCOUNT_ID) {
+        console.log('Tidal lists the admin account as deleted; its GetFlashed data is kept.');
+        continue;
+      }
+      // Signed out from the first check that sees it, and before anything is removed.
+      endAccountSessions(row.id);
+      db.prepare('UPDATE users SET tidal_deleted_at = ? WHERE id = ? AND tidal_deleted_at IS NOT ?').run(deletedAt, row.id, deletedAt);
+      if (now - deletedAt < DELETED_KEEP_MS) continue;
+      // The cascade takes the decks, cards, answers, exams, pictures and sessions with the row.
+      db.prepare('DELETE FROM users WHERE id = ?').run(row.id);
+      optimizeJobs.delete(row.id);
+      console.log(`Deleted the GetFlashed data of an account Tidal deleted on ${new Date(deletedAt).toISOString()}.`);
+    } catch (err) {
+      // It stays on Tidal's list, so the next check tries again.
+      console.error(`The data of a deleted account could not be removed (${err?.code ?? err?.message}).`);
+    }
+  }
+}
+
+let checkingDeleted = false;
+const runDeletedCheck = async () => {
+  if (checkingDeleted) return;   // one at a time, even if Tidal is slow
+  checkingDeleted = true;
+  try { await checkDeletedAccounts(); } catch (err) { console.error(`The check for deleted accounts failed (${err?.message ?? err}).`); }
+  finally { checkingDeleted = false; }
+};
+// The first check comes 30 seconds after the start (sooner when the tests shorten the interval).
+setTimeout(() => { runDeletedCheck(); setInterval(runDeletedCheck, DELETED_CHECK_EVERY_MS).unref(); }, Math.min(30 * 1000, DELETED_CHECK_EVERY_MS)).unref();
+
 // ── Full backup of an account ─────────────────────────────────────────────────
 // Everything in an account as one JSON file: settings, exams, decks, cards with their
 // schedules, the answer history and the images (not the password or the AI key).
@@ -2823,15 +2879,20 @@ const sameSecret = (given, expected) => {
   return crypto.timingSafeEqual(digest(given), digest(expected));
 };
 
-// Only Notes, on this machine, may call this. The tunnel always adds CF-Connecting-IP, so
-// anything carrying it is refused before its body is read. The call is made for the synced owner.
+// The admin's GetFlashed user, found by the admin's Tidal account id (null until they have signed in here once).
+const adminUserId = () => db.prepare('SELECT id FROM users WHERE tidal_account_id = ?').get(TIDAL_ADMIN_ACCOUNT_ID)?.id ?? null;
+
+// Only Notes, on this machine, may call this. The tunnel always adds CF-Connecting-IP, so anything carrying it is
+// refused before its body is read. The call is made for the admin's account and no other: whatever the bearer, it
+// never spends another account's AI key.
 function internalCaller(req, res, next) {
   if (req.headers['cf-connecting-ip'] !== undefined) return res.status(403).json({ error: 'Not available here' });
-  const ownerId = tidalSync.enabled ? tidalSync.ownerId() : null;
-  if (ownerId == null) return res.status(404).json({ error: 'Not found' });
+  if (!SUMMARY_KEY) return res.status(404).json({ error: 'Not found' });
+  const adminId = adminUserId();
+  if (adminId == null) return res.status(404).json({ error: 'Not found' });
   const bearer = /^Bearer (.+)$/.exec(req.get('authorization') ?? '');
-  if (!bearer || !sameSecret(bearer[1], process.env.TIDAL_SYNC_KEY)) return res.status(401).json({ error: 'Not authorised' });
-  req.aiUserId = ownerId;
+  if (!bearer || !sameSecret(bearer[1], SUMMARY_KEY)) return res.status(401).json({ error: 'Not authorised' });
+  req.aiUserId = adminId;
   next();
 }
 
