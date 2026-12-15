@@ -51,6 +51,9 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
     deleted: [], // [{ id, deletedAt }]
     calls: [],
     down: false,
+    // What Tidal's public GET /api/auth-options says (no key needed), and the headers each such request carried.
+    google: false,
+    optionCalls: [],
     failFor: new Set(),
     answer: null,
     // The clock, so a test can run a code out without waiting a minute.
@@ -172,6 +175,13 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
 
   async function handle(req, res, raw) {
     const url = new URL(req.url ?? '/', 'http://tidal');
+    // Public: asked without a key, and answered like Tidal's authOptions() (GET only).
+    if (url.pathname === '/api/auth-options') {
+      fake.optionCalls.push({ method: req.method, headers: { ...req.headers } });
+      if (fake.down) return send(res, 503, { error: 'Tidal is down.' });
+      if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed.' });
+      return send(res, 200, { google: fake.google });
+    }
     if (!url.pathname.startsWith('/internal/')) return send(res, 404, NOT_FOUND);
     const route = url.pathname.slice(9);
     // The tunnel adds this header: these routes are for the servers on this network, whatever else the request carries.

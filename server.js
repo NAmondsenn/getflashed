@@ -786,8 +786,9 @@ async function liveUser(req, res) {
   return null;
 }
 
-// A waiting account's session works for these only: its status, signing out, the preview and the health check.
-const WAITING_MAY = new Set(['GET /me', 'HEAD /me', 'POST /logout', 'GET /preview', 'HEAD /preview', 'GET /health', 'HEAD /health']);
+// A waiting account's session works for these only: its status, signing out, what a visitor sees (the preview and the
+// sign-in options) and the health check.
+const WAITING_MAY = new Set(['GET /me', 'HEAD /me', 'POST /logout', 'GET /preview', 'HEAD /preview', 'GET /auth-options', 'HEAD /auth-options', 'GET /health', 'HEAD /health']);
 
 // Every /api request passes here after the sign-in's own checks. A session whose account is gone, ended or not approved
 // is ended; a waiting account reaches only WAITING_MAY; a due status check starts in the background (req.statusCheck, which
@@ -2198,10 +2199,9 @@ app.post('/api/reviews/:clientId/undo', requireAuth, (req, res) => {
 });
 
 // ── Stats ─────────────────────────────────────────────────────────────────────
-app.get('/api/stats', requireAuth, (req, res) => {
-  const userId = req.session.userId;
-  const now = Date.now();
-  const tz = req.tz;
+// The numbers behind the home page's stats strip, for one user at `now` in time zone `tz`. The preview for visitors
+// uses the same function, so the two can never disagree about what a streak or a due card is.
+function statsFor(userId, now, tz) {
   const dayStart = n => Scheduler.addStudyDays(now, n, tz);   // start of the study day n days from today
 
   const decks = deckSummaries(userId, now, tz);
@@ -2224,14 +2224,18 @@ app.get('/api/stats', requireAuth, (req, res) => {
   for (let k = reviewsToday ? 0 : -1; streak < 3650 && anyBetween.get(userId, dayStart(k), dayStart(k + 1)); k--) streak++;
 
   const totalReviews = db.prepare('SELECT COUNT(*) AS n FROM reviews WHERE user_id = ?').get(userId).n;
-  res.json({
+  return {
     totalCards:   sum('cardCount'),
     newCards:     sum('newTotal'),
     newToday:     sum('newCount'),
     learningNow:  sum('learningCount'),
     dueNow:       sum('dueCount'),
     reviewsToday, totalReviews, accuracy, streak, sparkline,
-  });
+  };
+}
+
+app.get('/api/stats', requireAuth, (req, res) => {
+  res.json(statsFor(req.session.userId, Date.now(), req.tz));
 });
 
 // Everything the stats page shows, in the learner's time zone.
@@ -3047,6 +3051,68 @@ Output JSON only, no prose before or after, exactly:
   const cards = extractCards(await askModel(req.session.userId, prompt, { json: true }));
   if (!cards.length) fail(502, 'Model returned no valid cards. Try different input.');
   res.json({ cards });
+});
+
+// ── What a visitor sees before signing in ────────────────────────────────────
+// The admin's study numbers, for anyone, signed in or not. Only numbers come out of here: each value is built from a count
+// or a date's position in a list, never from a row's text, so a deck, card, subject, exam or picture can't leak through.
+const PREVIEW_MS = 60 * 1000;
+let previewCache = null;   // { numbers, until }
+
+// { streak, totalCards, dueToday, reviewsToday, accuracy, reviewsPerDay } for the admin's account, in the admin's saved
+// reminder time zone or else the server's; zeros before the admin has signed in once. reviewsPerDay is 30 counts, oldest
+// first, today last. The numbers are the ones the admin's own home page shows (statsFor).
+function previewNumbers(now = Date.now()) {
+  const adminId = adminUserId();
+  const saved = adminId == null ? null : db.prepare('SELECT reminder_tz FROM users WHERE id = ?').get(adminId)?.reminder_tz;
+  const tz = saved && Scheduler.isValidTimeZone(saved) ? saved : SERVER_TZ;
+  const count = n => (Number.isFinite(n) ? n : 0);
+  if (adminId == null) {
+    return { streak: 0, totalCards: 0, dueToday: 0, reviewsToday: 0, accuracy: null, reviewsPerDay: new Array(30).fill(0) };
+  }
+  const stats = statsFor(adminId, now, tz);
+  const starts = Array.from({ length: 31 }, (_, i) => Scheduler.addStudyDays(now, i - 29, tz));
+  const perDay = db.prepare('SELECT COUNT(*) AS n FROM reviews WHERE user_id = ? AND ts >= ? AND ts < ?');
+  return {
+    streak: count(stats.streak),
+    totalCards: count(stats.totalCards),
+    dueToday: count(stats.dueNow),
+    reviewsToday: count(stats.reviewsToday),
+    accuracy: stats.accuracy === null ? null : count(stats.accuracy),
+    reviewsPerDay: starts.slice(0, 30).map((start, i) => count(perDay.get(adminId, start, starts[i + 1]).n)),
+  };
+}
+
+// Kept for a minute here as well as by the browser, so a crowd of visitors is one pass over the admin's reviews.
+app.get('/api/preview', (req, res) => {
+  const now = Date.now();
+  if (!previewCache || now >= previewCache.until) previewCache = { numbers: previewNumbers(now), until: now + PREVIEW_MS };
+  res.set('Cache-Control', 'public, max-age=60').json(previewCache.numbers);
+});
+
+// Whether Tidal offers Google, so the sign-in card shows the button only when it will work. Asked of Tidal's public route
+// at most every 5 minutes (a call under way is shared, so a crowd is one call); an answer that is only "can't reach Tidal"
+// or an odd reply means no, and is kept for 30 seconds, so Google comes back soon after Tidal does.
+const OPTIONS_MS = 5 * 60 * 1000;
+const OPTIONS_FAILED_MS = 30 * 1000;
+let optionsCache = null;   // { google: Promise<boolean>, until }
+function googleOffered() {
+  const now = Date.now();
+  if (optionsCache && now < optionsCache.until) return optionsCache.google;
+  // Until the call ends the entry never runs out, so a second visitor waits for the same answer.
+  const entry = { until: Infinity, google: null };
+  entry.google = (async () => {
+    let reply = null;
+    try { reply = await tidal.authOptions(); } catch { /* not reachable */ }
+    const known = reply?.status === 200 && typeof reply.body?.google === 'boolean';
+    entry.until = Date.now() + (known ? OPTIONS_MS : OPTIONS_FAILED_MS);
+    return known && reply.body.google;
+  })();
+  optionsCache = entry;
+  return entry.google;
+}
+app.get('/api/auth-options', async (req, res) => {
+  res.set('Cache-Control', 'no-store').json({ google: await googleOffered() });
 });
 
 // ── Errors ────────────────────────────────────────────────────────────────────
