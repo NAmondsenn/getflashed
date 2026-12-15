@@ -233,6 +233,37 @@ describe('fake Tidal', () => {
     assert.equal((await call(fake, 'POST', '/internal/exams/flashcards', { key: SYNC_KEY, body: {} })).status, 200);
   });
 
+  test('the old key takes only the methods the real routes take', async () => {
+    const t = async (method, route) => { const r = await call(fake, method, route, { key: SYNC_KEY, body: method === 'GET' ? undefined : {} }); return [r.status, r.body]; };
+    assert.deepEqual(await t('GET', '/internal/reconcile/flashcards'), [404, { error: 'Not found.' }]);
+    assert.deepEqual(await t('GET', '/internal/exams/flashcards'), [404, { error: 'Not found.' }]);
+    assert.deepEqual(await t('PUT', '/internal/timer?app=flashcards'), [404, { error: 'Not found.' }]);
+    assert.equal((await t('POST', '/internal/exams/flashcards'))[0], 200);
+    assert.equal((await t('GET', '/internal/timer?app=flashcards'))[0], 200);
+  });
+
+  test('a decline ends grants for good, approving again does not bring them back', async () => {
+    const acc = fake.addAccount();
+    const old = await signIn(fake, acc);
+    fake.setStatus(acc.id, 'declined');
+    fake.setStatus(acc.id, 'approved');
+    const r = await call(fake, 'GET', '/internal/account', { grant: old });
+    assert.deepEqual([r.status, r.body], [403, { error: 'grant_ended', reason: 'declined' }]);
+    const fresh = await signIn(fake, acc);
+    assert.equal((await call(fake, 'GET', '/internal/account', { grant: fresh })).status, 200);
+    // the same through endGrants
+    fake.endGrants(acc.id, 'declined');
+    fake.setStatus(acc.id, 'approved');
+    assert.equal((await call(fake, 'GET', '/internal/account', { grant: fresh })).body.reason, 'declined');
+  });
+
+  test('deleteAccount stamps the fake clock by default', async () => {
+    fake.now = () => 1_700_000_000_000;
+    const acc = fake.addAccount();
+    fake.deleteAccount(acc.id);
+    assert.deepEqual((await call(fake, 'GET', '/internal/deleted-accounts')).body, { accounts: [{ id: acc.id, deletedAt: 1_700_000_000_000 }] });
+  });
+
   test('the old contract can be switched off', async () => {
     const off = await startFakeTidal({ syncKey: null });
     pending.push(off);

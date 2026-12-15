@@ -78,6 +78,8 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
       const account = fake.accounts.get(accountId);
       if (!account) throw new Error('setStatus: no such account');
       account.status = status;
+      // As Tidal's changeStatus: a decline ends the grants for good, and approving again does not bring them back.
+      if (status === 'declined') endLive(accountId, 'declined');
     },
 
     /** Ends the account's live grants with `reason`; one that had already ended keeps its own reason. */
@@ -85,13 +87,13 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
       if (!REASONS.includes(reason)) throw new TypeError(`Expected a reason of ${REASONS.join(', ')}, but got ${String(reason)}.`);
       // A decline and a deletion do more than end grants, as they do in Tidal.
       if (reason === 'deleted') return fake.deleteAccount(accountId);
-      if (reason === 'declined') fake.setStatus(accountId, 'declined');
-      for (const row of grants.values()) if (row.accountId === accountId && row.revokedReason === null) row.revokedReason = reason;
+      if (reason === 'declined') return fake.setStatus(accountId, 'declined');
+      endLive(accountId, reason);
     },
 
     /** Deletes the account, ends its grants as `deleted` and lists it at /internal/deleted-accounts. Its grants keep answering. */
-    deleteAccount(accountId, deletedAt = Date.now()) {
-      for (const row of grants.values()) if (row.accountId === accountId && row.revokedReason === null) row.revokedReason = 'deleted';
+    deleteAccount(accountId, deletedAt = fake.now()) {
+      endLive(accountId, 'deleted');
       fake.accounts.delete(accountId);
       if (!fake.deleted.some((d) => d.id === accountId)) fake.deleted.push({ id: accountId, deletedAt });
     },
@@ -107,6 +109,10 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
       server.closeAllConnections();
       return new Promise((resolve) => (server.listening ? server.close(resolve) : resolve()));
     },
+  };
+
+  const endLive = (accountId, reason) => {
+    for (const row of grants.values()) if (row.accountId === accountId && row.revokedReason === null) row.revokedReason = reason;
   };
 
   const send = (res, status, body) => {
@@ -258,6 +264,9 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
 
   // The timer, reconcile and exams routes, on the study data of `accountId`.
   async function study(req, res, reply, route, url, raw, record, accountId, body) {
+    // As Tidal's accountRoutes: the timer takes GET and POST, the others POST; anything else is not a route.
+    const methods = route === '/timer' ? ['GET', 'POST'] : ['POST'];
+    if (!methods.includes(req.method)) return reply(404, NOT_FOUND);
     if (fake.failFor.has(accountId)) return reply(503, { error: 'Tidal failed for this account.' });
     if (forward && accountId === fake.admin.id && route !== '/account') {
       const answered = await forwardOn(res, req, req.url, raw);
