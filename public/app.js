@@ -11,9 +11,12 @@ let state = {
   focusCardId: null,        // card to scroll to after opening a deck (from search)
   modal: null,
   study: null,
-  authMode: 'login',
-  authError: null,
-  signupOpen: true,         // from /api/auth/config; the server enforces it either way
+  tidalUrl: null,           // where Tidal is, from /api/me: the "Manage your account" link
+  preview: null,            // /api/preview, for the signed-out page
+  previewFailed: false,
+  signinMessage: null,      // shown above the sign-in buttons
+  googleOffered: false,     // /api/auth-options: the Google button shows only when Tidal has it
+  waiting: null,            // the account that signed up and waits for approval, or null
   overlay: null,            // 'search' | 'shortcuts' | null
   menuOpen: false,
   showPastExams: false,
@@ -45,7 +48,11 @@ const api = {
     // Proxies (e.g. Cloudflare when the server is down) answer with HTML, not JSON.
     const data = await r.json().catch(() => null);
     if (epoch !== authEpoch) throw Object.assign(new Error('Account changed. Please try again.'), { stale: true });
-    if (!r.ok) throw Object.assign(new Error(data?.error || `Request failed (${r.status})`), { status: r.status });
+    if (!r.ok) {
+      // The session ended (signed out elsewhere, or Tidal ended it): back to the front page.
+      if (r.status === 401 && state.user) signedOut({ expired: true });
+      throw Object.assign(new Error(data?.error || `Request failed (${r.status})`), { status: r.status });
+    }
     if (data === null) throw new Error('Unexpected response from the server');
     return data;
   },
@@ -271,6 +278,27 @@ const reviewSync = {
     this.busy = true;
     const generation = this.generation;
     clearTimeout(this.timer);
+    // The queue belongs to the account that answered. Another account may have signed in on this device since (in
+    // another tab, say): its session would accept these answers, so ask who is signed in before sending anything.
+    try {
+      const verdict = AccountPage.queueVerdict(await api.get('/api/me'), this.userId);
+      if (generation !== this.generation) return;
+      if (verdict !== 'send') {
+        this.paused = true;
+        this.busy = false;
+        toast(verdict === 'other-account'
+          ? `Another account is signed in on this device. Your ${plural(this.queue.length, 'answer')} stay saved for you until you sign in again.`
+          : `You've been signed out. Sign in again to save ${plural(this.queue.length, 'answer')}.`,
+          { type: 'error', action: { label: 'Reload', run: () => location.reload() } });
+        return;
+      }
+    } catch (e) {
+      if (generation !== this.generation) return;
+      this.busy = false;
+      this.failures++;
+      this.timer = setTimeout(() => this.run(), Math.min(30000, 1000 * 2 ** this.failures));
+      return;
+    }
     while (this.queue.length && this.userId) {
       const { cardId, rating, practice, clientId, durationMs = null } = this.queue[0];
       try {
@@ -550,6 +578,7 @@ const I = {
   upload:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
   play:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
   shuffle:  `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`,
+  user:     `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
   logout:   `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
   search:   `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>`,
   rows:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9"  x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/></svg>`,
@@ -666,7 +695,7 @@ async function chooseImportFile(modal, file) {
       if (data?.format === 'getflashed-backup') {
         modal.backup = data;
         modal.step = 'restore';
-        modal.draft.password = '';
+        modal.draft.confirm = '';
       } else {
         state.modal = null;
         render();
@@ -751,7 +780,11 @@ function buildImportModal(modal, box, title, close) {
     el.addEventListener('change', () => { d[key] = el.checked ? 'yes' : 'no'; render(); });
     return h('label', { cls: 'check-row' }, el, h('span', {}, label));
   };
-  if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error));
+  if (modal.error) {
+    box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error,
+      // A restore needs a recent sign-in: the link goes through Tidal and back here.
+      ...(modal.error === AccountPage.RESTORE_SIGN_IN_AGAIN ? [' ', h('a', { href: '/auth/start?via=password' }, 'Sign in again')] : [])));
+  }
 
   if (modal.step === 'pick') {
     const input = h('input', { type: 'file', hidden: true, accept: IMPORT_ACCEPT });
@@ -841,9 +874,9 @@ function buildImportModal(modal, box, title, close) {
     box.appendChild(h('div', { cls: 'warning-box', role: 'note' },
       'This replaces everything in your account (decks, cards, history, exams, pictures and study settings) with the backup. ',
       'The server saves a copy of its database first.'));
-    const pw = bindDraft(modal, h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password' }), 'password');
-    pw.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); A.restoreBackup(modal); } });
-    box.appendChild(field('Your password', pw, 'To confirm it’s you.'));
+    const word = bindDraft(modal, h('input', { cls: 'form-input', type: 'text', autocomplete: 'off', placeholder: 'RESTORE' }), 'confirm');
+    word.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); A.restoreBackup(modal); } });
+    box.appendChild(field('Type RESTORE to confirm', word, 'You also need to have signed in through Tidal in the last 10 minutes.'));
     modal.submit = () => A.restoreBackup(modal);
     box.appendChild(h('div', { cls: 'form-actions' }, backBtn,
       h('button', { cls: 'btn btn-danger', disabled: modal.busy, onclick: modal.submit }, modal.busy ? 'Restoring…' : 'Replace everything')));
@@ -908,24 +941,9 @@ function parseBulk(text, sepKey) {
 
 // ── Actions ────────────────────────────────────────────────────────────────
 const A = {
-  async login(username, password) {
-    state.authError = null;
-    try {
-      state.user = await api.post('/api/auth/login', { username, password });
-      await loadHome();
-    } catch (e) { state.authError = e.message; render(); }
-  },
-  async register(username, password) {
-    state.authError = null;
-    try {
-      state.user = await api.post('/api/auth/register', { username, password });
-      state.decks = [];
-      state.stats = null;
-      await loadHome();
-    } catch (e) { state.authError = e.message; render(); }
-  },
+  // Ends this device's session. Signing in is Tidal's: the buttons on the front page are links to /auth/start.
   async logout() {
-    try { await api.post('/api/auth/logout'); } catch {}
+    try { await api.post('/api/logout'); } catch {}
     signedOut();
   },
   async openSettings() {
@@ -1016,28 +1034,27 @@ const A = {
       render();
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async changePassword(currentPassword, newPassword) {
-    await api.post('/api/account/password', { currentPassword, newPassword });
-  },
   async signOutOthers() {
     try {
       const r = await api.post('/api/account/sign-out-others');
       toast(r.signedOut ? `Signed out ${plural(r.signedOut, 'other session')}.` : 'No other devices were signed in.');
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  async deleteAccount() {
-    const password = await ui.confirm({
-      title: 'Delete your account?',
-      message: 'This permanently deletes every deck, card and exam, and your study history. Enter your password to confirm.',
-      confirmLabel: 'Delete everything', danger: true,
-      input: { type: 'password', placeholder: 'Password', autocomplete: 'current-password', label: 'Password' },
+  // Empties this app's side of the account. The Tidal account, and Notes, are not touched, and this device stays signed in.
+  async deleteMyData() {
+    const word = await ui.confirm({
+      title: 'Delete my GetFlashed data?',
+      message: 'This permanently deletes every deck, card and exam in GetFlashed, your pictures, your study history and your settings here. Your Tidal account stays, and you stay signed in. Type DELETE to confirm.',
+      confirmLabel: 'Delete my GetFlashed data', danger: true,
+      input: { type: 'text', placeholder: 'DELETE', autocomplete: 'off', label: 'Type DELETE to confirm' },
     });
-    if (!password) return;
+    if (!word) return;
+    if (word.trim() !== 'DELETE') { toast('Nothing was deleted. Type the word DELETE exactly to confirm.', { type: 'error' }); return; }
     try {
-      await api.del('/api/account', { password });
+      await api.del('/api/account', { confirm: 'DELETE' });
       state.modal = null;
-      signedOut();
-      toast('Your account has been deleted.');
+      toast('Your GetFlashed data has been deleted.');
+      await loadHome();
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async generateCards(deckId, mode, input, count) {
@@ -1265,9 +1282,9 @@ const A = {
     });
   },
   async restoreBackup(modal) {
-    if (!modal.draft.password) { document.querySelector('[data-key="modal-password"]')?.focus(); return; }
+    if (modal.draft.confirm !== 'RESTORE') { document.querySelector('[data-key="modal-confirm"]')?.focus(); return; }
     await runImport(modal, async () => {
-      const r = await api.post('/api/account/restore', { password: modal.draft.password, backup: modal.backup });
+      const r = await api.post('/api/account/restore', { confirm: 'RESTORE', backup: modal.backup });
       toast(`Restored ${plural(r.decks, 'deck')}, ${plural(r.cards, 'card')} and ${plural(r.reviews, 'answer')}.`, { type: 'success', duration: 8000 });
       return null;
     });
@@ -1610,18 +1627,21 @@ async function postCardsInBatches(deckId, cards, batchSize = 500) {
   return { created, notes };
 }
 
-function signedOut() {
+// Back to the front page: this device's session is over (signed out, or ended elsewhere). Answers still waiting stay
+// saved for their account.
+function signedOut({ expired = false } = {}) {
   authEpoch++;
   statsRequest++;
   clearTimeout(searchDebounce);
   for (const pending of pendingDeletes.values()) clearTimeout(pending.timer);
   pendingDeletes.clear();
   reviewSync.unload();
-  Object.assign(state, { user: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'auth',
-    authMode: 'login', overlay: null, settings: null, modal: null, menuOpen: false, statsDetail: null, statsError: null,
+  waiter?.stop();
+  Object.assign(state, { user: null, waiting: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'preview',
+    signinMessage: expired ? 'You’ve been signed out. Sign in again to carry on.' : null, overlay: null, settings: null, modal: null, menuOpen: false, statsDetail: null, statsError: null,
     cardView: null, focusCardId: null, searchQuery: '', searchResults: { decks: [], cards: [] }, searchLoading: false });
   history.replaceState(null, '', '#/');
-  api.get('/api/auth/config').then(c => { state.signupOpen = c.signupOpen; render(); }).catch(() => render());
+  showPreview();
 }
 
 // ── Study sessions ─────────────────────────────────────────────────────────
@@ -1877,7 +1897,7 @@ async function loadHome() {
     state.view = 'home';
     await route();
   } catch (e) {
-    if (e.status === 401) { state.user = null; state.view = 'auth'; render(); return; }
+    if (e.status === 401) { if (state.user) signedOut({ expired: true }); return; }
     state.view = 'error';
     state.loadError = e.message;
     render();
@@ -2020,35 +2040,119 @@ function viewError() {
     ));
 }
 
-function viewAuth() {
-  if (!state.signupOpen) state.authMode = 'login';
-  const isLogin = state.authMode === 'login';
-  const usernameIn = h('input', { cls: 'form-input', type: 'text', name: 'username', autocomplete: 'username', required: true, 'data-key': 'auth-user' });
-  const passwordIn = h('input', { cls: 'form-input', type: 'password', name: 'password', autocomplete: isLogin ? 'current-password' : 'new-password', required: true, 'data-key': 'auth-pass' });
+// ── The front page, for anyone who isn't signed in ─────────────────────────
+// The admin's live numbers (from /api/preview, numbers only) with the sign-in card where the deck list would be; for an
+// account that signed up and waits for approval, the waiting card takes the card's place.
+let waiter = null;
+const signedInAs = () => `Signed in as ${state.user?.displayName ?? state.user?.username ?? ''} (${state.user?.username ?? ''}) through Tidal`;
 
-  // A real <form>, so password managers recognise it and Enter submits.
-  const form = h('form', { cls: 'auth-box', 'aria-labelledby': 'auth-title', onsubmit: e => {
-    e.preventDefault();
-    const u = usernameIn.value.trim();
-    const p = passwordIn.value;
-    if (!u) { usernameIn.focus(); return; }
-    if (!p) { passwordIn.focus(); return; }
-    if (isLogin) A.login(u, p);
-    else         A.register(u, p);
-  } },
-    h('h1', { cls: 'auth-logo', id: 'auth-title' }, 'Get', h('span', {}, 'Flashed')),
-    h('div', { cls: 'auth-tagline' }, 'a study notebook'),
-    state.signupOpen ? h('div', { cls: 'auth-tabs', role: 'tablist' },
-      h('button', { type: 'button', role: 'tab', 'aria-selected': String(isLogin), cls: `auth-tab${isLogin  ? ' active' : ''}`, onclick: () => { state.authMode = 'login';    state.authError = null; render(); } }, 'Sign in'),
-      h('button', { type: 'button', role: 'tab', 'aria-selected': String(!isLogin), cls: `auth-tab${!isLogin ? ' active' : ''}`, onclick: () => { state.authMode = 'register'; state.authError = null; render(); } }, 'Create account'),
-    ) : null,
-    state.authError ? h('div', { cls: 'auth-error', role: 'alert' }, state.authError) : null,
-    field('Username', usernameIn, isLogin ? null : '3–32 letters, numbers, dots, dashes or underscores.'),
-    field('Password', passwordIn, isLogin ? null : 'At least 10 characters.'),
-    h('button', { type: 'submit', cls: 'btn btn-primary auth-submit' }, isLogin ? 'Sign in' : 'Create account'),
-  );
-  setTimeout(() => { if (!document.activeElement || document.activeElement === document.body) usernameIn.focus(); }, 40);
-  return h('main', { cls: 'auth-view' }, form);
+async function showPreview() {
+  state.view = 'preview';
+  render();
+  // Two small public questions; either failing only leaves its part out.
+  const [numbers, options] = await Promise.all([
+    api.get('/api/preview').catch(() => null),
+    api.get('/api/auth-options').catch(() => null),
+  ]);
+  if (state.view !== 'preview') return;
+  state.preview = numbers;
+  state.previewFailed = !numbers;
+  state.googleOffered = options?.google === true;
+  render();
+}
+
+function viewPreview() {
+  const waiting = state.waiting;
+  const sign = h('section', { cls: 'preview-card-slot' }, waiting ? waitingCard(waiting) : signInCard());
+  const tiles = AccountPage.previewTiles(state.preview);
+  const days = AccountPage.previewDays(state.preview);
+  const note = state.previewFailed
+    ? h('p', { cls: 'preview-note', role: 'status' }, 'The live numbers aren’t available right now.') : null;
+  return h('div', { cls: 'fade-in preview-page' },
+    h('header', { cls: 'header' },
+      h('span', { cls: 'logo' },
+        h('span', { cls: 'logo-mark', html: LOGO_MARK }),
+        h('span', { cls: 'logo-text' }, 'Get', h('span', {}, 'Flashed')))),
+    h('main', { cls: 'main preview-main', id: 'main' },
+      h('div', { cls: 'page-title preview-title' },
+        h('h1', {}, 'GetFlashed'),
+        h('p', { cls: 'preview-label' }, AccountPage.PREVIEW_LABEL)),
+      note,
+      h('section', { cls: 'stats-strip five', 'aria-label': 'Live preview: study numbers' },
+        ...tiles.map(t => h('div', { cls: 'stat-cell' },
+          h('div', { cls: 'stat-cell-label' }, t.label),
+          h('div', { cls: `stat-cell-value${t.tone ? ' ' + t.tone : ''}` }, t.value),
+          t.sub ? h('div', { cls: 'stat-cell-sub' }, t.sub) : null))),
+      sign,
+      days.length ? h('section', { cls: 'viz-card' },
+        h('h2', { cls: 'viz-title' }, 'Reviews per day'),
+        h('p', { cls: 'viz-sub' }, 'The last 30 days.'),
+        h('div', { cls: 'viz', 'data-chart': 'previewDays' }),
+        vizTable('Reviews per day for the last 30 days', ['Day', 'Reviews'], days.map(d => [d.label, d.reviews]).reverse())) : null,
+    ));
+}
+
+function signInCard() {
+  const failed = state.signinMessage;
+  return h('div', { cls: 'auth-box signin-card', role: 'region', 'aria-labelledby': 'signin-title' },
+    h('h2', { cls: 'signin-title', id: 'signin-title' }, 'Sign in'),
+    failed ? h('div', { cls: 'auth-error', role: 'alert' }, failed) : null,
+    ...AccountPage.signInChoices(state.googleOffered).map((s, i) => h('a',
+      { cls: `btn ${i === 0 ? 'btn-primary' : 'btn-ghost'} signin-button`, href: AccountPage.signInHref(s.via) }, s.label)),
+    h('p', { cls: 'signin-line' }, AccountPage.SIGN_IN_LINE));
+}
+
+function waitingCard(account) {
+  const declined = account.status === 'declined';
+  return h('div', { cls: 'auth-box signin-card waiting-card', role: 'region', 'aria-labelledby': 'waiting-title' },
+    h('h2', { cls: 'signin-title', id: 'waiting-title' }, declined ? 'Not approved' : 'Waiting for approval'),
+    // The live region: its words are read out when they change.
+    h('p', { cls: 'waiting-text', role: 'status', 'aria-live': 'polite' },
+      declined ? 'This account was not approved.' : AccountPage.waitingText(account.displayName || account.username)),
+    h('button', { cls: 'btn btn-ghost signin-button', onclick: () => A.logout() }, 'Sign out'));
+}
+
+// A reply from /api/me: what to show. An approved account opens the app; a waiting one gets the waiting card and is
+// checked every 30 seconds; anyone else gets the front page with the sign-in card.
+async function enter(me) {
+  state.tidalUrl = typeof me?.tidalUrl === 'string' ? me.tidalUrl : null;
+  const account = me?.account ?? null;
+  if (account?.status === 'approved') {
+    AccountPage.adoptLegacyAnswers(localStorage, account);
+    state.user = account;
+    await loadHome();
+    return;
+  }
+  state.user = null;
+  state.waiting = account && (account.status === 'pending' || account.status === 'declined') ? account : null;
+  // The query string says how the last sign-in went; it is read once and removed.
+  state.signinMessage = AccountPage.signinMessage(location.search);
+  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+  showPreview();
+  if (state.waiting?.status === 'pending') watchApproval(state.waiting);
+}
+
+// Reloads on any answer that is no longer "pending": approved (the app opens), declined or signed out.
+function watchApproval(account) {
+  waiter?.stop();
+  waiter = AccountPage.createWaiter({
+    accountId: account.id,
+    check: async signal => {
+      const r = await fetch('/api/me', { credentials: 'same-origin', cache: 'no-store', signal });
+      if (!r.ok) throw new Error(`Request failed (${r.status})`);
+      return r.json();
+    },
+    onChange: () => location.reload(),
+  });
+  waiter.start();
+}
+
+async function boot() {
+  try {
+    await enter(await api.get('/api/me'));
+  } catch (e) {
+    state.view = 'error'; state.loadError = e.message; render();
+  }
 }
 
 function buildHeader() {
@@ -2090,7 +2194,8 @@ function buildMenu() {
     h('button', { cls: 'btn btn-ghost btn-icon menu-button', 'aria-label': 'More options', 'aria-haspopup': 'menu',
       'aria-expanded': String(state.menuOpen), 'data-key': 'btn-menu', onclick: toggle }, h('span', { html: I.more })),
     state.menuOpen ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More options', onkeydown: menuKeys },
-      h('div', { cls: 'menu-user' }, `Signed in as ${state.user?.username ?? ''}`),
+      h('div', { cls: 'menu-user' }, signedInAs()),
+      state.tidalUrl ? h('a', { cls: 'menu-item', role: 'menuitem', tabindex: '-1', href: state.tidalUrl, target: '_blank', rel: 'noopener noreferrer' }, h('span', { html: I.user }), 'Manage your account in Tidal') : null,
       item(I.upload,   'Import…',            () => openImport()),
       item(I.settings, 'Settings',           () => A.openSettings()),
       item(I.keyboard, 'Keyboard shortcuts', () => { state.overlay = 'shortcuts'; render(); }),
@@ -2899,6 +3004,33 @@ function studyDaysBack(n) {
 }
 
 const charts = {
+  // Reviews per day over the last 30 days, on the front page (numbers from /api/preview).
+  previewDays(el, width) {
+    const data = AccountPage.previewDays(state.preview);
+    const left = 34, bottom = 22, top = 16, height = 170;
+    const plotW = Math.max(120, width - left - 4), plotH = height - top - bottom;
+    const ticks = niceTicks(Math.max(0, ...data.map(d => d.reviews)));
+    const max = ticks[ticks.length - 1];
+    const y = v => top + plotH - (v / max) * plotH;
+    const band = plotW / data.length;
+    const barW = Math.max(2, Math.min(24, band - 2));
+    const svg = svgEl('svg', { width, height, class: 'viz-svg', role: 'img', 'aria-label': 'Reviews on each of the last 30 days. The table below has the numbers.' });
+    for (const t of ticks) {
+      svg.appendChild(svgEl('line', { x1: left, x2: left + plotW, y1: y(t), y2: y(t), class: t ? 'viz-grid' : 'viz-baseline' }));
+      svg.appendChild(svgEl('text', { x: left - 6, y: y(t) + 4, class: 'viz-axis-label', 'text-anchor': 'end' }, compact(t)));
+    }
+    data.forEach((d, i) => {
+      const x = left + i * band + (band - barW) / 2;
+      if (d.reviews) svg.appendChild(roundedBar(x, y(d.reviews), barW, y(0) - y(d.reviews)));
+      if (i === 0 || i === data.length - 1) {
+        svg.appendChild(svgEl('text', { x: left + i * band + band / 2, y: height - 6, class: 'viz-axis-label', 'text-anchor': i ? 'end' : 'start' }, i ? 'Today' : '30 days ago'));
+      }
+      const hit = svgEl('rect', { x: left + i * band, y: top, width: band, height: plotH, class: 'viz-hit', tabindex: '0', 'aria-label': d.label + ': ' + plural(d.reviews, 'review') });
+      svg.appendChild(withTip(hit, () => [{ value: plural(d.reviews, 'review'), label: d.label }]));
+    });
+    el.replaceChildren(svg);
+  },
+
   // Answers per study day: weeks as columns, Monday to Sunday down each one.
   heatmap(el, width) {
     const st = state.statsDetail;
@@ -3014,7 +3146,7 @@ const charts = {
 
 // Draws every chart on the page at its box's current width.
 function drawCharts() {
-  if (state.view !== 'stats' || !state.statsDetail) return;
+  if (!(state.view === 'stats' && state.statsDetail) && !(state.view === 'preview' && state.preview)) return;
   vizTip.hide();
   document.querySelectorAll('[data-chart]').forEach(el => charts[el.dataset.chart]?.(el, el.clientWidth));
 }
@@ -3546,7 +3678,9 @@ function viewModal() {
     const helpText = {
       ntfy: ['Install the ', h('a', { href: 'https://ntfy.sh', target: '_blank', rel: 'noopener noreferrer' }, 'ntfy'),
         ' app, subscribe to a topic with a long, hard-to-guess name, and paste its address here.',
-        r.allowPrivate ? ' Your own ntfy server on this network works too.' : ' For your own ntfy server on your network, set ALLOW_PRIVATE_WEBHOOKS=true on the server.'],
+        r.allowPrivate ? ' Your own ntfy server on this network works too.'
+          : state.user?.role === 'admin' ? ' Your own ntfy server on this network needs the server’s setting for private reminder addresses (see the README).'
+          : ' Reminders can’t go to addresses on a private network.'],
       discord: 'In a Discord channel: Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL.',
       slack: 'Create a Slack app with an Incoming Webhook for a channel, and paste its URL.',
     };
@@ -3569,22 +3703,13 @@ function viewModal() {
       h('button', { cls: 'btn btn-primary', onclick: saveReminders }, 'Save reminders')));
 
     // Account
-    const currentIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Current password', placeholder: 'Current password' });
-    const newIn     = h('input', { cls: 'form-input', type: 'password', autocomplete: 'new-password', 'aria-label': 'New password', placeholder: 'New password (at least 10 characters)' });
-    const changePw = async () => {
-      if (!currentIn.value) { currentIn.focus(); return; }
-      if (!newIn.value)     { newIn.focus();     return; }
-      try {
-        await A.changePassword(currentIn.value, newIn.value);
-        currentIn.value = newIn.value = '';
-        toast('Password changed. Other devices have been signed out.', { type: 'success' });
-      } catch (e) { toast(e.message, { type: 'error' }); }
-    };
     box.appendChild(h('h3', { cls: 'settings-section-label' }, 'Account'));
     box.appendChild(h('div', { cls: 'form-group' },
-      h('div', { cls: 'form-label' }, `Signed in as ${state.user?.username ?? ''}`),
-      h('div', { cls: 'stacked-fields' }, currentIn, newIn),
-      h('div', { cls: 'settings-row-actions' }, h('button', { cls: 'btn btn-ghost', onclick: changePw }, 'Change password')),
+      h('div', { cls: 'form-label' }, signedInAs()),
+      h('p', { cls: 'form-hint', style: 'margin: 0 0 8px;' },
+        'Your name, password and sign-in options are kept in Tidal, which GetFlashed and Notes both use.'),
+      state.tidalUrl ? h('div', { cls: 'settings-row-actions' },
+        h('a', { cls: 'btn btn-ghost', href: state.tidalUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Manage your account in Tidal')) : null,
     ));
     box.appendChild(h('div', { cls: 'form-group' },
       h('div', { cls: 'form-label' }, 'Your data'),
@@ -3596,7 +3721,7 @@ function viewModal() {
     ));
     box.appendChild(h('div', { cls: 'settings-row-actions spread' },
       h('button', { cls: 'btn btn-ghost', onclick: () => A.signOutOthers() }, 'Sign out other devices'),
-      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteAccount() }, 'Delete account…'),
+      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteMyData() }, 'Delete my GetFlashed data…'),
     ));
     box.appendChild(h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close')));
 
@@ -4001,7 +4126,7 @@ function render() {
   const modalScroll = app.querySelector('.modal')?.scrollTop ?? null;
 
   app.innerHTML = '';
-  const views = { loading: viewLoading, error: viewError, auth: viewAuth, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
+  const views = { loading: viewLoading, error: viewError, preview: viewPreview, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
   app.appendChild((views[state.view] || viewHome)());
   const modal = viewModal();
   if (modal) app.appendChild(modal);
@@ -4023,7 +4148,7 @@ function render() {
   document.title = titles[state.view] ? `${titles[state.view]} · GetFlashed` : 'GetFlashed, a study notebook';
 
   // Live countdown ticker: only when something on screen needs it
-  if (state.view === 'stats') requestAnimationFrame(drawCharts);
+  if (state.view === 'stats' || state.view === 'preview') requestAnimationFrame(drawCharts);
   else vizTip.hide();
 
   if (document.querySelector('[data-countdown]')) startCountdownTicker();
@@ -4123,7 +4248,7 @@ function renderTidal() {
   const el = tidal.el;
   el.innerHTML = '';
   const data = tidal.data;
-  if (!data || state.view === 'auth') return;
+  if (!data || state.view === 'preview') return;
   const t = data.timer;
   const ctx = tidalContextDeck();
   const here = ctx ? data.subjects.find(s => s.itemId === ctx.root.id) : null;
@@ -4236,7 +4361,7 @@ const inManyDecksSession = () => state.view === 'study' && !!state.study && !sta
 // card for now, it is not a reason to stop offering.
 function studyPromptView(ignoreReach = false) {
   const data = tidal.data, p = data?.prompt;
-  if (!data || !(tidal.reachable || ignoreReach) || !p || !p.enabled || state.view === 'auth') return null;
+  if (!data || !(tidal.reachable || ignoreReach) || !p || !p.enabled || state.view === 'preview') return null;
   const now = Date.now();
   if (now < p.snoozedUntil || now < studyPrompt.hiddenUntil) return null;
   if (state.view === 'study' && state.study && (state.study.deckId || state.study.promptDone)) return null;
@@ -4442,15 +4567,4 @@ document.addEventListener('keydown', e => {
 
 // ── Boot ───────────────────────────────────────────────────────────────────
 render();
-(async () => {
-  try {
-    state.user = await api.get('/api/auth/me');
-  } catch (e) {
-    if (e.status !== 401) { state.view = 'error'; state.loadError = e.message; render(); return; }
-    state.view = 'auth';
-    try { state.signupOpen = (await api.get('/api/auth/config')).signupOpen; } catch {}
-    render();
-    return;
-  }
-  await loadHome();
-})();
+boot();
