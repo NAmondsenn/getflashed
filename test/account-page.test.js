@@ -48,7 +48,8 @@ describe('the preview’s numbers', () => {
     assert.deepEqual(tiles.map(t => t.label), ['Study streak', 'Total cards', 'Due today', 'Reviews today', '7-day accuracy']);
     assert.deepEqual(tiles.map(t => t.value), ['4', '1,234', '7', '0', '91%']);
     const none = AccountPage.previewTiles({ streak: 0, totalCards: 0, dueToday: 0, reviewsToday: 0, accuracy: null });
-    assert.equal(none[4].value, '·');
+    assert.equal(none[4].value, 'None yet', 'no answers in 7 days says so, with no stray dot');
+    assert.equal(AccountPage.previewTiles({ streak: 1, accuracy: undefined })[4].value, '·');
     assert.deepEqual(AccountPage.previewTiles(null).map(t => t.value), ['·', '·', '·', '·', '·']);
   });
 
@@ -58,6 +59,8 @@ describe('the preview’s numbers', () => {
     assert.deepEqual([days[29].label, days[28].label, days[27].label, days[0].label], ['Today', 'Yesterday', '2 days ago', '29 days ago']);
     assert.equal(days[29].reviews, 29);
     assert.deepEqual(AccountPage.previewDays({}), []);
+    // The chart's axis takes its words from these labels, so the oldest bar is never called "30 days ago".
+    assert.equal(/30 days ago/.test(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'public', 'app.js'), 'utf8')), false);
   });
 });
 
@@ -134,7 +137,7 @@ describe('which account may send saved answers', () => {
   const settle = async sync => { for (let i = 0; i < 200 && (sync.busy || i < 3); i++) await new Promise(resolve => setImmediate(resolve)); };
 
   // The page's own queue (reviewSync in app.js), run with stand-ins for the browser.
-  function queueUnderTest({ me, userId = SAM.id, queue = [answer('a'), answer('b')] }) {
+  function queueUnderTest({ me, userId = SAM.id, queue = [answer('a'), answer('b')], post = null }) {
     const start = appSource.indexOf('const reviewSync = {');
     const end = appSource.indexOf("window.addEventListener('online'", start);
     assert.ok(start > 0 && end > start, 'reviewSync is found in app.js');
@@ -150,7 +153,7 @@ describe('which account may send saved answers', () => {
           if (reply instanceof Error) throw reply;
           return reply;
         },
-        async post(url, body) { log.posts.push({ url, clientId: body.clientId }); return { ok: true }; },
+        async post(url, body) { log.posts.push({ url, clientId: body.clientId }); if (post) await post(url, body); return { ok: true }; },
       },
       toast: (message, options) => log.toasts.push({ message, options }),
       plural: (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`,
@@ -192,6 +195,42 @@ describe('which account may send saved answers', () => {
     assert.deepEqual(t.log.posts.map(p => p.clientId), ['a', 'b']);
     assert.equal(JSON.parse(t.storage.getItem(t.key)).length, 0);
     assert.ok(t.log.meCalls >= 1, 'the account was checked first');
+  });
+
+  test('a 404 while sending drops the answer only if the same account is still signed in', async () => {
+    const notFound = Object.assign(new Error('Card not found'), { status: 404 });
+    const missing = (url, body) => { if (body.clientId === 'a') throw notFound; };
+    // Another account signed in since the check before sending: the card is merely not its own. Everything is kept.
+    let calls = 0;
+    const swapped = queueUnderTest({ me: () => (++calls === 1 ? { account: SAM } : { account: ADMIN }), post: missing });
+    swapped.sync.load(SAM.id);
+    await settle(swapped.sync);
+    assert.deepEqual(swapped.log.posts.map(p => p.clientId), ['a'], 'only the first was tried');
+    assert.equal(swapped.sync.queue.length, 2, 'nothing was dropped');
+    assert.equal(JSON.parse(swapped.storage.getItem(swapped.key)).length, 2);
+    assert.ok(swapped.log.toasts.length >= 1);
+
+    // Signed out meanwhile: kept too.
+    calls = 0;
+    const out = queueUnderTest({ me: () => (++calls === 1 ? { account: SAM } : { account: null }), post: missing });
+    out.sync.load(SAM.id);
+    await settle(out.sync);
+    assert.equal(out.sync.queue.length, 2);
+
+    // /api/me not answering at that moment: kept, tried again later.
+    calls = 0;
+    const flaky = queueUnderTest({ me: () => { if (++calls === 1) return { account: SAM }; throw new Error('offline'); }, post: missing });
+    flaky.sync.load(SAM.id);
+    await settle(flaky.sync);
+    assert.equal(flaky.sync.queue.length, 2);
+    assert.ok(flaky.sync.failures > 0);
+
+    // The same account: the answer for the missing card is dropped as before and the rest go on.
+    const same = queueUnderTest({ me: { account: SAM }, post: missing });
+    same.sync.load(SAM.id);
+    await settle(same.sync);
+    assert.deepEqual(same.log.posts.map(p => p.clientId), ['a', 'b']);
+    assert.equal(same.sync.queue.length, 0);
   });
 
   test('/api/me not answering counts as offline: nothing is sent, the queue is kept', async () => {
@@ -290,6 +329,54 @@ describe('the waiting card’s checks', () => {
   });
 });
 
+describe('the page’s start-up', () => {
+  // enter() from app.js, with stand-ins for the browser.
+  function enterUnderTest(search, account) {
+    const start = appSource.indexOf('async function enter(me) {');
+    const end = appSource.indexOf('// Reloads on any answer', start);
+    assert.ok(start > 0 && end > start, 'enter is found in app.js');
+    const log = { replaced: [], toasts: [], shown: 0 };
+    const sandbox = {
+      AccountPage, state: {}, log,
+      localStorage: { length: 0, key: () => null, getItem: () => null, setItem() {}, removeItem() {} },
+      location: { search, pathname: '/', hash: '#/' },
+      history: { replaceState: (a, b, url) => log.replaced.push(url) },
+      loadHome: async () => {}, showPreview: () => { log.shown++; }, watchApproval() {},
+      toast: (message, options) => log.toasts.push({ message, options }),
+    };
+    vm.createContext(sandbox);
+    const enter = vm.runInContext(`${appSource.slice(start, end)}; enter`, sandbox);
+    return { enter: () => enter({ account, tidalUrl: 'https://tidal.example' }), log, sandbox };
+  }
+
+  test('?signin= is removed from the address bar for everyone, and a failure is told to a signed-in person too', async () => {
+    const signedIn = enterUnderTest('?signin=failed', SAM);
+    await signedIn.enter();
+    assert.deepEqual(signedIn.log.replaced, ['/#/'], 'the query string is gone');
+    assert.deepEqual(signedIn.log.toasts.map(t => t.message), ['Signing in didn’t finish. Try again.']);
+
+    const cancelled = enterUnderTest('?signin=cancelled', SAM);
+    await cancelled.enter();
+    assert.deepEqual(cancelled.log.replaced, ['/#/']);
+    assert.equal(cancelled.log.toasts.length, 0, 'a person who stopped is told nothing');
+
+    const visitor = enterUnderTest('?signin=failed', null);
+    await visitor.enter();
+    assert.deepEqual(visitor.log.replaced, ['/#/']);
+    assert.equal(visitor.sandbox.state.signinMessage, 'Signing in didn’t finish. Try again.');
+    assert.equal(visitor.log.toasts.length, 0, 'the sign-in card carries the message for a visitor');
+
+    const plain = enterUnderTest('', SAM);
+    await plain.enter();
+    assert.deepEqual(plain.log.replaced, []);
+  });
+
+  test('Try again starts over when nobody is signed in, and the empty display name shows the username', () => {
+    assert.ok(appSource.includes('onclick: () => (state.user ? loadHome() : boot())'));
+    assert.doesNotMatch(appSource, /displayName \?\?/);
+  });
+});
+
 describe('the page no longer handles passwords', () => {
   test('app.js has no password routes or fields, and has the Tidal ones', () => {
     for (const gone of ['/api/auth/', 'current-password', 'new-password', 'signupOpen', 'authMode', 'authError', 'viewAuth', 'changePassword', 'ALLOW_PRIVATE_WEBHOOKS']) {
@@ -309,9 +396,22 @@ describe('the page no longer handles passwords', () => {
     assert.doesNotMatch(html, /<script>/);
   });
 
+  test('.env.example lists exactly the settings the README’s table lists, each once', () => {
+    const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+    const table = readme.slice(readme.indexOf('| Variable |'), readme.indexOf('Keep `.env` private'));
+    const documented = [...table.matchAll(/^\| ((?:`[A-Z0-9_]+`(?: \/ )?)+) \|/gm)].flatMap(m => [...m[1].matchAll(/`([A-Z0-9_]+)`/g)].map(x => x[1]));
+    const example = fs.readFileSync(path.join(__dirname, '..', '.env.example'), 'utf8');
+    const listed = [...example.matchAll(/^#?\s*([A-Z][A-Z0-9_]+)=/gm)].map(m => m[1]);
+    assert.ok(documented.length > 15, 'the table was read');
+    assert.deepEqual([...listed].sort(), [...documented].sort());
+    assert.equal(new Set(listed).size, listed.length, 'no setting twice');
+  });
+
   test('the README no longer documents the old settings', () => {
     const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
-    for (const gone of ['TIDAL_SYNC_KEY', 'TIDAL_SYNC_USER', 'ALLOW_SIGNUP', 'reset-password']) assert.ok(!readme.includes(gone), `README still has ${gone}`);
+    // The switching-back bullet may name TIDAL_SYNC_USER: the old version reads it, and it must stay unset on the way back.
+    const settings = readme.split('\n').filter(l => !l.startsWith('- **Switching back')).join('\n');
+    for (const gone of ['TIDAL_SYNC_KEY', 'TIDAL_SYNC_USER', 'ALLOW_SIGNUP', 'reset-password']) assert.ok(!settings.includes(gone), `README still has ${gone}`);
     for (const kept of ['TIDAL_URL', 'TIDAL_PUBLIC_URL', 'TIDAL_APP_KEY', 'TIDAL_ADMIN_ACCOUNT_ID', 'SUMMARY_KEY', 'MEDIA_QUOTA_USER_MB', 'MIN_FREE_DISK_MB']) {
       assert.ok(readme.includes(kept), `README lost ${kept}`);
     }

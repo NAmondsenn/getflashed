@@ -265,6 +265,23 @@ describe('what ends an account', () => {
     assert.equal(r.lines.warn.filter(l => l.includes('Account 1')).length <= 1, true);
   });
 
+  test('a database error for one account does not stop the rest of the pass', async () => {
+    const r = rig();
+    addUser(r.db, 1); addUser(r.db, 2);
+    // The status query of the first round throws for account 1 only.
+    const prepare = r.db.prepare.bind(r.db);
+    r.db.prepare = sql => {
+      const st = prepare(sql);
+      if (!sql.includes('SELECT tidal_status, tidal_deleted_at FROM users')) return st;
+      return { get: id => { if (id === 1) throw new Error('database is locked'); return st.get(id); } };
+    };
+    r.sync.start();
+    for (const until = Date.now() + 3000; Date.now() < until && !r.calls.some(c => c.grant === 'grant2'); await new Promise(x => setTimeout(x, 20)));
+    assert.ok(r.calls.some(c => c.grant === 'grant2'), 'the second account was reached');
+    assert.equal(r.calls.some(c => c.grant === 'grant1'), false);
+    assert.equal(r.lines.warn.filter(l => l.includes('Account 1') && l.includes('database is locked')).length, 1, 'said once');
+  });
+
   test('rounds never run side by side', async () => {
     const r = rig({ script: async () => { await new Promise(x => setTimeout(x, 15)); return ok({}); } });
     addUser(r.db, 1); addUser(r.db, 2); addUser(r.db, 3);

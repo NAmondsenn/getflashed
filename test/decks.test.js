@@ -6,7 +6,7 @@ const path = require('node:path');
 const http = require('node:http');
 const Database = require('better-sqlite3');
 const S = require('../public/scheduler.js');
-const { startServer, client, signedIn, startFakeTidal, tempDir } = require('./helpers');
+const { startServer, client, signIn, signedIn, startFakeTidal, tempDir } = require('./helpers');
 
 const TZ = 'Europe/London';
 let ipCounter = 0;
@@ -286,6 +286,34 @@ describe('images', () => {
       });
       assert.equal(await send(user, 101), 413);   // a 400 here would mean it was read and parsed
       assert.equal(await send(admin, 101), 400);  // within the admin's limit: read, parsed, and refused as not a backup
+    } finally { await own.stop(); }
+  });
+
+  test('the large restore limit is only for an approved account that signed in in the last 10 minutes', async () => {
+    const own = await startServer({ MEDIA_QUOTA_USER_MB: '2' });
+    try {
+      const url = new URL(own.base);
+      const send = (c, bytes) => new Promise((resolve, reject) => {
+        const body = Buffer.from('{"confirm":"RESTORE","backup":"' + 'a'.repeat(bytes) + '"}');
+        const req = http.request({ host: url.hostname, port: url.port, method: 'POST', path: '/api/account/restore',
+          headers: { 'content-type': 'application/json', 'content-length': body.length, cookie: c.cookie(), origin: own.base, 'cf-connecting-ip': '198.51.100.250' } });
+        req.on('response', res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', reject);
+        req.end(body);
+      });
+      const w = client(own.base, visitor());
+      await signIn(w, own.base, own.tidal.addAccount({ status: 'pending' }));
+      assert.equal(await send(w, 200 * 1024), 413, 'a waiting account is held to 100 kB');
+
+      const old = await signedIn(own.base, visitor());
+      const sid = decodeURIComponent(old.cookies()['gf.sid']).slice(2).split('.')[0];
+      const db = new Database(path.join(own.dataDir, 'data.db'));
+      db.prepare("UPDATE auth_sessions SET data = json_set(data, '$.signedInAt', ?) WHERE sid = ?").run(Date.now() - 11 * 60 * 1000, sid);
+      db.close();
+      assert.equal(await send(old, 200 * 1024), 413, 'an old sign-in is held to 100 kB');
+
+      const fresh = await signedIn(own.base, visitor());
+      assert.equal(await send(fresh, 200 * 1024), 400, 'a fresh approved account is read (and refused as not a backup)');
     } finally { await own.stop(); }
   });
 

@@ -219,7 +219,9 @@ describe('syncing exams with a scripted Tidal', () => {
   };
   const callsFor = (account, route) => fake.calls.filter(c => c.accountId === account.id && c.route === route);
   const lastGrant = account => fake.grantsOf(account.id).at(-1);
-  const sentItem = (id) => fake.exams().at(-1)?.items.find(i => i.id === id);
+  // The newest copy of an item Tidal was sent, from whichever call carried it (the last call overall may be another account's).
+  const sentItem = (id) => fake.exams().map(b => b.items.find(i => i.id === id)).filter(Boolean).at(-1);
+  const hasSent = (account, id) => callsFor(account, 'exams').some(x => x.body.items.some(i => i.id === id));
   const once = reply => { let used = false; fake.reply = body => { if (used) return {}; used = true; return reply(body); }; };
 
   test('an exam is sent with the fields Tidal expects', async () => {
@@ -303,7 +305,7 @@ describe('syncing exams with a scripted Tidal', () => {
       const mine = (await exam(c, { name: 'Mine' })).json;
       const other = await signedIn(srv.base, visitor());
       const theirs = (await exam(other, { name: 'Theirs' })).json;
-      await waitFor(() => sentItem(mine.id) && callsFor(other.account, 'exams').some(x => x.body.items.some(i => i.id === theirs.id)));
+      await waitFor(() => hasSent(c.account, mine.id) && hasSent(other.account, theirs.id));
       fake.down = true;
       await other('DELETE', `/api/exams/${theirs.id}`);
       const ownerOf = id => query(srv, 'SELECT u.tidal_account_id AS a FROM exam_tombstones t JOIN users u ON u.id = t.user_id WHERE t.id = ?', id)[0]?.a;
@@ -315,6 +317,40 @@ describe('syncing exams with a scripted Tidal', () => {
       assert.equal(callsFor(c.account, 'exams').some(x => JSON.stringify(x.body).includes(theirs.id)), false);
       assert.equal(callsFor(other.account, 'exams').some(x => JSON.stringify(x.body).includes(mine.id)), false);
       assert.equal(callsFor(c.account, 'exams').some(x => x.body.deleted.length), false);
+    } finally { await srv.stop(); }
+  });
+
+  test('an exam id another account has deleted is never taken over: not by a restore, not by a deletion', async () => {
+    const a = await fresh();
+    try {
+      const gone = (await exam(a, { name: 'Gone' })).json;
+      const b = await signedIn(srv.base, visitor());   // before Tidal goes down: signing in needs it
+      await waitFor(() => hasSent(a.account, gone.id));
+      fake.down = true;
+      await a('DELETE', `/api/exams/${gone.id}`);
+      const ownerOf = id => query(srv, 'SELECT u.tidal_account_id AS a FROM exam_tombstones t JOIN users u ON u.id = t.user_id WHERE t.id = ?', id)[0]?.a;
+      assert.equal(ownerOf(gone.id), a.account.id, 'the tombstone is the first account’s');
+
+      // Another account restores a backup that holds that id: it gets an id of its own.
+      const backup = { format: 'getflashed-backup', version: 1, exams: [{ id: gone.id, name: 'Same id', examAt: later(), createdAt: 1 }] };
+      const restored = await b('POST', '/api/account/restore', { confirm: 'RESTORE', backup });
+      assert.equal(restored.status, 200, restored.text);
+      const bUser = query(srv, 'SELECT id FROM users WHERE tidal_account_id = ?', b.account.id)[0].id;
+      const mine = query(srv, 'SELECT id FROM exams WHERE user_id = ?', bUser);
+      assert.equal(mine.length, 1);
+      assert.notEqual(mine[0].id, gone.id, 'the id was not kept');
+      assert.equal(ownerOf(gone.id), a.account.id, 'the restore left the tombstone alone');
+
+      // Even a row that got the id some other way (by hand here) cannot take the tombstone by being deleted.
+      exec(srv, `INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at, kind, updated_at)
+        VALUES (?, ?, 'Planted', '', '', ?, NULL, 1, 'exam', 1)`, gone.id, bUser, later());
+      assert.equal((await b('DELETE', `/api/exams/${gone.id}`)).status, 200);
+      assert.equal(ownerOf(gone.id), a.account.id, 'a deletion by another account left the tombstone alone');
+      assert.equal(query(srv, 'SELECT COUNT(*) AS n FROM exam_tombstones WHERE id = ?', gone.id)[0].n, 1);
+
+      // The first account's deletion still goes to Tidal.
+      fake.down = false;
+      await waitFor(() => callsFor(a.account, 'exams').some(x => x.body.deleted.some(d => d.id === gone.id)), 5000, 'the deletion never went to Tidal');
     } finally { await srv.stop(); }
   });
 

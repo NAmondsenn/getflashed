@@ -334,6 +334,14 @@ describe('sign-in through Tidal', () => {
     assert.equal(userRow(srv, account.id).username, `Clash~${account.id.slice(0, 6)}`);
   });
 
+  test('an empty display name shows the username', async () => {
+    const account = srv.tidal.addAccount({ username: 'no_display', displayName: '' });
+    const c = await signedIn(srv.base, visitor(), account);
+    assert.equal(userRow(srv, account.id).display_name, '', 'Tidal’s empty name is kept as it came');
+    const me = await c('GET', '/api/me');
+    assert.equal(me.json.account.displayName, 'no_display');
+  });
+
   test('signing in again updates the username and keeps the data', async () => {
     const account = srv.tidal.addAccount({ username: 'before_name', displayName: 'Before' });
     const c = await signedIn(srv.base, visitor(), account);

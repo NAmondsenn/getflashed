@@ -92,6 +92,22 @@ describe('accounts Tidal deleted', () => {
     assert.deepEqual(counts(srv, row.id), had);
   });
 
+  test('an account restored in Tidal inside the 7 days signs in again and syncs again', async () => {
+    const { signIn } = require('./helpers');
+    const row = userRow(srv, C.account.id);
+    assert.ok(row.tidal_deleted_at, 'it was marked deleted');
+    // Restored in Tidal: the account is back and no longer listed.
+    srv.tidal.accounts.set(C.account.id, C.account);
+    srv.tidal.deleted = srv.tidal.deleted.filter(d => d.id !== C.account.id);
+    const again = await signIn(C, srv.base, C.account);
+    assert.equal(again.location, '/');
+    assert.equal(userRow(srv, C.account.id).tidal_deleted_at, null, 'the mark is cleared at sign-in');
+    const deck = (await C('POST', '/api/decks', { name: 'After the restore' })).json;
+    await waitFor(() => srv.tidal.calls.some(c => c.route === 'subjects' && c.accountId === C.account.id
+      && c.body?.items?.some(i => i.id === deck.id)), 6000, 'the account was not synced again');
+    assert.equal(userRow(srv, C.account.id).tidal_deleted_at, null);
+  });
+
   test('the admin is never deleted automatically', async () => {
     const row = userRow(srv, srv.tidal.admin.id);
     const had = counts(srv, row.id);

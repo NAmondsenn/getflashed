@@ -212,6 +212,34 @@ describe('reminders', () => {
   });
 });
 
+describe('reminders and accounts that are gone', () => {
+  test('no reminder for a declined or deleted account; one with no status yet is still reminded', async () => {
+    const hook = await startHookServer();
+    const srv = await startServer({ ALLOW_PRIVATE_WEBHOOKS: 'true', REMINDER_CHECK_MS: '100' });
+    try {
+      const admin = await signedIn(srv.base, visitor(), srv.tidal.admin);
+      assert.equal((await admin('PUT', '/api/settings/reminders', { url: `${hook.url}/daily`, service: 'ntfy', time: '00:00' })).status, 200);
+      const declined = await signedIn(srv.base, visitor());
+      const deleted = await signedIn(srv.base, visitor());
+      const db = new Database(path.join(srv.dataDir, 'data.db'));
+      const url = db.prepare('SELECT reminder_url_enc FROM users WHERE tidal_account_id = ?').get(srv.tidal.admin.id).reminder_url_enc;
+      // The admin's row as an account that never signed in under accounts (no status at all) must still be reminded.
+      db.prepare("UPDATE users SET reminder_last_day = '2000-01-01', tidal_status = NULL WHERE tidal_account_id = ?").run(srv.tidal.admin.id);
+      db.prepare("UPDATE users SET reminder_url_enc = ?, reminder_time = '00:00', reminder_last_day = '2000-01-01', tidal_status = 'declined' WHERE tidal_account_id = ?").run(url, declined.account.id);
+      db.prepare("UPDATE users SET reminder_url_enc = ?, reminder_time = '00:00', reminder_last_day = '2000-01-01', tidal_deleted_at = ? WHERE tidal_account_id = ?").run(url, Date.now(), deleted.account.id);
+      db.close();
+      const lastDay = id => {
+        const d = new Database(path.join(srv.dataDir, 'data.db'), { readonly: true });
+        try { return d.prepare('SELECT reminder_last_day AS d FROM users WHERE tidal_account_id = ?').get(id).d; } finally { d.close(); }
+      };
+      await waitFor(() => lastDay(srv.tidal.admin.id) !== '2000-01-01', 4000, 'the admin was not reminded');
+      await new Promise(r => setTimeout(r, 500));
+      assert.equal(lastDay(declined.account.id), '2000-01-01', 'a declined account is skipped');
+      assert.equal(lastDay(deleted.account.id), '2000-01-01', 'a deleted account is skipped');
+    } finally { await srv.stop(); await hook.close(); }
+  });
+});
+
 describe('calendar files', () => {
   test('an exam downloads as an .ics event with an alert the day before', async () => {
     const srv = await startServer({ PUBLIC_URL: 'https://cards.example' });

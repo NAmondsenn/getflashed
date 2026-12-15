@@ -35,7 +35,8 @@
   const waitingText = name =>
     `Thanks for signing up, ${name}. New sign-ups require admin approval. You will be signed in automatically once your account has been approved. In the meantime, you can view the live preview.`;
 
-  // The five numbers under the heading, in order. `p` is /api/preview's reply; a missing number shows a dot.
+  // The five numbers under the heading, in order. `p` is /api/preview's reply; a missing number shows a dot, except an
+  // accuracy of null in a reply that arrived: no answers in the last 7 days, which says so.
   function previewTiles(p) {
     const n = v => (Number.isFinite(v) ? v : null);
     const show = v => (n(v) === null ? '·' : n(v).toLocaleString('en-GB'));
@@ -46,7 +47,7 @@
       { label: 'Total cards', value: show(p?.totalCards), sub: '', tone: '' },
       { label: 'Due today', value: show(p?.dueToday), sub: '', tone: n(p?.dueToday) > 0 ? 'amber' : '' },
       { label: 'Reviews today', value: show(p?.reviewsToday), sub: '', tone: '' },
-      { label: '7-day accuracy', value: accuracy === null ? '·' : `${accuracy}%`, sub: '', tone: '' },
+      { label: '7-day accuracy', value: accuracy !== null ? `${accuracy}%` : p && p.accuracy === null ? 'None yet' : '·', sub: '', tone: '' },
     ];
   }
   // The last 30 days, oldest first. A server's idea of "today" may not be the visitor's, so the days are named by how

@@ -639,10 +639,14 @@ app.use('/api/decks/import',         express.json({ limit: '8mb' }));
 app.use('/api/decks/:id/generate',   express.json({ limit: '1mb' }));
 app.use('/api/decks/:id/cards/bulk', express.json({ limit: '2mb' }));
 // A full backup carries every image (as base64, a third larger), so it may be big: the account's picture quota plus
-// 100 MB for the rest, worked out from the signed-in account before the body is read (nobody signed in gets 100 kB).
+// 100 MB for the rest. Only an approved account that signed in within the last 10 minutes (the same rule restore itself
+// needs) gets that; everyone else, a waiting account and an old session included, gets 100 kB. Decided before the body is read.
 app.use('/api/account/restore', sessionMiddleware, (req, res, next) => {
   const userId = req.session?.userId;
-  express.json({ limit: userId ? `${Math.ceil(imageQuotaMb(userId) * 1.4) + 100}mb` : '100kb' })(req, res, next);
+  const since = Date.now() - (Number.isFinite(req.session?.signedInAt) ? req.session.signedInAt : -Infinity);
+  const may = userId != null && since >= 0 && since <= RECENT_SIGN_IN_MS
+    && db.prepare('SELECT tidal_status FROM users WHERE id = ?').get(userId)?.tidal_status === 'approved';
+  express.json({ limit: may ? `${Math.ceil(imageQuotaMb(userId) * 1.4) + 100}mb` : '100kb' })(req, res, next);
 });
 app.use(express.json({ limit: '100kb' }));
 
@@ -1206,8 +1210,9 @@ function upsertTidalUser(account, grant, now) {
     let username;
     if (existing) {
       username = usernameTaken(account.username, existing.id) ? existing.username : account.username;
+      // tidal_deleted_at is cleared: an account deleted by mistake and restored in Tidal must sync again.
       db.prepare(`UPDATE users SET username = ?, display_name = ?, tidal_status = ?, tidal_role = ?, tidal_grant_enc = ?,
-        tidal_checked_at = ?, active_at = ? WHERE id = ?`)
+        tidal_checked_at = ?, active_at = ?, tidal_deleted_at = NULL WHERE id = ?`)
         .run(username, account.displayName, account.status, account.role, enc, now, now, id);
     } else {
       username = account.username;
@@ -1280,7 +1285,7 @@ function endAccountSessions(userId) {
 function meReply(userId) {
   const u = userId == null ? null : db.prepare('SELECT username, display_name, tidal_account_id, tidal_status, tidal_role FROM users WHERE id = ?').get(userId);
   return {
-    account: u ? { id: u.tidal_account_id, username: u.username, displayName: u.display_name ?? u.username, status: u.tidal_status, role: u.tidal_role } : null,
+    account: u ? { id: u.tidal_account_id, username: u.username, displayName: u.display_name || u.username, status: u.tidal_status, role: u.tidal_role } : null,
     tidalUrl: TIDAL_PUBLIC_URL,
   };
 }
@@ -1445,7 +1450,9 @@ function restoreAccount(userId, data) {
   const oldId = (v, what) => (typeof v === 'string' && v && v.length <= 64 ? v : bad(`${what} has an invalid id`));
   // An account that syncs with Tidal keeps the ids of exams and decks (`table`), unless another account already holds one.
   const keepIds = tidalSync.hasGrant(userId);
-  const taken = (table, id) => db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND user_id != ?`).get(id, userId);
+  // An exam id is also taken while another account's deletion of it is still waiting to be sent to Tidal.
+  const taken = (table, id) => db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND user_id != ?`).get(id, userId)
+    || (table === 'exams' && db.prepare('SELECT 1 FROM exam_tombstones WHERE id = ? AND user_id != ?').get(id, userId));
   const remap = (map, value, what, table) => {
     const key = oldId(value, what);
     if (map.has(key)) bad(`${what} appears twice`);
@@ -2728,7 +2735,9 @@ async function checkReminders(now = Date.now()) {
   if (checkingReminders) return;
   checkingReminders = true;
   try {
-    const users = db.prepare("SELECT id, reminder_time, reminder_tz, reminder_exams, reminder_last_day FROM users WHERE reminder_url_enc IS NOT NULL AND reminder_time != ''").all();
+    // A declined or deleted account is never reminded; one with no status yet (the admin before a first sign-in under accounts) is.
+    const users = db.prepare(`SELECT id, reminder_time, reminder_tz, reminder_exams, reminder_last_day FROM users
+      WHERE reminder_url_enc IS NOT NULL AND reminder_time != '' AND COALESCE(tidal_status, '') != 'declined' AND tidal_deleted_at IS NULL`).all();
     for (const u of users) {
       const tz = u.reminder_tz && Scheduler.isValidTimeZone(u.reminder_tz) ? u.reminder_tz : SERVER_TZ;
       const local = localNow(now, tz);

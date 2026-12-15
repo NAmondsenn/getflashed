@@ -317,6 +317,24 @@ const reviewSync = {
           this.timer = setTimeout(() => this.run(), Math.min(30000, 1000 * 2 ** this.failures));
           break;
         }
+        // A refusal may only mean another account signed in meanwhile (a 404 for a card that is not its own): ask
+        // who is signed in again, and drop the answer only if it is still the account that gave it.
+        let verdict;
+        try { verdict = AccountPage.queueVerdict(await api.get('/api/me'), this.userId); } catch { verdict = null; }
+        if (generation !== this.generation) return;
+        if (verdict === null) {
+          this.failures++;
+          this.timer = setTimeout(() => this.run(), Math.min(30000, 1000 * 2 ** this.failures));
+          break;
+        }
+        if (verdict !== 'send') {
+          this.paused = true;
+          toast(verdict === 'other-account'
+            ? `Another account is signed in on this device. Your ${plural(this.queue.length, 'answer')} stay saved for you until you sign in again.`
+            : `You've been signed out. Sign in again to save ${plural(this.queue.length, 'answer')}.`,
+            { type: 'error', action: { label: 'Reload', run: () => location.reload() } });
+          break;
+        }
         toast(`An answer couldn't be saved: ${e.message}`, { type: 'error' });   // e.g. the card was deleted meanwhile
       }
       if (generation !== this.generation) return;
@@ -2036,7 +2054,7 @@ function viewError() {
     h('div', { cls: 'empty-state' },
       h('h2', {}, 'Couldn’t reach the server'),
       h('p', {}, state.loadError || 'Check your connection and try again.'),
-      h('button', { cls: 'btn btn-primary', onclick: () => loadHome() }, 'Try again'),
+      h('button', { cls: 'btn btn-primary', onclick: () => (state.user ? loadHome() : boot()) }, 'Try again'),
     ));
 }
 
@@ -2044,7 +2062,7 @@ function viewError() {
 // The admin's live numbers (from /api/preview, numbers only) with the sign-in card where the deck list would be; for an
 // account that signed up and waits for approval, the waiting card takes the card's place.
 let waiter = null;
-const signedInAs = () => `Signed in as ${state.user?.displayName ?? state.user?.username ?? ''} (${state.user?.username ?? ''}) through Tidal`;
+const signedInAs = () => `Signed in as ${state.user?.displayName || state.user?.username || ''} (${state.user?.username ?? ''}) through Tidal`;
 
 async function showPreview() {
   state.view = 'preview';
@@ -2117,17 +2135,20 @@ function waitingCard(account) {
 async function enter(me) {
   state.tidalUrl = typeof me?.tidalUrl === 'string' ? me.tidalUrl : null;
   const account = me?.account ?? null;
+  // The query string says how the last sign-in went; it is read once and removed, whoever is signed in.
+  const signinMessage = AccountPage.signinMessage(location.search);
+  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
   if (account?.status === 'approved') {
     AccountPage.adoptLegacyAnswers(localStorage, account);
     state.user = account;
     await loadHome();
+    // A signed-in person who came back from a failed sign-in (to restore a backup, say) is told too.
+    if (signinMessage) toast(signinMessage, { type: 'error' });
     return;
   }
   state.user = null;
   state.waiting = account && (account.status === 'pending' || account.status === 'declined') ? account : null;
-  // The query string says how the last sign-in went; it is read once and removed.
-  state.signinMessage = AccountPage.signinMessage(location.search);
-  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+  state.signinMessage = signinMessage;
   showPreview();
   if (state.waiting?.status === 'pending') watchApproval(state.waiting);
 }
@@ -3023,7 +3044,7 @@ const charts = {
       const x = left + i * band + (band - barW) / 2;
       if (d.reviews) svg.appendChild(roundedBar(x, y(d.reviews), barW, y(0) - y(d.reviews)));
       if (i === 0 || i === data.length - 1) {
-        svg.appendChild(svgEl('text', { x: left + i * band + band / 2, y: height - 6, class: 'viz-axis-label', 'text-anchor': i ? 'end' : 'start' }, i ? 'Today' : '30 days ago'));
+        svg.appendChild(svgEl('text', { x: left + i * band + band / 2, y: height - 6, class: 'viz-axis-label', 'text-anchor': i ? 'end' : 'start' }, d.label));   // the oldest bar is 29 days back, and says so
       }
       const hit = svgEl('rect', { x: left + i * band, y: top, width: band, height: plotH, class: 'viz-hit', tabindex: '0', 'aria-label': d.label + ': ' + plural(d.reviews, 'review') });
       svg.appendChild(withTip(hit, () => [{ value: plural(d.reviews, 'review'), label: d.label }]));
