@@ -8,6 +8,8 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
+const { startFakeTidal: startAccountsTidal, SUMMARY_KEY } = require('./fake-tidal');
+
 const ROOT = path.join(__dirname, '..');
 const rnd = () => crypto.randomBytes(9).toString('base64url');
 
@@ -35,17 +37,26 @@ function freePort() {
   });
 }
 
-// AI providers default to a closed port, so a test can never reach the real APIs.
-async function startServer(env = {}, dataDir = tempDir()) {
+// Which fake Tidal each running server was given, by its address (the sign-in helpers look it up).
+const tidalOf = new Map();
+
+// AI providers default to a closed port, so a test can never reach the real APIs. The Tidal settings
+// default to a fake Tidal (one of its own, closed by stop(), unless `tidal` is passed in); `root` is the
+// folder server.js runs from, so a test can run an older version.
+async function startServer(env = {}, dataDir = tempDir(), { tidal = null, root = ROOT } = {}) {
+  const ownTidal = !tidal;
+  tidal ??= await startAccountsTidal();
   const port = await freePort();
   const proc = spawn(process.execPath, ['server.js'], {
-    cwd: ROOT,
+    cwd: root,
     env: {
       ...process.env,
       PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dataDir,
       SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
       DATA_KEY: crypto.randomBytes(32).toString('hex'),
       ANTHROPIC_API_URL: 'http://127.0.0.1:9', OPENAI_API_URL: 'http://127.0.0.1:9',
+      TIDAL_URL: tidal.url, TIDAL_PUBLIC_URL: tidal.url, TIDAL_APP_KEY: tidal.key,
+      TIDAL_ADMIN_ACCOUNT_ID: tidal.admin.id, SUMMARY_KEY,
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -54,18 +65,24 @@ async function startServer(env = {}, dataDir = tempDir()) {
   proc.stdout.on('data', d => { output += d; });
   proc.stderr.on('data', d => { output += d; });
   const base = `http://127.0.0.1:${port}`;
+  const giveUp = async (message, exitCode = null) => {
+    proc.kill();
+    if (ownTidal) await tidal.close();
+    throw Object.assign(new Error(message), { exitCode, output });
+  };
   for (let i = 0; ; i++) {
-    if (proc.exitCode !== null) throw new Error(`server exited early:\n${output}`);
+    if (proc.exitCode !== null) return giveUp(`server exited early:\n${output}`, proc.exitCode);
     try { await fetch(base + '/api/health'); break; }
-    catch { if (i > 150) throw new Error(`server did not start:\n${output}`); await new Promise(r => setTimeout(r, 100)); }
+    catch { if (i > 150) return giveUp(`server did not start:\n${output}`); await new Promise(r => setTimeout(r, 100)); }
   }
+  tidalOf.set(base, tidal);
   return {
-    base, dataDir, proc, output: () => output,
-    stop: () => new Promise(resolve => {
-      if (proc.exitCode !== null) return resolve();
-      proc.once('exit', resolve);
-      proc.kill();
-    }),
+    base, dataDir, proc, tidal, output: () => output,
+    stop: async () => {
+      if (proc.exitCode === null) await new Promise(resolve => { proc.once('exit', resolve); proc.kill(); });
+      tidalOf.delete(base);
+      if (ownTidal) await tidal.close();
+    },
   };
 }
 
@@ -231,6 +248,6 @@ function startFakeTidal() {
 }
 
 module.exports = {
-  ROOT, rnd, tempDir, freePort, startServer, client, signedIn, startMockProvider,
+  ROOT, rnd, tempDir, freePort, startServer, tidalOf, client, signedIn, startMockProvider,
   startHookServer, waitFor, tidalAvailable, startTidal, startFakeTidal, SYNC_KEY,
 };

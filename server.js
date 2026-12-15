@@ -42,6 +42,18 @@ const MEDIA_QUOTA_MB    = Number.isFinite(parseFloat(process.env.MEDIA_QUOTA_MB)
 const PUBLIC_URL        = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 // Reminders may go to addresses on private networks (a homelab ntfy) only when this is set.
 const ALLOW_PRIVATE_WEBHOOKS = process.env.ALLOW_PRIVATE_WEBHOOKS === 'true';
+// Sign-in goes through Tidal (see the accounts design, 13.1). TIDAL_URL is for this server's own calls and
+// TIDAL_PUBLIC_URL where the browser is sent; the app key and the admin's account id come from Tidal.
+const UUID_RE           = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const httpUrl = value => {
+  try { return /^https?:$/.test(new URL(value).protocol) ? String(value).replace(/\/+$/, '') : ''; } catch { return ''; }
+};
+const TIDAL_URL         = httpUrl(process.env.TIDAL_URL || '');
+const TIDAL_PUBLIC_URL  = httpUrl(process.env.TIDAL_PUBLIC_URL || '');
+const TIDAL_APP_KEY     = process.env.TIDAL_APP_KEY || '';
+const TIDAL_ADMIN_ACCOUNT_ID = process.env.TIDAL_ADMIN_ACCOUNT_ID || '';
+// Shared with Notes only, for /internal/ai/summary; unset turns that route off.
+const SUMMARY_KEY       = process.env.SUMMARY_KEY || '';
 const REMINDER_CHECK_MS = Number(process.env.REMINDER_CHECK_MS) || 60 * 1000;   // the tests shorten it
 const AI_TIMEOUT_MS     = 90 * 1000;
 const DAY_MS            = 86400000;
@@ -53,6 +65,19 @@ if (SESSION_SECRET.length < 32 || !/^[0-9a-f]{64}$/i.test(DATA_KEY_HEX)) {
   process.exit(1);
 }
 const ENC_KEY = Buffer.from(DATA_KEY_HEX, 'hex');
+
+// Without these nobody could sign in, so say which one is wrong and stop rather than start half-working.
+const settingProblems = [
+  !TIDAL_URL && 'TIDAL_URL must be the address of Tidal, such as http://127.0.0.1:8790.',
+  !TIDAL_PUBLIC_URL && 'TIDAL_PUBLIC_URL must be Tidal’s public address, such as https://tidal.example.com.',
+  TIDAL_APP_KEY.length < 32 && 'TIDAL_APP_KEY must be the key Tidal gave this app (32 or more characters).',
+  !UUID_RE.test(TIDAL_ADMIN_ACCOUNT_ID) && 'TIDAL_ADMIN_ACCOUNT_ID must be the admin’s Tidal account id (a UUID).',
+  SUMMARY_KEY && SUMMARY_KEY.length < 32 && 'SUMMARY_KEY must be 32 or more characters, or left empty.',
+].filter(Boolean);
+if (settingProblems.length) {
+  for (const problem of settingProblems) console.error(problem);
+  process.exit(1);
+}
 
 // Upper bounds on everything users can store, so nobody can fill the disk.
 const LIMITS = {
@@ -366,7 +391,45 @@ const MIGRATIONS = [
       );
     `);
   },
+
+  // 10: accounts come from Tidal. New columns only, all nullable with no default, so the previous
+  //     version's inserts still fit and it still runs on this database (password_hash stays). The
+  //     existing account becomes the admin's Tidal account; password-era sessions end.
+  () => {
+    db.exec(`
+      ALTER TABLE users ADD COLUMN tidal_account_id  TEXT;
+      ALTER TABLE users ADD COLUMN display_name      TEXT;
+      ALTER TABLE users ADD COLUMN tidal_status      TEXT;
+      ALTER TABLE users ADD COLUMN tidal_role        TEXT;
+      ALTER TABLE users ADD COLUMN tidal_grant_enc   TEXT;
+      ALTER TABLE users ADD COLUMN tidal_checked_at  INTEGER;
+      ALTER TABLE users ADD COLUMN active_at         INTEGER;
+      ALTER TABLE users ADD COLUMN tidal_deleted_at  INTEGER;
+      CREATE UNIQUE INDEX idx_users_tidal_account ON users(tidal_account_id);
+      DELETE FROM auth_sessions;
+    `);
+    const users = db.prepare('SELECT id, username FROM users ORDER BY id').all();
+    if (!users.length) return;
+    let admin = users[0];
+    if (users.length > 1) {
+      // Which of several is his can't be guessed; TIDAL_SYNC_USER (read here and nowhere else) says.
+      const named = String(process.env.TIDAL_SYNC_USER || '').trim().toLowerCase();
+      admin = users.find(u => u.username.toLowerCase() === named);
+      if (!admin) {
+        throw new MigrationStop(`GetFlashed has ${users.length} accounts and can’t tell which one is the admin’s. `
+          + 'Set TIDAL_SYNC_USER to the admin’s GetFlashed username for one start. Nothing was changed.');
+      }
+    }
+    db.prepare('UPDATE users SET tidal_account_id = ? WHERE id = ?').run(TIDAL_ADMIN_ACCOUNT_ID, admin.id);
+  },
 ];
+
+// Thrown by a migration that must not guess; migrate() prints it and exits, with nothing changed.
+class MigrationStop extends Error {}
+
+// What goes in password_hash for an account that signs in through Tidal. The previous version only
+// accepts $2… and scrypt$… hashes, so it can never match this.
+const unmatchableHash = () => 'tidal$' + crypto.randomBytes(16).toString('hex');
 
 // Older versions kept the session secret and the API-key encryption key in this
 // database, which made the encryption useless against a leaked copy. Drop them,
@@ -403,6 +466,10 @@ function migrate() {
         if (broken.length) throw new Error(`Migration ${v + 1} left ${broken.length} broken reference(s)`);
         db.pragma(`user_version = ${v + 1}`);
       })();
+    } catch (e) {
+      if (!(e instanceof MigrationStop)) throw e;
+      console.error(e.message);
+      process.exit(1);
     } finally {
       db.pragma('foreign_keys = ON');
     }
@@ -411,7 +478,7 @@ function migrate() {
 removeLegacySecrets();
 migrate();
 const tidalSync = createTidalSync({
-  db, url: process.env.TIDAL_URL, key: process.env.TIDAL_SYNC_KEY, user: process.env.TIDAL_SYNC_USER, nameMax: LIMITS.deckName,
+  db, url: TIDAL_URL, key: process.env.TIDAL_SYNC_KEY, user: process.env.TIDAL_SYNC_USER, nameMax: LIMITS.deckName,
   everyMs: Number(process.env.TIDAL_SYNC_EVERY_MS) || undefined,
   examLimits: { name: LIMITS.examName, location: LIMITS.examLocation, notes: LIMITS.examNotes },
 });
