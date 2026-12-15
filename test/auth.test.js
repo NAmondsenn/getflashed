@@ -434,12 +434,12 @@ describe('a waiting account', () => {
     assert.equal(count(srv, 'exams', 'user_id = ?', row.id), 0);
     assert.equal(count(srv, 'media', 'user_id = ?', row.id), 0);
 
-    // Once Tidal approves (the status check, a later task, writes this) the same session opens the app.
+    // Once Tidal approves (the status check writes this) the same session opens the app.
     change(srv, "UPDATE users SET tidal_status = 'approved' WHERE id = ?", row.id);
     assert.equal((await c('GET', '/api/decks')).status, 200);
-    // And a decline closes it again.
+    // And a decline ends the session (the account gate), so it is no session at all.
     change(srv, "UPDATE users SET tidal_status = 'declined' WHERE id = ?", row.id);
-    assert.equal((await c('GET', '/api/decks')).status, 403);
+    assert.equal((await c('GET', '/api/decks')).status, 401);
   });
 
   test('can sign out', async () => {

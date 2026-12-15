@@ -61,6 +61,11 @@ const MINUTE_MS         = 60 * 1000;
 // Restoring a backup replaces everything, so it needs a sign-in through Tidal this recent.
 const RECENT_SIGN_IN_MS = 10 * MINUTE_MS;
 const SESSION_MS        = 90 * DAY_MS;
+// How often Tidal is asked about an account (the tests shorten it) and how often "last used" is written down.
+const TIDAL_CHECK_EVERY_MS = Number(process.env.TIDAL_CHECK_EVERY_MS) || MINUTE_MS;
+const ACTIVE_WRITE_MS      = 60 * MINUTE_MS;
+// How long /api/me waits for a status check that is due; every other request never waits for Tidal.
+const ME_WAIT_MS           = 3000;
 const SERVER_TZ         = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 if (SESSION_SECRET.length < 32 || !/^[0-9a-f]{64}$/i.test(DATA_KEY_HEX)) {
@@ -675,7 +680,7 @@ const generateLimiter     = limiter(60 * 60 * 1000, 30, 'AI generation limit rea
   keyGenerator: req => 'user:' + (req.session?.userId ?? req.aiUserId),
 });
 
-app.use('/api', sameOriginOnly, apiLimiter, timeZone);
+app.use('/api', sameOriginOnly, apiLimiter, timeZone, (req, res, next) => accountGate(req, res, next));
 
 const uid = () => crypto.randomBytes(8).toString('hex');
 
@@ -684,8 +689,97 @@ const uid = () => crypto.randomBytes(8).toString('hex');
 function sessionUser(req) {
   const { userId, accountId } = req.session ?? {};
   if (!userId || !accountId) return null;
-  const user = db.prepare('SELECT id, username, tidal_account_id, tidal_status FROM users WHERE id = ?').get(userId);
+  const user = db.prepare(`SELECT id, username, tidal_account_id, tidal_status, tidal_checked_at, active_at,
+    tidal_grant_enc IS NOT NULL AS has_grant FROM users WHERE id = ?`).get(userId);
   return user && user.tidal_account_id === accountId ? user : null;
+}
+
+// ── Account status ──
+// The account's status is Tidal's (section 5.4 of the accounts design). Tidal is asked about an account at most once
+// every TIDAL_CHECK_EVERY_MS, and only its explicit refusals (revoked, declined, deleted) end the account's sessions: a
+// network error, a timeout, a 5xx, a 401 unknown_grant or any odd reply changes nothing, so Tidal being down never
+// signs anyone out.
+
+const checking = new Map();   // user id -> the check under way (one at a time per account)
+const lastCheckError = new Map();   // user id -> the last problem logged, so a long outage is one line
+
+function logCheckOnce(userId, problem) {
+  if (lastCheckError.get(userId) === problem) return;
+  lastCheckError.set(userId, problem);
+  console.log(`Account ${userId}: Tidal's status check did not give a usable answer (${problem}); nothing was changed.`);
+}
+
+/** Asks Tidal about the user's account and applies the answer. Never rejects; resolves when the check is over. */
+function checkAccount(userId) {
+  const running = checking.get(userId);
+  if (running) return running;
+  const job = runCheck(userId)
+    .catch(err => console.error(`Account ${userId}: the status check failed (${err?.code ?? err?.message ?? 'error'}).`))
+    .finally(() => checking.delete(userId));
+  checking.set(userId, job);
+  return job;
+}
+
+async function runCheck(userId) {
+  const row = db.prepare('SELECT tidal_account_id, tidal_grant_enc FROM users WHERE id = ?').get(userId);
+  if (!row?.tidal_account_id || !row.tidal_grant_enc) return;
+  const grant = decryptSecret(row.tidal_grant_enc);
+  // Counted as a check whatever happens, so a Tidal that is down is asked again in a minute, not at every request.
+  db.prepare('UPDATE users SET tidal_checked_at = ? WHERE id = ?').run(Date.now(), userId);
+  const reply = await tidal.account(grant);
+
+  // The account may have signed in again (a new grant) or been ended while Tidal was answering: that answer is about the old grant.
+  const now = db.prepare('SELECT tidal_grant_enc FROM users WHERE id = ?').get(userId);
+  if (!now || now.tidal_grant_enc !== row.tidal_grant_enc) return;
+
+  if (reply.ended) {
+    lastCheckError.delete(userId);
+    console.log(`Account ${userId}: Tidal ended its access (${reply.ended}); its sessions are signed out.`);
+    endAccountSessions(userId);
+    if (reply.ended === 'declined') db.prepare("UPDATE users SET tidal_status = 'declined' WHERE id = ?").run(userId);
+    return;
+  }
+  const account = reply.account;
+  // A reply about another account, or one that calls this account declined (that is a refusal's job), is not believed.
+  if (!account || account.id !== row.tidal_account_id || account.status === 'declined') {
+    return logCheckOnce(userId, reply.error ?? 'a reply that does not fit the account');
+  }
+  lastCheckError.delete(userId);
+  const current = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
+  const username = usernameTaken(account.username, userId) ? current.username : account.username;
+  db.prepare('UPDATE users SET username = ?, display_name = ?, tidal_status = ?, tidal_role = ? WHERE id = ?')
+    .run(username, account.displayName, account.status, account.role, userId);
+}
+
+const checkIsDue = user => Date.now() - (user.tidal_checked_at ?? 0) >= TIDAL_CHECK_EVERY_MS;
+
+// The user a session is for, if it may carry on: the row is there, Tidal's account is the one the session holds, the
+// grant is still kept, and the status is approved or pending. Otherwise the session is ended (and the answer is null).
+async function liveUser(req, res) {
+  if (!req.session?.userId) return null;
+  const user = sessionUser(req);
+  if (user && user.has_grant && (user.tidal_status === 'approved' || user.tidal_status === 'pending')) return user;
+  await endSession(req, res);
+  return null;
+}
+
+// A waiting account's session works for these only: its status, signing out, the preview and the health check.
+const WAITING_MAY = new Set(['GET /me', 'HEAD /me', 'POST /logout', 'GET /preview', 'HEAD /preview', 'GET /health', 'HEAD /health']);
+
+// Every /api request passes here after the sign-in's own checks. A session whose account is gone, ended or not approved
+// is ended; a waiting account reaches only WAITING_MAY; a due status check starts in the background (req.statusCheck, which
+// only /api/me waits for, and for a limited time); and "last used" is written down at most hourly.
+async function accountGate(req, res, next) {
+  const user = await liveUser(req, res);
+  if (!user) return next();
+  if (user.tidal_status === 'pending' && !WAITING_MAY.has(`${req.method} ${req.path}`)) {
+    return res.status(403).json({ error: NOT_APPROVED.pending });
+  }
+  if (checkIsDue(user) || checking.has(user.id)) req.statusCheck = checkAccount(user.id);
+  if (user.tidal_status === 'approved' && Date.now() - (user.active_at ?? 0) >= ACTIVE_WRITE_MS) {
+    db.prepare('UPDATE users SET active_at = ? WHERE id = ?').run(Date.now(), user.id);
+  }
+  next();
 }
 
 // Only an approved account gets past this: a waiting (or declined) one reaches /api/me and sign-out, nothing else.
@@ -1062,7 +1156,11 @@ async function authCallback(req, res) {
   const { account, grant } = reply;
   if (!isAccount(account)) return failed('Tidal sent an account that is not usable');
   if (!B64_32.test(grant)) return failed('Tidal sent a grant that is not usable');
-  if (account.status === 'declined') return failed('the account was not approved');
+  if (account.status === 'declined') {
+    // The row's other sessions end at their next request, as the account gate sees the status.
+    db.prepare("UPDATE users SET tidal_status = 'declined' WHERE tidal_account_id = ?").run(account.id);
+    return failed('the account was not approved');
+  }
 
   try {
     await startSession(req, upsertTidalUser(account, grant, Date.now()));
@@ -1073,26 +1171,28 @@ async function authCallback(req, res) {
   res.redirect('/');
 }
 
+// Whether another row (not `exceptId`) has this username; names are unique whatever their case.
+const usernameTaken = (username, exceptId) => Boolean(db.prepare('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE AND id != ?').get(username, exceptId ?? 0));
+
 // The GetFlashed user for a Tidal account, made the first time it signs in and kept in step with Tidal after that.
 // Returns the row ({ id, username, tidal_account_id }). The grant is stored encrypted, the newest only.
 // A Tidal username another row already has (names are unique whatever their case) gives a new row
 // "<username>~<first 6 characters of the account id>"; an existing row keeps the name it has.
 function upsertTidalUser(account, grant, now) {
   const enc = encryptSecret(grant);
-  const taken = (username, exceptId) => db.prepare('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE AND id != ?').get(username, exceptId ?? 0);
   return db.transaction(() => {
     const existing = db.prepare('SELECT id, username FROM users WHERE tidal_account_id = ?').get(account.id);
     let id = existing?.id;
     let username;
     if (existing) {
-      username = taken(account.username, existing.id) ? existing.username : account.username;
+      username = usernameTaken(account.username, existing.id) ? existing.username : account.username;
       db.prepare(`UPDATE users SET username = ?, display_name = ?, tidal_status = ?, tidal_role = ?, tidal_grant_enc = ?,
         tidal_checked_at = ?, active_at = ? WHERE id = ?`)
         .run(username, account.displayName, account.status, account.role, enc, now, now, id);
     } else {
       username = account.username;
       for (const length of [6, 12, account.id.length]) {
-        if (!taken(username)) break;
+        if (!usernameTaken(username)) break;
         username = `${account.username}~${account.id.slice(0, length)}`;
       }
       id = db.prepare(`INSERT INTO users (username, password_hash, created_at, tidal_account_id, display_name, tidal_status, tidal_role,
@@ -1119,6 +1219,8 @@ function startSession(req, user) {
 }
 function endSession(req, res) {
   return new Promise((resolve, reject) => {
+    // Already ended earlier in this request (the account gate does that): only the cookie is left to clear.
+    if (!req.session) { res.clearCookie(SESSION_COOKIE); return resolve(); }
     req.session.destroy(err => {
       if (err) return reject(err);
       res.clearCookie(SESSION_COOKIE);
@@ -1152,9 +1254,15 @@ app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 // Never cached, and never an error for a visitor: without a session (or with one left from before this version) the
 // answer is { account: null }, which shows the sign-in page.
-app.get('/api/me', (req, res) => {
+app.get('/api/me', async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json(meReply(sessionUser(req)?.id));
+  // A status check that is due is waited for, but never for long: a Tidal that does not answer must not hold the page up.
+  if (req.statusCheck) {
+    let timer;
+    await Promise.race([req.statusCheck, new Promise(resolve => { timer = setTimeout(resolve, ME_WAIT_MS); timer.unref(); })]);
+    clearTimeout(timer);
+  }
+  res.json(meReply((await liveUser(req, res))?.id));
 });
 
 // Ends this device's session only. A waiting account can sign out too.
