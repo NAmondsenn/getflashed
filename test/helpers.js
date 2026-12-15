@@ -217,14 +217,17 @@ const waitFor = async (check, ms = 4000, what = 'timed out waiting') => {
 // ── Tidal, for the sync tests ─────────────────────────────────────────────────
 const TIDAL_SERVER = path.join(process.env.TIDAL_SRC || path.join(ROOT, '..', 'tidal'), 'server', 'server.mjs');
 const tidalAvailable = fs.existsSync(TIDAL_SERVER);
+const TIDAL_ADMIN_PASSWORD = 'test-password-1';
 
-// The real Tidal server on a free port with its own data folder. `api` is its signed-in
-// browser API, `state()` what its page shows.
+// The real Tidal server on a free port with its own data folder. It is started without any TIDAL_* setting this machine may have
+// (an ntfy address would send a phone notification), with the old sync key on, which the fake's bridge uses for the admin's
+// data routes. `api` is its signed-in browser API (the admin, by username and password), `state()` what its page shows.
 async function startTidal() {
   const dir = tempDir();
   const port = await freePort();
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(TIDAL|FLASHCARDS)_/.test(name)));
   const proc = spawn(process.execPath, [TIDAL_SERVER], {
-    env: { ...process.env, TIDAL_DATA: dir, TIDAL_PASSWORD: 'test-password-1', TIDAL_SYNC_KEY: SYNC_KEY, PORT: String(port), HOST: '127.0.0.1' },
+    env: { ...inherited, TIDAL_DATA: dir, TIDAL_PASSWORD: TIDAL_ADMIN_PASSWORD, TIDAL_SYNC_KEY: SYNC_KEY, PORT: String(port), HOST: '127.0.0.1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -234,17 +237,21 @@ async function startTidal() {
     proc.stdout.on('data', d => { output += d; if (output.includes('Tidal is running')) resolve(); });
   });
   const url = `http://127.0.0.1:${port}`;
-  const login = await fetch(`${url}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'test-password-1' }) });
-  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const stop = () => new Promise(resolve => { proc.once('exit', () => { fs.rmSync(dir, { recursive: true, force: true }); resolve(); }); proc.kill('SIGTERM'); });
+  const login = await fetch(`${url}/api/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'nathaniel', password: TIDAL_ADMIN_PASSWORD }),
+  });
+  const cookie = login.headers.getSetCookie().map(c => c.split(';')[0]).find(c => c.startsWith('tidal='));
+  if (!cookie) {
+    await stop();
+    throw new Error(`signing in to the real Tidal failed: ${login.status}`);
+  }
   const api = async (method, route, body) => {
     const r = await fetch(`${url}/api${route}`, { method, headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, body: await r.json() };
   };
-  return {
-    url, key: SYNC_KEY, api,
-    state: async () => (await api('GET', '/state')).body,
-    stop: () => new Promise(resolve => { proc.once('exit', () => { fs.rmSync(dir, { recursive: true, force: true }); resolve(); }); proc.kill('SIGTERM'); }),
-  };
+  return { url, key: SYNC_KEY, api, state: async () => (await api('GET', '/state')).body, stop };
 }
 
 module.exports = {

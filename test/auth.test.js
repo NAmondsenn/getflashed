@@ -645,6 +645,7 @@ describe('Delete my GetFlashed data', () => {
     }
     assert.ok(count(srv, 'decks', 'user_id = ?', row.id) > 0, 'a refused delete removed data');
 
+    const callsBefore = srv.tidal.calls.length;
     const r = await c('DELETE', '/api/account', { confirm: 'DELETE' });
     assert.equal(r.status, 200);
     for (const t of tables) assert.equal(count(srv, t, 'user_id = ?', row.id), 0, t);
@@ -667,8 +668,9 @@ describe('Delete my GetFlashed data', () => {
     // Another account is untouched.
     for (const t of tables) assert.equal(count(srv, t, 'user_id = ?', rowOther.id), othersBefore[t], `another account’s ${t}`);
     assert.equal((await other('GET', '/api/settings')).json.hasKey, true);
-    // Tidal is told nothing: the data goes, the subjects stay where they are.
-    assert.equal(srv.tidal.calls.filter(x => x.accountId === mine.id && x.route !== 'token').length, 0);
+    // Tidal is told no deletion: the data goes, the subjects stay where they are (the ordinary rounds still run).
+    const told = srv.tidal.calls.slice(callsBefore).filter(x => x.accountId === mine.id && x.body && (x.route === 'subjects' || x.route === 'exams'));
+    assert.equal(told.filter(x => x.body.deleted.length > 0).length, 0);
   });
 });
 

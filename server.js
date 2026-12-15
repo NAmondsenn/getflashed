@@ -486,12 +486,23 @@ function migrate() {
 }
 removeLegacySecrets();
 migrate();
+const tidal = createTidalClient({ url: TIDAL_URL, key: TIDAL_APP_KEY });
+// The grant a user's sessions carry to Tidal, or null (none kept, or one that can't be read: the status check logs that).
+function grantFor(userId) {
+  const row = db.prepare('SELECT tidal_grant_enc FROM users WHERE id = ?').get(userId);
+  if (!row?.tidal_grant_enc) return null;
+  try { return decryptSecret(row.tidal_grant_enc); } catch { return null; }
+}
 const tidalSync = createTidalSync({
-  db, url: TIDAL_URL, key: process.env.TIDAL_SYNC_KEY, user: process.env.TIDAL_SYNC_USER, nameMax: LIMITS.deckName,
+  db, client: tidal, grantFor, nameMax: LIMITS.deckName,
+  // Tidal ended this account's grant: its sessions end here too, and a decline is kept as the status.
+  onEnded: (userId, reason) => {
+    endAccountSessions(userId);
+    if (reason === 'declined') db.prepare("UPDATE users SET tidal_status = 'declined' WHERE id = ?").run(userId);
+  },
   everyMs: Number(process.env.TIDAL_SYNC_EVERY_MS) || undefined,
   examLimits: { name: LIMITS.examName, location: LIMITS.examLocation, notes: LIMITS.examNotes },
 });
-const tidal = createTidalClient({ url: TIDAL_URL, key: TIDAL_APP_KEY });
 dailyBackup();
 setInterval(dailyBackup, 60 * MINUTE_MS).unref();
 
@@ -1406,8 +1417,8 @@ function restoreAccount(userId, data) {
     return v;
   };
   const oldId = (v, what) => (typeof v === 'string' && v && v.length <= 64 ? v : bad(`${what} has an invalid id`));
-  // The synced account keeps the ids of exams and decks (`table`), unless another account already holds one.
-  const keepIds = tidalSync.isSyncedUser(userId);
+  // An account that syncs with Tidal keeps the ids of exams and decks (`table`), unless another account already holds one.
+  const keepIds = tidalSync.hasGrant(userId);
   const taken = (table, id) => db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND user_id != ?`).get(id, userId);
   const remap = (map, value, what, table) => {
     const key = oldId(value, what);
@@ -1415,7 +1426,7 @@ function restoreAccount(userId, data) {
     map.set(key, keepIds && table && !taken(table, key) ? key : uid());
     return map.get(key);
   };
-  // The exams here just before the restore (synced account only).
+  // The exams here just before the restore (syncing accounts only).
   const hadExams = keepIds ? new Set(db.prepare('SELECT id FROM exams WHERE user_id = ?').all(userId).map(e => e.id)) : null;
 
   const s = data.settings ?? {};
@@ -1571,8 +1582,8 @@ function restoreAccount(userId, data) {
     }
   })();
   if (hadExams) {
-    tidalSync.restored(decks.map(d => d.id));
-    tidalSync.examsChanged();
+    tidalSync.restored(userId, decks.map(d => d.id));
+    tidalSync.examsChanged(userId);
   }
   return { exams: exams.length, decks: decks.length, cards: cards.length, reviews: reviews.length, images: media.length };
 }
@@ -1594,7 +1605,7 @@ app.post('/api/account/restore', requireAuth, async (req, res) => {
 
 // ── Decks ─────────────────────────────────────────────────────────────────────
 app.get('/api/decks', requireAuth, async (req, res) => {
-  await tidalSync.fresh();
+  await tidalSync.fresh(req.session.userId);
   res.json(deckSummaries(req.session.userId, Date.now(), req.tz));
 });
 
@@ -1640,7 +1651,7 @@ app.post('/api/decks', requireAuth, (req, res) => {
   const linkedExam = resolveExamId(userId, body.examId);
   db.prepare(`INSERT INTO decks (id, user_id, name, description, created_at, exam_id, parent_id, speech_front, speech_back, color, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, name, description, now, linkedExam, parentId, speechFront, speechBack, color, now);
-  tidalSync.changed();
+  tidalSync.changed(userId);
   res.json(deckSummaries(userId, now, req.tz, [id])[0]);
 });
 
@@ -1659,7 +1670,7 @@ app.post('/api/decks/import', requireAuth, (req, res) => {
     const stmt = insertCard();
     for (const n of notes) createNote(id, n, now, stmt);
   })();
-  tidalSync.changed();
+  tidalSync.changed(userId);
   res.json({ deck: deckSummaries(userId, Date.now(), req.tz, [id])[0], created: notes.length });
 });
 
@@ -1688,7 +1699,7 @@ app.put('/api/decks/:id', requireAuth, (req, res) => {
       db.prepare('UPDATE decks SET updated_at = ? WHERE id = ?').run(Date.now(), req.params.id);
     }
   })();
-  tidalSync.changed();
+  tidalSync.changed(userId);
   res.json({ ok: true, examId: linkedExam });
 });
 
@@ -1697,7 +1708,7 @@ app.delete('/api/decks/:id', requireAuth, (req, res) => {
   const ids = subtree(req.session.userId, req.params.id);
   const r = db.prepare('DELETE FROM decks WHERE id = ? AND user_id = ?').run(req.params.id, req.session.userId);
   if (r.changes === 0) return res.status(404).json({ error: 'Deck not found' });
-  tidalSync.deleted(ids);
+  tidalSync.deleted(req.session.userId, ids);
   res.json({ ok: true });
 });
 
@@ -2350,7 +2361,7 @@ app.post('/api/exams', requireAuth, (req, res) => {
     INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at, kind, updated_at, subject_deck_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(id, userId, v.name, v.location, v.notes, v.examAt, v.durationMin, now, v.kind, now, v.subjectDeckId);
-  tidalSync.examsChanged();
+  tidalSync.examsChanged(userId);
   res.json(mapExam({ id, name: v.name, location: v.location, notes: v.notes, exam_at: v.examAt, duration_min: v.durationMin, created_at: now,
     kind: v.kind, updated_at: now, subject_deck_id: v.subjectDeckId }));
 });
@@ -2372,7 +2383,7 @@ app.put('/api/exams/:id', requireAuth, (req, res) => {
     // Coursework can't be linked to decks, so turning an exam into coursework lets go of them.
     if (v.kind === 'coursework') db.prepare('UPDATE decks SET exam_id = NULL WHERE exam_id = ? AND user_id = ?').run(existing.id, userId);
   })();
-  tidalSync.examsChanged();
+  tidalSync.examsChanged(userId);
   res.json({ ok: true });
 });
 
@@ -3019,10 +3030,8 @@ app.use((err, req, res, next) => {
 const server = app.listen(PORT, HOST, err => {
   if (err) { console.error(err.message); process.exit(1); }
   console.log(`GetFlashed running at http://${HOST}:${PORT}`);
-  if (tidalSync.enabled) {
-    console.log(`Top-level decks stay in step with Tidal's subjects at ${process.env.TIDAL_URL}`);
-    tidalSync.start();
-  }
+  console.log(`Top-level decks stay in step with Tidal's subjects at ${TIDAL_URL}, for each account that has signed in within 30 days`);
+  tidalSync.start();
 });
 
 // Close the database cleanly so the WAL is checkpointed into data.db.

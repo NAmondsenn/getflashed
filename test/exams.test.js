@@ -1,8 +1,9 @@
-// Exams and coursework: the table GetFlashed keeps, and its sync with Tidal (the master list).
-// Most tests use a small fake of Tidal's route so a reply can be scripted; the "real Tidal"
-// ones run the actual server from ../tidal.
+// Exams and coursework: the table GetFlashed keeps, and its sync with Tidal (the master list), one account at a time on its
+// own grant. Most tests use the fake Tidal so a reply can be scripted; the "real Tidal" ones run the actual server from
+// ../tidal behind the fake's bridge, signed in as the admin.
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
@@ -32,10 +33,8 @@ const examRow = (srv, id) => query(srv, 'SELECT * FROM exams WHERE id = ?', id)[
 const tombstones = srv => query(srv, 'SELECT * FROM exam_tombstones');
 
 const SYNC_MS = '200';
-// The old sync contract (the shared key, no grant) on the real Tidal, or on the fake: `fakeSync(fake)` is for a server started
-// with `{ tidal: fake }`, which already points at it. The first account to sign in is the one that syncs.
-const syncEnv = tidal => ({ TIDAL_URL: tidal.url, TIDAL_SYNC_KEY: tidal.key, TIDAL_SYNC_EVERY_MS: SYNC_MS });
-const fakeSync = fake => ({ TIDAL_SYNC_KEY: fake.syncKey, TIDAL_SYNC_EVERY_MS: SYNC_MS });
+// Rounds every 200 ms; a server started with `{ tidal: fake }` already points at the fake.
+const syncEnv = { TIDAL_SYNC_EVERY_MS: SYNC_MS };
 // An exam item the way Tidal would send it back.
 const item = (over = {}) => ({
   id: 'tidal-1', kind: 'exam', name: 'From Tidal', subjectItemId: null, at: later(), location: 'Hall A', notes: '',
@@ -50,7 +49,7 @@ function startGate(target) {
     req.on('end', async () => {
       if (gate.down) { res.writeHead(503); return res.end('{}'); }
       try {
-        const r = await fetch(target + req.url, { method: req.method, headers: { authorization: req.headers.authorization, 'content-type': 'application/json' }, body: req.method === 'GET' ? undefined : body });
+        const r = await fetch(target + req.url, { method: req.method, headers: { authorization: req.headers.authorization, ...(req.headers['x-tidal-grant'] ? { 'x-tidal-grant': req.headers['x-tidal-grant'] } : {}), 'content-type': 'application/json' }, body: req.method === 'GET' ? undefined : body });
         gate.passed++;
         res.writeHead(r.status, { 'content-type': 'application/json' });
         res.end(await r.text());
@@ -62,8 +61,9 @@ function startGate(target) {
     close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
   }))));
 }
-// Sync follows the first account made, so the test makes it before anyone else.
 const ownerOn = srv => signedIn(srv.base, visitor());
+// The admin of the fake Tidal this server was given: with a bridge in front of the real Tidal, the account whose data it holds.
+const adminOn = srv => signedIn(srv.base, visitor(), srv.tidal.admin);
 
 describe('exams and coursework on the server', () => {
   let srv;
@@ -183,6 +183,7 @@ describe('backups carry exams and coursework', () => {
 
   test('an old export without them still restores', async () => {
     const c = await signedIn(srv.base, visitor());
+    const started = Date.now();
     const old = {
       format: 'getflashed-backup', version: 1, exportedAt: 1,
       exams: [{ id: 'old1', name: 'Old exam', location: 'Hall', notes: '', examAt: later(), durationMin: 60, createdAt: 5000 }],
@@ -191,7 +192,9 @@ describe('backups carry exams and coursework', () => {
     const r = await c('POST', '/api/account/restore', { confirm: 'RESTORE', backup: old });
     assert.equal(r.status, 200, r.text);
     const [restored] = (await c('GET', '/api/exams')).json;
-    assert.deepEqual([restored.name, restored.kind, restored.subjectDeckId, restored.updatedAt, restored.createdAt], ['Old exam', 'exam', null, 5000, 5000]);
+    // A signed-in account keeps its exam ids in a restore, and one Tidal has not seen is stamped now so that it is the newest.
+    assert.deepEqual([restored.name, restored.kind, restored.subjectDeckId, restored.createdAt], ['Old exam', 'exam', null, 5000]);
+    assert.ok(restored.updatedAt >= started);
     assert.equal((await c('GET', '/api/decks')).json[0].examId, restored.id);
     const bad = { ...old, exams: [{ ...old.exams[0], kind: 'quiz' }] };
     assert.equal((await c('POST', '/api/account/restore', { confirm: 'RESTORE', backup: bad })).status, 400);
@@ -209,11 +212,13 @@ describe('syncing exams with a scripted Tidal', () => {
   let fake, srv;
   before(async () => { fake = await startFakeTidal(); });
   after(() => fake.close());
-  const fresh = async () => {
-    fake.calls.length = 0; fake.down = false; fake.reply = () => ({});
-    srv = await startServer(fakeSync(fake), undefined, { tidal: fake });
+  const fresh = async (env = {}) => {
+    fake.calls.length = 0; fake.down = false; fake.reply = () => ({}); fake.subjectReply = () => ({}); fake.failFor.clear();
+    srv = await startServer({ ...syncEnv, ...env }, undefined, { tidal: fake });
     return ownerOn(srv);
   };
+  const callsFor = (account, route) => fake.calls.filter(c => c.accountId === account.id && c.route === route);
+  const lastGrant = account => fake.grantsOf(account.id).at(-1);
   const sentItem = (id) => fake.exams().at(-1)?.items.find(i => i.id === id);
   const once = reply => { let used = false; fake.reply = body => { if (used) return {}; used = true; return reply(body); }; };
 
@@ -258,7 +263,9 @@ describe('syncing exams with a scripted Tidal', () => {
   });
 
   test('tombstone survives a restart', async () => {
-    const c = await fresh();
+    // The grant is kept encrypted, so the second start needs the same key as the first.
+    const DATA_KEY = crypto.randomBytes(32).toString('hex');
+    const c = await fresh({ DATA_KEY });
     const dir = srv.dataDir;
     let again;
     try {
@@ -267,7 +274,7 @@ describe('syncing exams with a scripted Tidal', () => {
       fake.down = true;
       await c('DELETE', `/api/exams/${made.id}`);
       await srv.stop();
-      again = await startServer(fakeSync(fake), dir, { tidal: fake });
+      again = await startServer({ ...syncEnv, DATA_KEY }, dir, { tidal: fake });
       assert.deepEqual(tombstones(again).map(t => t.id), [made.id]);
       fake.calls.length = 0;
       fake.down = false;
@@ -290,17 +297,205 @@ describe('syncing exams with a scripted Tidal', () => {
     } finally { await srv.stop(); }
   });
 
-  test('only the synced account’s exams are sent, and its deletions are the only ones remembered', async () => {
+  test('each account’s deletions are remembered for that account only', async () => {
     const c = await fresh();
     try {
       const mine = (await exam(c, { name: 'Mine' })).json;
       const other = await signedIn(srv.base, visitor());
       const theirs = (await exam(other, { name: 'Theirs' })).json;
-      await waitFor(() => sentItem(mine.id));
+      await waitFor(() => sentItem(mine.id) && callsFor(other.account, 'exams').some(x => x.body.items.some(i => i.id === theirs.id)));
+      fake.down = true;
       await other('DELETE', `/api/exams/${theirs.id}`);
-      await new Promise(r => setTimeout(r, 600));
-      assert.equal(fake.exams().some(b => b.items.some(i => i.id === theirs.id) || b.deleted.some(d => d.id === theirs.id)), false);
-      assert.equal(tombstones(srv).length, 0);
+      const ownerOf = id => query(srv, 'SELECT u.tidal_account_id AS a FROM exam_tombstones t JOIN users u ON u.id = t.user_id WHERE t.id = ?', id)[0]?.a;
+      assert.equal(ownerOf(theirs.id), other.account.id, 'the tombstone is theirs');
+      fake.down = false;
+      await waitFor(() => callsFor(other.account, 'exams').some(x => x.body.deleted.some(d => d.id === theirs.id)), 5000, 'their deletion never went to Tidal');
+      await waitFor(() => tombstones(srv).length === 0);
+      // Mine are never told about theirs, and theirs never carry mine.
+      assert.equal(callsFor(c.account, 'exams').some(x => JSON.stringify(x.body).includes(theirs.id)), false);
+      assert.equal(callsFor(other.account, 'exams').some(x => JSON.stringify(x.body).includes(mine.id)), false);
+      assert.equal(callsFor(c.account, 'exams').some(x => x.body.deleted.length), false);
+    } finally { await srv.stop(); }
+  });
+
+  test('each account syncs with its own grant', async () => {
+    const a = await fresh();
+    try {
+      const b = await signedIn(srv.base, visitor());
+      const deckA = (await a('POST', '/api/decks', { name: 'Alpha' })).json;
+      const deckB = (await b('POST', '/api/decks', { name: 'Beta' })).json;
+      const examA = (await exam(a, { name: 'Exam A' })).json;
+      const examB = (await exam(b, { name: 'Exam B' })).json;
+      const seen = (account, route, id) => callsFor(account, route).some(x => JSON.stringify(x.body).includes(id));
+      await waitFor(() => seen(a.account, 'subjects', deckA.id) && seen(a.account, 'exams', examA.id)
+        && seen(b.account, 'subjects', deckB.id) && seen(b.account, 'exams', examB.id), 5000, 'a round for each account never arrived');
+      for (const route of ['subjects', 'exams']) {
+        for (const [me, you, mine, theirs] of [[a, b, [deckA.id, examA.id], [deckB.id, examB.id]], [b, a, [deckB.id, examB.id], [deckA.id, examA.id]]]) {
+          const calls = callsFor(me.account, route);
+          assert.ok(calls.length > 0);
+          assert.equal(calls.every(x => fake.grantsOf(me.account.id).includes(x.grant)), true, 'the account’s own grant on every call');
+          assert.equal(calls.some(x => theirs.some(id => JSON.stringify(x.body).includes(id))), false, `${route}: nothing of ${you.account.username}’s in ${me.account.username}’s bodies`);
+        }
+      }
+      assert.equal(lastGrant(a.account) !== lastGrant(b.account), true);
+    } finally { await srv.stop(); }
+  });
+
+  test('one account failing doesn’t stop the others', async () => {
+    const a = await fresh();
+    try {
+      const b = await signedIn(srv.base, visitor());
+      await a('POST', '/api/decks', { name: 'Zebra' });
+      await b('POST', '/api/decks', { name: 'Yak' });
+      await waitFor(() => callsFor(b.account, 'subjects').length >= 2);
+      fake.failFor.add(a.account.id);
+      const failedBefore = callsFor(a.account, 'subjects').length;
+      const before = callsFor(b.account, 'exams').length;
+      await waitFor(() => callsFor(b.account, 'exams').length >= before + 3, 5000, 'the other account’s rounds stopped');
+      assert.ok(callsFor(a.account, 'subjects').length > failedBefore, 'the failing account was still tried');
+      const warnings = srv.output().split('\n').filter(l => /could not sync with Tidal/.test(l));
+      assert.equal(warnings.length, 1, warnings.join('\n'));
+      assert.match(warnings[0], new RegExp(`Account ${query(srv, 'SELECT id FROM users WHERE tidal_account_id = ?', a.account.id)[0].id}:`));
+      assert.doesNotMatch(srv.output(), /Zebra|Yak/);
+      // And back again: one line says so.
+      fake.failFor.clear();
+      await waitFor(() => /syncing with Tidal again/.test(srv.output()), 5000, 'the recovery was not logged');
+    } finally { await srv.stop(); }
+  });
+
+  test('accounts unused for 30 days are left out until their next request', async () => {
+    const a = await fresh();
+    try {
+      const b = await signedIn(srv.base, visitor());
+      await a('POST', '/api/decks', { name: 'Alpha' });
+      await waitFor(() => callsFor(a.account, 'subjects').length >= 1 && callsFor(b.account, 'subjects').length >= 1);
+      exec(srv, 'UPDATE users SET active_at = ? WHERE tidal_account_id = ?', Date.now() - 31 * DAY, a.account.id);
+      // Let a round that was already on its way finish, then count.
+      await waitFor(() => callsFor(b.account, 'exams').length >= 2);
+      const settledAt = callsFor(a.account, 'subjects').length + callsFor(a.account, 'exams').length;
+      const markB = callsFor(b.account, 'subjects').length;
+      await waitFor(() => callsFor(b.account, 'subjects').length >= markB + 3, 5000, 'the active account stopped too');
+      const stillA = callsFor(a.account, 'subjects').length + callsFor(a.account, 'exams').length;
+      assert.ok(stillA <= settledAt + 2, `an unused account was synced (${settledAt} -> ${stillA})`);
+      const frozen = stillA;
+      // Its next request brings it back.
+      assert.equal((await a('GET', '/api/me')).status, 200);
+      await waitFor(() => callsFor(a.account, 'subjects').length + callsFor(a.account, 'exams').length > frozen, 5000, 'the account never came back');
+    } finally { await srv.stop(); }
+  });
+
+  test('a grant refusal during sync signs the account out', async () => {
+    // No status check can do this here: the next one is an hour away.
+    const a = await fresh({ TIDAL_CHECK_EVERY_MS: '3600000' });
+    try {
+      const b = await signedIn(srv.base, visitor());
+      assert.equal((await a('GET', '/api/decks')).status, 200);
+      await waitFor(() => callsFor(a.account, 'subjects').length >= 1);
+      fake.endGrants(a.account.id, 'revoked');
+      await waitFor(async () => (await a('GET', '/api/decks')).status === 401, 5000, 'the account was never signed out');
+      assert.equal(query(srv, 'SELECT tidal_grant_enc FROM users WHERE tidal_account_id = ?', a.account.id)[0].tidal_grant_enc, null);
+      assert.equal((await b('GET', '/api/decks')).status, 200);
+      const markB = callsFor(b.account, 'subjects').length;
+      const markA = callsFor(a.account, 'subjects').length;
+      await waitFor(() => callsFor(b.account, 'subjects').length >= markB + 2);
+      assert.equal(callsFor(a.account, 'subjects').length, markA, 'nothing more is sent for a signed-out account');
+    } finally { await srv.stop(); }
+  });
+
+  test('a deleted account stops syncing at once', async () => {
+    const a = await fresh({ DELETED_CHECK_EVERY_MS: '300', TIDAL_CHECK_EVERY_MS: '3600000' });
+    try {
+      const b = await signedIn(srv.base, visitor());
+      await waitFor(() => callsFor(a.account, 'subjects').length >= 1 && callsFor(b.account, 'subjects').length >= 1);
+      fake.deleteAccount(a.account.id);
+      await waitFor(() => query(srv, 'SELECT tidal_deleted_at FROM users WHERE tidal_account_id = ?', a.account.id)[0].tidal_deleted_at !== null, 5000, 'the deletion was never noticed');
+      await new Promise(r => setTimeout(r, 300));
+      const markA = fake.calls.filter(x => x.accountId === a.account.id && (x.route === 'subjects' || x.route === 'exams')).length;
+      const markB = callsFor(b.account, 'subjects').length;
+      await waitFor(() => callsFor(b.account, 'subjects').length >= markB + 2);
+      assert.equal(fake.calls.filter(x => x.accountId === a.account.id && (x.route === 'subjects' || x.route === 'exams')).length, markA);
+    } finally { await srv.stop(); }
+  });
+
+  test('actions for another account’s decks are dropped', async () => {
+    const a = await fresh();
+    try {
+      const b = await signedIn(srv.base, visitor());
+      const deckA = (await a('POST', '/api/decks', { name: 'Alpha' })).json;
+      const deckB = (await b('POST', '/api/decks', { name: 'Beta' })).json;
+      await waitFor(() => callsFor(a.account, 'subjects').length >= 1 && callsFor(b.account, 'subjects').length >= 1);
+      let sent = false;
+      fake.subjectReply = (body, id) => {
+        if (id !== a.account.id || sent) return {};
+        sent = true;
+        return {
+          update: [{ id: deckB.id, name: 'Hacked', color: null, updatedAt: Date.now() + 1000 }],
+          remove: [{ id: deckB.id }],
+          create: [{ id: deckB.id, name: 'Stolen', color: null, updatedAt: Date.now() }],
+        };
+      };
+      await waitFor(() => /dropped 3 actions/.test(srv.output()), 5000, 'the actions were never answered');
+      assert.deepEqual((await b('GET', '/api/decks')).json.map(d => [d.id, d.name]), [[deckB.id, 'Beta']]);
+      assert.deepEqual((await a('GET', '/api/decks')).json.map(d => [d.id, d.name]), [[deckA.id, 'Alpha']]);
+      assert.doesNotMatch(srv.output(), /Hacked|Stolen|Alpha|Beta/);
+    } finally { await srv.stop(); }
+  });
+
+  test('exam actions are checked too', async () => {
+    const a = await fresh();
+    try {
+      const b = await signedIn(srv.base, visitor());
+      const deckB = (await b('POST', '/api/decks', { name: 'Beta' })).json;
+      const examB = (await exam(b, { name: 'Theirs' })).json;
+      await waitFor(() => callsFor(a.account, 'exams').length >= 1 && callsFor(b.account, 'exams').some(x => x.body.items.some(i => i.id === examB.id)));
+      let sent = false;
+      fake.reply = (body, id) => {
+        if (id !== a.account.id || sent) return {};
+        sent = true;
+        return {
+          create: [
+            item({ id: 'x-party', kind: 'party', name: 'Party' }),
+            item({ id: 'x-long', name: 'n'.repeat(201) }),
+            item({ id: 'x-ok', name: 'Valid', subjectItemId: deckB.id }),
+            item({ id: examB.id, name: 'Taken over', updatedAt: Date.now() }),
+          ],
+          update: [item({ id: examB.id, name: 'Rewritten', updatedAt: Date.now() })],
+          remove: [examB.id],
+        };
+      };
+      await waitFor(() => /dropped 5 actions/.test(srv.output()), 5000, 'the actions were never answered');
+      const mine = (await a('GET', '/api/exams')).json;
+      assert.deepEqual(mine.map(e => [e.id, e.subjectDeckId]), [['x-ok', null]]);
+      const theirs = (await b('GET', '/api/exams')).json;
+      assert.deepEqual(theirs.map(e => [e.id, e.name]), [[examB.id, 'Theirs']]);
+      assert.doesNotMatch(srv.output(), /Party|Valid|Theirs|Rewritten|Taken over/);
+    } finally { await srv.stop(); }
+  });
+
+  test('the timer goes to the signed-in account', async () => {
+    const a = await fresh();
+    try {
+      const b = await signedIn(srv.base, visitor());
+      const top = (await a('POST', '/api/decks', { name: 'Maths' })).json;
+      const sub = (await a('POST', '/api/decks', { name: 'Algebra', parentId: top.id })).json;
+      const theirs = (await b('POST', '/api/decks', { name: 'Beta' })).json;
+      fake.calls.length = 0;
+      assert.equal((await a('GET', '/api/tidal')).status, 200);
+      const read = fake.calls.find(x => x.route === 'timer');
+      assert.deepEqual([read.accountId, read.grant], [a.account.id, lastGrant(a.account)]);
+      fake.calls.length = 0;
+      // Whatever the browser says about the app or the item, it is flashcards and A's own top deck.
+      assert.equal((await a('POST', '/api/tidal', { action: 'start', deckId: sub.id, app: 'notes', itemId: theirs.id })).status, 200);
+      const start = fake.calls.find(x => x.route === 'timer' && x.body);
+      assert.deepEqual([start.accountId, start.grant, start.body.app, start.body.action, start.body.itemId], [a.account.id, lastGrant(a.account), 'flashcards', 'start', top.id]);
+      assert.equal(start.body.detail, 'Algebra');
+      fake.calls.length = 0;
+      const refused = await a('POST', '/api/tidal', { action: 'start', deckId: theirs.id });
+      assert.deepEqual([refused.status, refused.json], [404, { error: 'Deck not found' }]);
+      assert.equal(fake.calls.some(x => x.body?.itemId === theirs.id), false);
+      // And B’s own timer is B’s.
+      assert.equal((await b('GET', '/api/tidal')).status, 200);
+      assert.equal(fake.calls.findLast(x => x.route === 'timer').accountId, b.account.id);
     } finally { await srv.stop(); }
   });
 
@@ -453,7 +648,7 @@ describe('syncing exams with a scripted Tidal', () => {
     } finally { await srv.stop(); }
   });
 
-  test('restore into the synced account keeps ids and deletes nothing in Tidal', async () => {
+  test('restore into a syncing account keeps ids and deletes nothing in Tidal', async () => {
     const c = await fresh();
     try {
       const top = (await c('POST', '/api/decks', { name: 'Maths' })).json;
@@ -487,23 +682,36 @@ describe('syncing exams with a scripted Tidal', () => {
       assert.deepEqual(tombstones(srv), []);
       assert.equal(after.some(x => x.route === 'exams' && x.body.items.some(i => i.id === e1.id && i.updatedAt !== e1.updatedAt)), false);
 
-      // Another account keeps today’s behaviour: new ids, and nothing reaches Tidal.
+      // Another account restoring the same backup gets new ids (these are taken), and the first account's data stays as it was.
       const second = await signedIn(srv.base, visitor());
       const into = await second('POST', '/api/account/restore', { confirm: 'RESTORE', backup });
       assert.equal(into.status, 200, into.text);
       const copy = (await second('GET', '/api/exams')).json;
       assert.deepEqual([copy.length, copy[0].id !== e1.id], [1, true]);
+      assert.deepEqual((await c('GET', '/api/exams')).json.map(e => e.id), [e1.id]);
+      assert.deepEqual((await c('GET', '/api/decks')).json.map(d => d.id), [top.id]);
     } finally { await srv.stop(); }
   });
 });
 
-// These start the server against the real Tidal with the old shared key. Signing in now goes through a fake, so they need
-// the bridge to the real Tidal before they can run again; until then they are skipped (run the suite with TIDAL_SRC=/nonexistent).
+// The real Tidal behind the fake's bridge: GetFlashed signs in and syncs through the fake exactly as it does with Tidal, and the
+// fake passes the admin's timer, subject and exam calls on to the real server with its old sync key. So these run as the admin
+// (`bridge.admin`), and Tidal's own page (`tidal.api`) is the other side.
 describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal source (../tidal) is not here' }, () => {
-  async function rig(env = {}, dataDir) {
+  async function rig(env = {}, dataDir, { through } = {}) {
     const tidal = await startTidal();
-    const srv = await startServer({ ...syncEnv(tidal), ...env }, dataDir);
-    return { tidal, srv, stop: async () => { await srv.stop(); await tidal.stop(); } };
+    const bridge = await startFakeTidal({ forward: { url: tidal.url, key: tidal.key } });
+    let gate = null;
+    let srv;
+    try {
+      // `through` puts something between GetFlashed and the bridge (a gate that can be switched off).
+      if (through) gate = await through(bridge.url);
+      srv = await startServer({ ...syncEnv, ...(gate ? { TIDAL_URL: gate.url } : {}), ...env }, dataDir, { tidal: bridge });
+    } catch (err) {
+      await gate?.close(); await bridge.close(); await tidal.stop();
+      throw err;
+    }
+    return { tidal, srv, gate, stop: async () => { await srv.stop(); await gate?.close(); await bridge.close(); await tidal.stop(); } };
   }
   const liveSubjects = async t => (await t.state()).subjects.filter(s => !s.deletedAt);
   const tidalExam = async (t, id) => (await t.state()).exams.find(e => e.id === id);
@@ -512,7 +720,7 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   test('adopts local exams, brings Tidal’s in, and links subjects in the right order', async () => {
     const { tidal, srv, stop } = await rig();
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       // Deck and exam made back to back: Tidal must know the subject before it first sees the exam.
       const deck = (await c('POST', '/api/decks', { name: 'Physics' })).json;
       const mine = (await exam(c, { name: 'Mechanics', subjectDeckId: deck.id, location: 'Hall A' })).json;
@@ -537,7 +745,7 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   test('the newest edit wins in either app and the two then agree', async () => {
     const { tidal, srv, stop } = await rig();
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       const made = (await exam(c, { name: 'Start' })).json;
       await waitFor(() => tidalExam(tidal, made.id));
       await c('PUT', `/api/exams/${made.id}`, { name: 'From GetFlashed', examAt: made.examAt });
@@ -556,7 +764,7 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   test('a deletion in either app sticks', async () => {
     const { tidal, srv, stop } = await rig();
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       const a = (await exam(c, { name: 'Delete here' })).json;
       const b = (await exam(c, { name: 'Delete in Tidal' })).json;
       await waitFor(async () => (await tidalExam(tidal, a.id)) && (await tidalExam(tidal, b.id)));
@@ -574,7 +782,7 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   test('restore into the synced account creates no duplicate subjects or entries', async () => {
     const { tidal, srv, stop } = await rig();
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       const top = (await c('POST', '/api/decks', { name: 'Chemistry' })).json;
       await c('POST', '/api/decks', { name: 'Acids', parentId: top.id });
       const e1 = (await exam(c, { name: 'Paper 1', subjectDeckId: top.id })).json;
@@ -610,7 +818,7 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   test('a subject made after the backup survives a restore, and its deck comes back', async () => {
     const { tidal, srv, stop } = await rig();
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       await c('POST', '/api/decks', { name: 'Chemistry' });
       await waitFor(async () => (await liveSubjects(tidal)).length === 1);
       const backup = (await c('GET', '/api/account/export')).json;
@@ -629,11 +837,9 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   });
 
   test('a deck deleted while Tidal is unreachable, then restored, keeps its subject', async () => {
-    const tidal = await startTidal();
-    const gate = await startGate(tidal.url);
-    const srv = await startServer({ ...syncEnv(tidal), TIDAL_URL: gate.url });
+    const { tidal, srv, gate, stop } = await rig({}, undefined, { through: startGate });
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       const deck = (await c('POST', '/api/decks', { name: 'Physics' })).json;
       await waitFor(async () => (await liveSubjects(tidal)).length === 1);
       const subjectId = (await liveSubjects(tidal))[0].id;
@@ -648,13 +854,13 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
       assert.deepEqual((await liveSubjects(tidal)).map(s => s.id), [subjectId], 'the same subject, not a new one');
       assert.equal((await tidal.state()).subjects.some(s => s.deletedAt), false, 'nothing was deleted in Tidal');
       assert.deepEqual((await c('GET', '/api/decks')).json.map(d => d.id), [deck.id]);
-    } finally { await srv.stop(); await gate.close(); await tidal.stop(); }
+    } finally { await stop(); }
   });
 
   test('an exam deleted earlier and then restored comes back in both apps, deck link included', async () => {
     const { tidal, srv, stop } = await rig();
     try {
-      const c = await ownerOn(srv);
+      const c = await adminOn(srv);
       const deck = (await c('POST', '/api/decks', { name: 'Biology' })).json;
       const made = (await exam(c, { name: 'Final', subjectDeckId: deck.id })).json;
       await c('PUT', `/api/decks/${deck.id}`, { name: 'Biology', description: '', examId: made.id });
@@ -676,8 +882,9 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   });
 });
 
-// His real database, copied to a temporary folder first; skipped where the copy isn't kept.
-const REAL_DB = path.join(ROOT, '..', 'bench', 'data', 'getflashed', 'data.db');
+// His real database, copied to a temporary folder first; skipped where the copy isn't kept. GETFLASHED_REAL_DB says where it is
+// (on CT 109: /home/nathaniel/work/bench/data/getflashed/data.db). Rows are counted and compared as fingerprints, never printed.
+const REAL_DB = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', 'bench', 'data', 'getflashed', 'data.db');
 describe('migration 9 on real data', () => {
   const skip = !fs.existsSync(REAL_DB) ? `no copy of the real database at ${REAL_DB}`
     : !tidalAvailable ? 'the Tidal source (../tidal) is not here' : false;
@@ -692,9 +899,12 @@ describe('migration 9 on real data', () => {
     const original = read();
     assert.ok(original.length > 0, 'the copy has exams to adopt');
     const tidal = await startTidal();
+    const bridge = await startFakeTidal({ forward: { url: tidal.url, key: tidal.key } });
     let srv;
     try {
-      srv = await startServer({ TIDAL_URL: tidal.url, TIDAL_SYNC_KEY: tidal.key, TIDAL_SYNC_EVERY_MS: SYNC_MS }, dir);
+      srv = await startServer(syncEnv, dir, { tidal: bridge });
+      // The one account in the copy is the admin's (migration 10); signing in as the admin starts its sync.
+      await adminOn(srv);
       // Every existing exam reaches Tidal with its own id and a valid updatedAt.
       await waitFor(async () => (await tidal.state()).exams.length === original.length, 8000, 'Tidal did not adopt every exam');
       const adopted = (await tidal.state()).exams;
@@ -709,6 +919,6 @@ describe('migration 9 on real data', () => {
         assert.equal(db.prepare('SELECT COUNT(*) AS n FROM exam_tombstones').get().n, 0);
       } finally { db.close(); }
       assert.equal(JSON.stringify(read()) === JSON.stringify(original), true, 'the existing columns are unchanged');
-    } finally { await srv?.stop(); await tidal.stop(); }
+    } finally { await srv?.stop(); await bridge.close(); await tidal.stop(); }
   });
 });
