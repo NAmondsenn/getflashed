@@ -60,7 +60,7 @@ describe('sending to webhooks', () => {
 
 describe('reminders', () => {
   test('saving an address: checked, encrypted and never shown in full', async () => {
-    const srv = await startServer({ ALLOW_SIGNUP: 'true' });
+    const srv = await startServer();
     try {
       const c = await signedIn(srv.base, visitor());
       for (const url of ['http://127.0.0.1:8080/topic', 'http://localhost/topic', 'ftp://ntfy.sh/topic']) {
@@ -82,7 +82,7 @@ describe('reminders', () => {
 
   test('the daily message and the day-before-exam reminder go out once each', async () => {
     const hook = await startHookServer();
-    const srv = await startServer({ ALLOW_SIGNUP: 'true', ALLOW_PRIVATE_WEBHOOKS: 'true', REMINDER_CHECK_MS: '100', PUBLIC_URL: 'https://cards.example/' });
+    const srv = await startServer({ ALLOW_PRIVATE_WEBHOOKS: 'true', REMINDER_CHECK_MS: '100', PUBLIC_URL: 'https://cards.example/' });
     try {
       const c = await signedIn(srv.base, visitor());
       const deck = (await c('POST', '/api/decks', { name: 'Bio' })).json;
@@ -123,7 +123,7 @@ describe('reminders', () => {
 
 describe('calendar files', () => {
   test('an exam downloads as an .ics event with an alert the day before', async () => {
-    const srv = await startServer({ ALLOW_SIGNUP: 'true', PUBLIC_URL: 'https://cards.example' });
+    const srv = await startServer({ PUBLIC_URL: 'https://cards.example' });
     try {
       const c = await signedIn(srv.base, visitor());
       const examAt = Date.UTC(2026, 11, 3, 9, 30);

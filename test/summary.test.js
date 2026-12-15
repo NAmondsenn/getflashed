@@ -30,9 +30,8 @@ describe('internal AI summary', () => {
     mock = await startMockProvider();
     tidal = await startFakeTidal();
     srv = await startServer({
-      ALLOW_SIGNUP: 'true', ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url,
-      TIDAL_URL: tidal.url, TIDAL_SYNC_KEY: SYNC_KEY,
-    });
+      ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url, TIDAL_SYNC_KEY: tidal.syncKey,
+    }, undefined, { tidal });
     owner = await signedIn(srv.base, visitor);   // the first account is the synced owner
   });
   after(async () => { await srv.stop(); await mock.close(); await tidal.close(); });
@@ -63,7 +62,7 @@ describe('internal AI summary', () => {
   });
 
   test('404 when syncing is not set up', async () => {
-    const plain = await startServer({ ALLOW_SIGNUP: 'true' });
+    const plain = await startServer();
     try {
       assert.equal((await summary(plain.base, { text: 'x' })).status, 404);
     } finally { await plain.stop(); }
@@ -245,9 +244,8 @@ describe('internal AI summary limit', () => {
     mock = await startMockProvider();
     tidal = await startFakeTidal();
     srv = await startServer({
-      ALLOW_SIGNUP: 'true', ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url,
-      TIDAL_URL: tidal.url, TIDAL_SYNC_KEY: SYNC_KEY,
-    });
+      ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url, TIDAL_SYNC_KEY: tidal.syncKey,
+    }, undefined, { tidal });
     owner = await signedIn(srv.base, visitor);
     await owner('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
   });
@@ -272,9 +270,8 @@ async function setup(env = {}) {
   const mock = await startMockProvider();
   const tidal = await startFakeTidal();
   const srv = await startServer({
-    ALLOW_SIGNUP: 'true', ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url,
-    TIDAL_URL: tidal.url, TIDAL_SYNC_KEY: SYNC_KEY, ...env,
-  });
+    ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url, TIDAL_SYNC_KEY: tidal.syncKey, ...env,
+  }, undefined, { tidal });
   const owner = await signedIn(srv.base, visitor);
   await owner('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
   return { srv, mock, tidal, owner, stop: async () => { await srv.stop(); await mock.close(); await tidal.close(); } };
@@ -467,7 +464,7 @@ describe('internal AI summary: provider unreachable', () => {
   test('a network failure logs the kind of error, never the note or the details', async () => {
     const tidal = await startFakeTidal();
     const closed = `http://127.0.0.1:${await freePort()}`;   // nothing is listening there
-    const srv = await startServer({ ALLOW_SIGNUP: 'true', TIDAL_URL: tidal.url, TIDAL_SYNC_KEY: SYNC_KEY, ANTHROPIC_API_URL: closed, OPENAI_API_URL: closed });
+    const srv = await startServer({ TIDAL_SYNC_KEY: tidal.syncKey, ANTHROPIC_API_URL: closed, OPENAI_API_URL: closed }, undefined, { tidal });
     try {
       const owner = await signedIn(srv.base, visitor);
       await owner('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-any-key', provider: 'anthropic' });

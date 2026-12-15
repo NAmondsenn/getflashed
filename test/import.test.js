@@ -170,7 +170,7 @@ async function importAnki(c, base, bytes, query = '') {
 
 describe('Anki import', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   for (const [format, build] of [['older .apkg (collection.anki2)', legacyPackage], ['current .apkg (zstd collection.anki21b)', modernPackage]]) {
@@ -239,7 +239,7 @@ describe('Anki import', () => {
 
 describe('full account backups', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   test('a backup restores everything into another account, replacing what was there', async () => {
@@ -263,9 +263,9 @@ describe('full account backups', () => {
 
     const b = await signedIn(srv.base, visitor());
     await b('POST', '/api/decks', { name: 'Old stuff' });
-    assert.equal((await b('POST', '/api/account/restore', { password: 'wrong-password', backup })).status, 400);
+    assert.equal((await b('POST', '/api/account/restore', { confirm: 'restore', backup })).status, 400);
     assert.equal((await b('GET', '/api/decks')).json[0].name, 'Old stuff');
-    const restored = await b('POST', '/api/account/restore', { password: b.creds.password, backup });
+    const restored = await b('POST', '/api/account/restore', { confirm: 'RESTORE', backup });
     assert.equal(restored.status, 200, restored.text);
     assert.deepEqual(restored.json, { exams: 1, decks: 2, cards: 4, reviews: 1, images: 1 });
 
@@ -304,7 +304,7 @@ describe('full account backups', () => {
       { ...good, cards: [null] },
     ];
     for (const backup of broken) {
-      const r = await c('POST', '/api/account/restore', { password: c.creds.password, backup });
+      const r = await c('POST', '/api/account/restore', { confirm: 'RESTORE', backup });
       assert.equal(r.status, 400, r.text);
       assert.match(r.json.error, /can’t be restored/);
     }

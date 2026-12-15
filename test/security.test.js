@@ -3,21 +3,17 @@
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-const { ROOT, rnd, tempDir, freePort, startServer, client, signedIn } = require('./helpers');
+const { ROOT, tempDir, freePort, startServer, client, signIn, signedIn } = require('./helpers');
 
 describe('hardened server', () => {
   let srv, A;
-  const alice = { username: 'Alice_' + rnd().slice(0, 4), password: rnd() + rnd() };
 
   before(async () => {
-    srv = await startServer({ ALLOW_SIGNUP: 'true' });
-    A = client(srv.base);
-    const r = await A('POST', '/api/auth/register', alice);
-    assert.equal(r.status, 200, r.text);
+    srv = await startServer();
+    A = await signedIn(srv.base);
   });
   after(() => srv.stop());
 
@@ -59,34 +55,20 @@ describe('hardened server', () => {
     }
   });
 
-  test('session cookie is HttpOnly + SameSite=Lax and is replaced on login (no fixation)', async () => {
+  test('session cookie is HttpOnly + SameSite=Lax and is replaced on sign-in (no fixation)', async () => {
     const c = client(srv.base);
-    const first = await c('POST', '/api/auth/login', alice);
-    assert.equal(first.status, 200);
-    assert.match(first.setCookie, /HttpOnly/i);
-    assert.match(first.setCookie, /SameSite=Lax/i);
+    const first = await signIn(c, srv.base, A.account);
+    assert.equal(first.status, 302);
+    assert.match(first.setCookie, /gf\.sid=[^;]+; Path=\/; Expires=[^;]+; HttpOnly; SameSite=Lax/i);
+    assert.doesNotMatch(first.setCookie, /Domain=/i);
     const before = c.cookie();
-    const again = await c('POST', '/api/auth/login', alice);
-    assert.equal(again.status, 200);
+    const again = await signIn(c, srv.base, A.account);
+    assert.equal(again.status, 302);
     assert.notEqual(c.cookie(), before);
-  });
-
-  test('usernames are case-insensitive: login works, duplicates are refused', async () => {
-    const c = client(srv.base);
-    assert.equal((await c('POST', '/api/auth/login', { ...alice, username: alice.username.toLowerCase() })).status, 200);
-    const dup = await client(srv.base)('POST', '/api/auth/register', { username: alice.username.toUpperCase(), password: rnd() + rnd() });
-    assert.equal(dup.status, 409);
-  });
-
-  test('weak passwords and odd usernames are rejected at sign-up', async () => {
-    const c = client(srv.base);
-    assert.equal((await c('POST', '/api/auth/register', { username: 'bob_' + rnd().slice(0, 4), password: 'short' })).status, 400);
-    assert.equal((await c('POST', '/api/auth/register', { username: 'bad name!', password: rnd() + rnd() })).status, 400);
   });
 
   test('malformed input gets a JSON 400, never a stack trace', async () => {
     const cases = [
-      ['POST', '/api/auth/login', { username: 123, password: 'x' }],
       ['POST', '/api/decks', { name: ['array'] }],
       ['POST', '/api/exams', { name: { a: 1 }, examAt: Date.now() }],
     ];
@@ -107,7 +89,7 @@ describe('hardened server', () => {
     const r = await A('POST', `/api/decks/${deck.id}/generate`, { input: { toString: 1 } });
     assert.equal(r.status, 400);
     assert.equal(srv.proc.exitCode, null, 'server process should still be running');
-    assert.equal((await A('GET', '/api/auth/me')).status, 200);
+    assert.equal((await A('GET', '/api/me')).status, 200);
   });
 
   test('enforces size limits', async () => {
@@ -126,9 +108,9 @@ describe('hardened server', () => {
   test('blocks cross-site state changes (CSRF), including logout', async () => {
     const cross = { 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' };
     assert.equal((await A('POST', '/api/decks', { name: 'csrf' }, cross)).status, 403);
-    assert.equal((await A('POST', '/api/auth/logout', undefined, cross)).status, 403);
+    assert.equal((await A('POST', '/api/logout', undefined, cross)).status, 403);
     assert.equal((await A('POST', '/api/decks', { name: 'x' }, { origin: 'https://evil.example' })).status, 403);
-    assert.equal((await A('GET', '/api/auth/me')).status, 200, 'still signed in');
+    assert.equal((await A('GET', '/api/me')).json.account.id, A.account.id, 'still signed in');
     assert.equal((await A('POST', '/api/decks', { name: 'same' }, { 'sec-fetch-site': 'same-origin' })).status, 200);
   });
 
@@ -141,75 +123,17 @@ describe('hardened server', () => {
   test('other accounts still cannot touch your data', async () => {
     const deck = (await A('POST', '/api/decks', { name: 'Private' })).json;
     const card = (await A('POST', `/api/decks/${deck.id}/cards`, { front: 'f', back: 'b' })).json;
-    const B = client(srv.base);
-    assert.equal((await B('POST', '/api/auth/register', { username: 'b_' + rnd().slice(0, 6), password: rnd() + rnd() })).status, 200);
+    const B = await signedIn(srv.base);
     assert.equal((await B('GET', `/api/decks/${deck.id}/cards`)).status, 404);
     assert.equal((await B('POST', `/api/cards/${card.id}/review`, { rating: 4 })).status, 404);
     assert.equal((await B('DELETE', `/api/decks/${deck.id}`)).status, 404);
   });
 
-  test('password hashing does not stall other requests', async () => {
-    // One thread-pool slot makes this exact on any machine: the pause lets the sign-ins
-    // queue their hashes, so a request that needed a slot would wait behind nearly all of them.
-    const own = await startServer({ UV_THREADPOOL_SIZE: '1' });
-    try {
-      let finished = 0;
-      // Distinct visitor IPs (as cloudflared would report them) so the sign-in limiter stays out of the way.
-      const signIns = Array.from({ length: 8 }, (_, i) => fetch(own.base + '/api/auth/login', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'cf-connecting-ip': `198.51.100.${i + 1}` },
-        body: JSON.stringify({ username: 'nobody_' + i, password: 'wrong-password' }),
-      }).then(r => { finished++; return r; }));
-      await new Promise(r => setTimeout(r, 30));
-      await fetch(own.base + '/api/auth/config');
-      assert.ok(finished < 4, `a trivial request waited for ${finished} of 8 sign-ins to finish hashing`);
-      await Promise.all(signIns);
-    } finally {
-      await own.stop();
-    }
-  });
-
   test('logout ends the session', async () => {
-    const c = client(srv.base);
-    await c('POST', '/api/auth/login', alice);
-    assert.equal((await c('POST', '/api/auth/logout')).status, 200);
-    assert.equal((await c('GET', '/api/auth/me')).status, 401);
-  });
-
-  // Runs last: it exhausts this server's login allowance for 127.0.0.1.
-  test('rate-limits failed sign-ins', async () => {
-    const responses = [];
-    for (let i = 0; i < 12; i++) {
-      responses.push(await client(srv.base)('POST', '/api/auth/login', { username: alice.username, password: 'wrong-' + i }));
-    }
-    const statuses = responses.map(r => r.status);
-    const firstLimited = statuses.indexOf(429);
-    // At most 10 failures per 15 minutes (earlier tests may have used one or two).
-    assert.ok(firstLimited >= 8 && firstLimited <= 10, statuses.join(','));
-    assert.ok(statuses.slice(0, firstLimited).every(s => s === 401), statuses.join(','));
-    assert.ok(statuses.slice(firstLimited).every(s => s === 429), statuses.join(','));
-    assert.match(responses[firstLimited].json.error, /Too many sign-in attempts/);
-    // The right password is refused too while limited, so guessing can't continue.
-    assert.equal((await client(srv.base)('POST', '/api/auth/login', alice)).status, 429);
-  });
-});
-
-describe('sign-up policy', () => {
-  test('by default only the first account can be created', async () => {
-    const srv = await startServer({ ALLOW_SIGNUP: '' });
-    try {
-      assert.deepEqual((await (await fetch(srv.base + '/api/auth/config')).json()), { signupOpen: true });
-      assert.equal((await client(srv.base)('POST', '/api/auth/register', { username: 'owner', password: rnd() + rnd() })).status, 200);
-      assert.deepEqual((await (await fetch(srv.base + '/api/auth/config')).json()), { signupOpen: false });
-      assert.equal((await client(srv.base)('POST', '/api/auth/register', { username: 'stranger', password: rnd() + rnd() })).status, 403);
-    } finally { await srv.stop(); }
-  });
-
-  test('ALLOW_SIGNUP=false closes sign-up entirely', async () => {
-    const srv = await startServer({ ALLOW_SIGNUP: 'false' });
-    try {
-      assert.equal((await client(srv.base)('POST', '/api/auth/register', { username: 'owner', password: rnd() + rnd() })).status, 403);
-    } finally { await srv.stop(); }
+    const c = await signedIn(srv.base);
+    assert.equal((await c('POST', '/api/logout')).status, 200);
+    assert.equal((await c('GET', '/api/me')).json.account, null);
+    assert.equal((await c('GET', '/api/decks')).status, 401);
   });
 });
 
@@ -224,28 +148,9 @@ describe('startup', () => {
     assert.equal(code, 1);
   });
 
-  test('accounts with an old bcrypt hash can sign in and are upgraded to scrypt', async () => {
-    const first = await startServer({ ALLOW_SIGNUP: 'true' });
-    await client(first.base)('POST', '/api/auth/register', { username: 'oldtimer', password: rnd() + rnd() });
-    await first.stop();
-    const password = 'old-bcrypt-password';
-    const db = new Database(path.join(first.dataDir, 'data.db'));
-    db.prepare("UPDATE users SET password_hash = ? WHERE username = 'oldtimer'").run(require('bcryptjs').hashSync(password, 10));
-    db.close();
-
-    const second = await startServer({}, first.dataDir);
-    try {
-      assert.equal((await client(second.base)('POST', '/api/auth/login', { username: 'oldtimer', password: 'wrong-password' })).status, 401);
-      assert.equal((await client(second.base)('POST', '/api/auth/login', { username: 'oldtimer', password })).status, 200);
-    } finally { await second.stop(); }
-    const check = new Database(path.join(first.dataDir, 'data.db'), { readonly: true });
-    assert.match(check.prepare("SELECT password_hash FROM users WHERE username = 'oldtimer'").get().password_hash, /^scrypt\$/);
-    check.close();
-  });
-
   test('removes secrets that older versions stored in the database', async () => {
-    const first = await startServer({ ALLOW_SIGNUP: 'true' });
-    await client(first.base)('POST', '/api/auth/register', { username: 'legacy', password: rnd() + rnd() });
+    const first = await startServer();
+    await signedIn(first.base);
     await first.stop();
 
     const db = new Database(path.join(first.dataDir, 'data.db'));
@@ -265,8 +170,8 @@ describe('startup', () => {
 
 describe('npm run backup', () => {
   test('leaves signed-in sessions out of the backup and the live database alone', async () => {
-    const srv = await startServer({ ALLOW_SIGNUP: 'true' });
-    await signedIn(srv.base);   // registering signs in, so there is an auth_sessions row
+    const srv = await startServer();
+    await signedIn(srv.base);   // signing in leaves an auth_sessions row
     await srv.stop();
 
     const count = (file, table) => {

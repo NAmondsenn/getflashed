@@ -10,11 +10,12 @@ const path = require('path');
 const { Worker } = require('worker_threads');
 const Scheduler = require('./public/scheduler.js');
 const Notes = require('./public/notes.js');
-const { hashPassword, verifyPassword, needsRehash, passwordProblem, DUMMY_HASH } = require('./lib/passwords.js');
 const { MIN_REVIEWS: MIN_OPTIMIZE_REVIEWS } = require('./lib/fsrs-optimizer.js');
 const { readPackage, AnkiError } = require('./lib/anki.js');
 const webhooks = require('./lib/webhooks.js');
 const { createTidalSync, isColor } = require('./lib/tidal-sync.js');
+const { createTidalClient, isAccount } = require('./lib/tidal-client.js');
+const { FLOW_COOKIE, FLOW_MAX_AGE_S, B64_32, newFlow, readFlow, readCookie } = require('./lib/auth-flow.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
@@ -30,7 +31,6 @@ const BACKUP_DIR        = process.env.BACKUP_DIR ? path.resolve(__dirname, proce
 const BACKUP_KEEP       = Number.isFinite(parseInt(process.env.BACKUP_KEEP, 10)) ? parseInt(process.env.BACKUP_KEEP, 10) : 14;
 const SESSION_SECRET    = process.env.SESSION_SECRET || '';
 const DATA_KEY_HEX      = process.env.DATA_KEY || '';
-const ALLOW_SIGNUP      = process.env.ALLOW_SIGNUP;   // 'true' | 'false' | unset = first account only
 const ANTHROPIC_MODEL   = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
 // Only the note summary uses this one: it reads pictures and handwriting, so it gets a stronger model.
 const ANTHROPIC_SUMMARY_MODEL = process.env.ANTHROPIC_SUMMARY_MODEL || 'claude-sonnet-5-5';
@@ -58,6 +58,9 @@ const REMINDER_CHECK_MS = Number(process.env.REMINDER_CHECK_MS) || 60 * 1000;   
 const AI_TIMEOUT_MS     = 90 * 1000;
 const DAY_MS            = 86400000;
 const MINUTE_MS         = 60 * 1000;
+// Restoring a backup replaces everything, so it needs a sign-in through Tidal this recent.
+const RECENT_SIGN_IN_MS = 10 * MINUTE_MS;
+const SESSION_MS        = 90 * DAY_MS;
 const SERVER_TZ         = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 if (SESSION_SECRET.length < 32 || !/^[0-9a-f]{64}$/i.test(DATA_KEY_HEX)) {
@@ -83,7 +86,6 @@ if (settingProblems.length) {
 
 // Upper bounds on everything users can store, so nobody can fill the disk.
 const LIMITS = {
-  username:      32,
   deckName:      100,
   deckDesc:      1000,
   cardSide:      10000,
@@ -484,6 +486,7 @@ const tidalSync = createTidalSync({
   everyMs: Number(process.env.TIDAL_SYNC_EVERY_MS) || undefined,
   examLimits: { name: LIMITS.examName, location: LIMITS.examLocation, notes: LIMITS.examNotes },
 });
+const tidal = createTidalClient({ url: TIDAL_URL, key: TIDAL_APP_KEY });
 dailyBackup();
 setInterval(dailyBackup, 60 * MINUTE_MS).unref();
 
@@ -522,7 +525,7 @@ class SessionStore extends session.Store {
   }
   static expiry(sess) {
     const e = sess?.cookie?.expires;
-    return e ? new Date(e).getTime() : Date.now() + 14 * DAY_MS;
+    return e ? new Date(e).getTime() : Date.now() + SESSION_MS;
   }
   run(cb, fn) {
     let result;
@@ -562,8 +565,28 @@ app.use(helmet({
   strictTransportSecurity: { maxAge: 180 * 24 * 60 * 60, includeSubDomains: false },
 }));
 
-// API requests skip the static files: looking for one takes a thread-pool slot, and while
-// sign-ins are hashing passwords every slot can be busy, so API calls would wait behind them.
+// The session cookie is host-only (never a Domain), HttpOnly and SameSite=Lax, kept 90 days from the last visit.
+// secure: 'auto' marks it Secure whenever the request arrived over HTTPS (e.g. through the Cloudflare tunnel)
+// while still working on http://localhost.
+const SESSION_COOKIE = 'gf.sid';
+const sessionMiddleware = session({
+  name: SESSION_COOKIE,
+  store: sessionStore,
+  secret: SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  rolling: true,
+  cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: SESSION_MS },
+});
+
+// Signing in through Tidal (the handlers are in the Auth section below). These come before the static files so
+// nothing in public/ can answer them, and the callback carries the session middleware itself because it starts a session.
+// The limiters are defined further down, hence the wrappers.
+app.get('/auth/start', (req, res, next) => authStartLimiter(req, res, next), authStart);
+app.get('/auth/callback', (req, res, next) => authCallbackLimiter(req, res, next), sessionMiddleware, authCallback);
+
+// API requests skip the static files: looking for one takes a thread-pool slot, so a busy pool
+// would make API calls wait behind them.
 const publicFiles = express.static(path.join(__dirname, 'public'));
 app.use((req, res, next) => (req.path.startsWith('/api/') ? next() : publicFiles(req, res, next)));
 // Browser libraries are served from node_modules (pinned by package-lock.json)
@@ -597,18 +620,7 @@ app.use('/api/decks/:id/cards/bulk', express.json({ limit: '2mb' }));
 app.use('/api/account/restore',      express.json({ limit: `${Math.ceil(MEDIA_QUOTA_MB * 1.4) + 100}mb` }));
 app.use(express.json({ limit: '100kb' }));
 
-const SESSION_COOKIE = 'gf.sid';
-app.use(session({
-  name: SESSION_COOKIE,
-  store: sessionStore,
-  secret: SESSION_SECRET,
-  resave: false,
-  saveUninitialized: false,
-  rolling: true,
-  // secure: 'auto' marks the cookie Secure whenever the request arrived over HTTPS
-  // (e.g. through the Cloudflare tunnel) while still working on http://localhost.
-  cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 14 * DAY_MS },
-}));
+app.use(sessionMiddleware);
 
 // Browsers label where a request came from. Refuse state changes that didn't come
 // from this app's own pages (CSRF), including bodiless ones like logout.
@@ -647,17 +659,16 @@ const limiter = (windowMs, limit, message, extra = {}) => rateLimit({
   ...extra,
 });
 const apiLimiter          = limiter(60 * 1000, 300, 'Too many requests. Slow down a little.');
-const loginIpLimiter      = limiter(15 * 60 * 1000, 10, 'Too many sign-in attempts. Try again in 15 minutes.',
-  { skipSuccessfulRequests: true });
-const loginAccountLimiter = limiter(60 * 60 * 1000, 20, 'Too many sign-in attempts for this account. Try again later.', {
-  skipSuccessfulRequests: true,
-  keyGenerator: req => 'account:' + String(req.body?.username ?? '').trim().toLowerCase().slice(0, 64),
+// Sign-in through Tidal: 30 starts and 30 callbacks per address in 15 minutes, each with a counter of its own. A
+// refusal is a redirect to the front page like every other failure, since these are page navigations, not API calls.
+const authLimiter = () => limiter(15 * 60 * 1000, 30, 'Too many sign-in attempts.', {
+  handler: (req, res) => {
+    console.log('Sign-in through Tidal failed: too many attempts from one address.');
+    res.set('Cache-Control', 'no-store').redirect('/?signin=failed');
+  },
 });
-const registerLimiter     = limiter(60 * 60 * 1000, 5, 'Too many accounts created. Try again later.');
-const passwordLimiter     = limiter(15 * 60 * 1000, 10, 'Too many password attempts. Try again in 15 minutes.', {
-  skipSuccessfulRequests: true,
-  keyGenerator: req => 'user:' + req.session.userId,
-});
+const authStartLimiter    = authLimiter();
+const authCallbackLimiter = authLimiter();
 // The internal summary route has no session; it passes the owner's id as aiUserId, so it
 // counts against the same 30 as that owner's other AI calls.
 const generateLimiter     = limiter(60 * 60 * 1000, 30, 'AI generation limit reached. Try again in an hour.', {
@@ -668,8 +679,22 @@ app.use('/api', sameOriginOnly, apiLimiter, timeZone);
 
 const uid = () => crypto.randomBytes(8).toString('hex');
 
+// The signed-in user's row, or null: the session must name a user and the Tidal account that user is. A session that
+// doesn't (one from before sign-in moved to Tidal, or for a row that has gone) is no session.
+function sessionUser(req) {
+  const { userId, accountId } = req.session ?? {};
+  if (!userId || !accountId) return null;
+  const user = db.prepare('SELECT id, username, tidal_account_id, tidal_status FROM users WHERE id = ?').get(userId);
+  return user && user.tidal_account_id === accountId ? user : null;
+}
+
+// Only an approved account gets past this: a waiting (or declined) one reaches /api/me and sign-out, nothing else.
+// The status is Tidal's, as the last sign-in or status check left it.
+const NOT_APPROVED = { pending: 'Your account is waiting for approval.', declined: 'This account was not approved.' };
 const requireAuth = (req, res, next) => {
-  if (!req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
+  const user = sessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Not authenticated' });
+  if (user.tidal_status !== 'approved') return res.status(403).json({ error: NOT_APPROVED[user.tidal_status] ?? NOT_APPROVED.pending });
   next();
 };
 
@@ -734,11 +759,6 @@ function idList(ids) {
   if (ids.length > LIMITS.cardIds) fail(400, `Too many cards selected (max ${LIMITS.cardIds})`);
   if (!ids.every(id => typeof id === 'string' && id.length <= 64)) fail(400, 'Invalid card id');
   return JSON.stringify(ids);
-}
-
-function checkNewPassword(password) {
-  const problem = passwordProblem(password);
-  if (problem) fail(400, problem);
 }
 
 // ── Mappers ───────────────────────────────────────────────────────────────────
@@ -985,21 +1005,114 @@ function updateNote(noteId, userId, note) {
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
-// By default only the first account can be created; after that sign-up is closed
-// unless ALLOW_SIGNUP=true.
-function signupOpen() {
-  if (ALLOW_SIGNUP === 'true')  return true;
-  if (ALLOW_SIGNUP === 'false') return false;
-  return !db.prepare('SELECT 1 FROM users LIMIT 1').get();
+// Sign-in is only through Tidal (section 13.2 of the accounts design). A GetFlashed row is made the first time a Tidal
+// account signs in; its password_hash is one that can never match, so the previous version can't sign it in.
+
+const VIAS = new Set(['password', 'google', 'signup']);
+
+// The flow cookie lives on /auth only, host-only (no Domain), and Secure whenever the request came over HTTPS.
+const flowCookieOptions = req => ({ httpOnly: true, sameSite: 'lax', secure: req.secure, path: '/auth' });
+
+/** Whether two strings are equal without the time taken showing how much of them matched (both are hashed to one length first). */
+function sameText(a, b) {
+  const digest = v => crypto.createHash('sha256').update(String(v)).digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
 }
 
-// A fresh session id on every sign-in, so an id planted before login is useless after it.
-function startSession(req, userId, username) {
+// GET /auth/start?via=password|google|signup: a fresh state and PKCE verifier go into the signed flow cookie, and the
+// browser goes to Tidal with the state and the challenge (never the verifier).
+function authStart(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const via = req.query.via;
+  if (typeof via !== 'string' || !VIAS.has(via)) {
+    console.log('Sign-in through Tidal failed: the sign-in method was not one of password, google or signup.');
+    return res.redirect('/?signin=failed');
+  }
+  const flow = newFlow(SESSION_SECRET);
+  res.cookie(FLOW_COOKIE, flow.cookie, { ...flowCookieOptions(req), maxAge: FLOW_MAX_AGE_S * 1000 });
+  res.redirect(`${TIDAL_PUBLIC_URL}/connect?app=flashcards&state=${flow.state}&code_challenge=${flow.challenge}&via=${via}`);
+}
+
+// GET /auth/callback?code&state: the state must match the flow cookie from this browser (so a code someone else
+// started can't be pushed into it), the code is swapped with Tidal together with the verifier (so a stolen code is no
+// use alone), and only then does a session start. Every failure is a redirect to /?signin=failed; the reason is logged,
+// never shown, and never holds the code, the state or the grant.
+async function authCallback(req, res) {
+  res.set('Cache-Control', 'no-store');
+  // The flow is single use whatever happens next.
+  res.clearCookie(FLOW_COOKIE, flowCookieOptions(req));
+  const failed = reason => {
+    console.log(`Sign-in through Tidal failed: ${reason}.`);
+    res.redirect('/?signin=failed');
+  };
+
+  const flow = readFlow(SESSION_SECRET, readCookie(req, FLOW_COOKIE));
+  if (!flow) return failed('no valid sign-in was started in this browser');
+  const { code, state } = req.query;
+  if (typeof state !== 'string' || !sameText(state, flow.state)) return failed('the state did not match');
+  if (typeof code !== 'string' || !B64_32.test(code)) return failed('the code was missing or malformed');
+
+  let reply;
+  try {
+    reply = await tidal.token(code, flow.verifier);
+  } catch (err) {
+    return failed(err.message);
+  }
+  if (!reply) return failed('Tidal did not accept the code');
+  const { account, grant } = reply;
+  if (!isAccount(account)) return failed('Tidal sent an account that is not usable');
+  if (!B64_32.test(grant)) return failed('Tidal sent a grant that is not usable');
+  if (account.status === 'declined') return failed('the account was not approved');
+
+  try {
+    await startSession(req, upsertTidalUser(account, grant, Date.now()));
+  } catch (err) {
+    console.error('Sign-in through Tidal: the account could not be saved:', err);
+    return failed('the account could not be saved');
+  }
+  res.redirect('/');
+}
+
+// The GetFlashed user for a Tidal account, made the first time it signs in and kept in step with Tidal after that.
+// Returns the row ({ id, username, tidal_account_id }). The grant is stored encrypted, the newest only.
+// A Tidal username another row already has (names are unique whatever their case) gives a new row
+// "<username>~<first 6 characters of the account id>"; an existing row keeps the name it has.
+function upsertTidalUser(account, grant, now) {
+  const enc = encryptSecret(grant);
+  const taken = (username, exceptId) => db.prepare('SELECT 1 FROM users WHERE username = ? COLLATE NOCASE AND id != ?').get(username, exceptId ?? 0);
+  return db.transaction(() => {
+    const existing = db.prepare('SELECT id, username FROM users WHERE tidal_account_id = ?').get(account.id);
+    let id = existing?.id;
+    let username;
+    if (existing) {
+      username = taken(account.username, existing.id) ? existing.username : account.username;
+      db.prepare(`UPDATE users SET username = ?, display_name = ?, tidal_status = ?, tidal_role = ?, tidal_grant_enc = ?,
+        tidal_checked_at = ?, active_at = ? WHERE id = ?`)
+        .run(username, account.displayName, account.status, account.role, enc, now, now, id);
+    } else {
+      username = account.username;
+      for (const length of [6, 12, account.id.length]) {
+        if (!taken(username)) break;
+        username = `${account.username}~${account.id.slice(0, length)}`;
+      }
+      id = db.prepare(`INSERT INTO users (username, password_hash, created_at, tidal_account_id, display_name, tidal_status, tidal_role,
+        tidal_grant_enc, tidal_checked_at, active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(username, unmatchableHash(), now, account.id, account.displayName, account.status, account.role, enc, now, now).lastInsertRowid;
+    }
+    return { id: Number(id), username, tidal_account_id: account.id };
+  })();
+}
+
+// A fresh session id on every sign-in, so an id planted before sign-in is useless after it. The session holds the
+// GetFlashed user, the Tidal account id and when the sign-in happened (restore asks for a recent one).
+function startSession(req, user) {
   return new Promise((resolve, reject) => {
     req.session.regenerate(err => {
       if (err) return reject(err);
-      req.session.userId   = userId;
-      req.session.username = username;
+      req.session.userId   = user.id;
+      req.session.username = user.username;
+      req.session.accountId = user.tidal_account_id;
+      req.session.signedInAt = Date.now();
       resolve();
     });
   });
@@ -1014,87 +1127,69 @@ function endSession(req, res) {
   });
 }
 
+// Whether the user is the admin's account. It goes by the Tidal account id in this server's own settings, so it never
+// depends on what Tidal says right now.
+const isAdmin = userId => db.prepare('SELECT tidal_account_id FROM users WHERE id = ?').get(userId)?.tidal_account_id === TIDAL_ADMIN_ACCOUNT_ID;
+
+// Ends every session the user has, and forgets their grant.
+function endAccountSessions(userId) {
+  db.transaction(() => {
+    db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(userId);
+    db.prepare('UPDATE users SET tidal_grant_enc = NULL WHERE id = ?').run(userId);
+  })();
+}
+
+// What the page asks about itself: who is signed in (or null), and where Tidal is for the sign-in buttons.
+function meReply(userId) {
+  const u = userId == null ? null : db.prepare('SELECT username, display_name, tidal_account_id, tidal_status, tidal_role FROM users WHERE id = ?').get(userId);
+  return {
+    account: u ? { id: u.tidal_account_id, username: u.username, displayName: u.display_name ?? u.username, status: u.tidal_status, role: u.tidal_role } : null,
+    tidalUrl: TIDAL_PUBLIC_URL,
+  };
+}
+
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
-app.get('/api/auth/config', (req, res) => {
-  res.json({ signupOpen: signupOpen() });
+// Never cached, and never an error for a visitor: without a session (or with one left from before this version) the
+// answer is { account: null }, which shows the sign-in page.
+app.get('/api/me', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(meReply(sessionUser(req)?.id));
 });
 
-app.post('/api/auth/register', registerLimiter, async (req, res) => {
-  if (!signupOpen()) fail(403, 'Sign-ups are closed on this server');
-  const { username: rawUsername, password } = req.body ?? {};
-  const username = textField(rawUsername, 'Username', { max: LIMITS.username });
-  if (!/^[a-z0-9_.-]{3,32}$/i.test(username)) fail(400, 'Username must be 3–32 letters, numbers, dots, dashes or underscores');
-  checkNewPassword(password);
-  const hash = await hashPassword(password);
-  if (!signupOpen()) fail(403, 'Sign-ups are closed on this server');   // re-check after the await
-  let id;
-  try {
-    id = db.prepare('INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)')
-      .run(username, hash, Date.now()).lastInsertRowid;
-  } catch (e) {
-    if (e.code === 'SQLITE_CONSTRAINT_UNIQUE') fail(409, 'Username already taken');
-    throw e;
-  }
-  await startSession(req, id, username);
-  res.json({ id, username });
-});
-
-app.post('/api/auth/login', loginIpLimiter, loginAccountLimiter, async (req, res) => {
-  const { username: rawUsername, password } = req.body ?? {};
-  const username = textField(rawUsername, 'Username', { max: 200 });
-  if (typeof password !== 'string' || !password) fail(400, 'Password required');
-  if (password.length > 1024) fail(401, 'Invalid username or password');
-  // Exact-case match first, in case an old database holds names that differ only by case.
-  const user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE ORDER BY username = ? DESC LIMIT 1')
-    .get(username, username);
-  const ok = await verifyPassword(password, user ? user.password_hash : DUMMY_HASH);
-  if (!user || !ok) fail(401, 'Invalid username or password');
-  if (needsRehash(user.password_hash)) {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(password), user.id);
-  }
-  await startSession(req, user.id, user.username);
-  res.json({ id: user.id, username: user.username });
-});
-
-app.post('/api/auth/logout', async (req, res) => {
+// Ends this device's session only. A waiting account can sign out too.
+app.post('/api/logout', async (req, res) => {
   await endSession(req, res);
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', (req, res) => {
-  if (!req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
-  res.json({ id: req.session.userId, username: req.session.username });
-});
-
 // ── Account ───────────────────────────────────────────────────────────────────
-async function confirmPassword(userId, password) {
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  if (!user) fail(401, 'Not authenticated');
-  if (typeof password !== 'string' || !password || password.length > 1024 || !(await verifyPassword(password, user.password_hash))) {
-    fail(400, 'Current password is incorrect');
-  }
-  return user;
-}
-
-app.post('/api/account/password', requireAuth, passwordLimiter, async (req, res) => {
-  const { currentPassword, newPassword } = req.body ?? {};
-  const user = await confirmPassword(req.session.userId, currentPassword);
-  checkNewPassword(newPassword);
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(newPassword), user.id);
-  sessionStore.destroyOthers(user.id, req.sessionID);
-  await startSession(req, user.id, user.username);
-  res.json({ ok: true });
-});
-
 app.post('/api/account/sign-out-others', requireAuth, (req, res) => {
   res.json({ signedOut: sessionStore.destroyOthers(req.session.userId, req.sessionID) });
 });
 
-app.delete('/api/account', requireAuth, passwordLimiter, async (req, res) => {
-  const user = await confirmPassword(req.session.userId, req.body?.password);
-  db.prepare('DELETE FROM users WHERE id = ?').run(user.id);   // cascades to everything the user owns
-  await endSession(req, res);
+// "Delete my GetFlashed data": the decks (and their cards), answers, exams, pictures and settings go, back to what a new
+// account has. The account itself is Tidal's, so the row, the sign-in and the grant stay; and Tidal is told nothing
+// (subjects are shared with Notes: they come back as empty decks at the next round).
+function deleteUserData(userId) {
+  db.transaction(() => {
+    db.prepare('DELETE FROM decks WHERE user_id = ?').run(userId);   // cascades to the cards and sub-decks
+    db.prepare('DELETE FROM reviews WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM exams WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM exam_tombstones WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM media WHERE user_id = ?').run(userId);
+    db.prepare(`UPDATE users SET new_per_day = 20, desired_retention = ?, fsrs_params = NULL, fsrs_optimized_at = NULL,
+        api_key_enc = NULL, api_provider = 'anthropic',
+        reminder_url_enc = NULL, reminder_service = 'ntfy', reminder_time = '', reminder_tz = NULL, reminder_exams = 1,
+        reminder_last_day = NULL, reminder_error = NULL
+      WHERE id = ?`).run(Scheduler.CONFIG.defaultRetention, userId);
+  })();
+  optimizeJobs.delete(userId);
+}
+
+app.delete('/api/account', requireAuth, (req, res) => {
+  if (req.body?.confirm !== 'DELETE') fail(400, 'Type DELETE to confirm');
+  deleteUserData(req.session.userId);
   res.json({ ok: true });
 });
 
@@ -1325,10 +1420,12 @@ app.get('/api/account/export', requireAuth, (req, res) => {
   res.json(exportAccount(req.session.userId));
 });
 
-// { password, backup }: replaces everything in the account with the backup. The server's
-// database is copied first, so even this can be undone from the backups folder.
-app.post('/api/account/restore', requireAuth, passwordLimiter, async (req, res) => {
-  await confirmPassword(req.session.userId, req.body?.password);
+// { confirm: 'RESTORE', backup }: replaces everything in the account with the backup. It also needs a sign-in through
+// Tidal in the last 10 minutes. The server's database is copied first, so even this can be undone from the backups folder.
+app.post('/api/account/restore', requireAuth, async (req, res) => {
+  if (req.body?.confirm !== 'RESTORE') fail(400, 'Type RESTORE to confirm');
+  const since = Date.now() - (Number.isFinite(req.session.signedInAt) ? req.session.signedInAt : -Infinity);
+  if (!(since >= 0 && since <= RECENT_SIGN_IN_MS)) return res.status(403).json({ error: 'Sign in again to restore.' });
   backupDatabase(`pre-restore-${stamp()}-${Date.now()}.db`);
   res.json(restoreAccount(req.session.userId, req.body?.backup));
 });
@@ -1593,8 +1690,10 @@ app.post('/api/media', requireAuth, express.raw({ type: () => true, limit: LIMIT
 });
 
 app.get('/media/:id', (req, res) => {
-  if (!req.session.userId) return res.status(401).type('text/plain').send('Not signed in');
-  const image = db.prepare('SELECT mime, data FROM media WHERE id = ? AND user_id = ?').get(req.params.id, req.session.userId);
+  const user = sessionUser(req);
+  if (!user) return res.status(401).type('text/plain').send('Not signed in');
+  if (user.tidal_status !== 'approved') return res.status(403).type('text/plain').send('Not approved');
+  const image = db.prepare('SELECT mime, data FROM media WHERE id = ? AND user_id = ?').get(req.params.id, user.id);
   if (!image) return res.status(404).type('text/plain').send('Not found');
   res.set({
     'Content-Type': image.mime,

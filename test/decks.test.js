@@ -26,7 +26,7 @@ const fetchImage = (c, url) => fetch(c.base + url, { headers: c.cookie() ? { coo
 
 describe('sub-decks', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   async function tree(c) {
@@ -120,7 +120,7 @@ describe('sub-decks', () => {
 
 describe('images', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true', MEDIA_QUOTA_MB: '0.002' }); });   // about 2 kB each
+  before(async () => { srv = await startServer({ MEDIA_QUOTA_MB: '0.002' }); });   // about 2 kB each
   after(() => srv.stop());
   const account = async () => Object.assign(await signedIn(srv.base, visitor()), { base: srv.base });
 
@@ -177,7 +177,7 @@ describe('images', () => {
     db.close();
 
     await srv.stop();   // the clean-up runs when the server starts, and then daily
-    srv = await startServer({ ALLOW_SIGNUP: 'true', MEDIA_QUOTA_MB: '0.002' }, dir);
+    srv = await startServer({ MEDIA_QUOTA_MB: '0.002' }, dir);
     const check = new Database(path.join(dir, 'data.db'), { readonly: true });
     const left = check.prepare('SELECT id FROM media WHERE id IN (?, ?, ?)').all(used.id, unused.id, recent.id).map(r => r.id).sort();
     check.close();

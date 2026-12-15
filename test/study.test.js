@@ -4,17 +4,21 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawnSync } = require('node:child_process');
 const Database = require('better-sqlite3');
 const bcrypt = require('bcryptjs');
 const S = require('../public/scheduler.js');
-const { startServer, client, signedIn, startMockProvider, tempDir, rnd } = require('./helpers');
+const { startServer, signedIn, startMockProvider, tempDir } = require('./helpers');
 
 const TZ = 'Europe/London';
 let ipCounter = 0;
 // A distinct visitor address per client keeps the per-IP rate limits out of the way.
 const visitor = (tz = TZ) => ({ 'cf-connecting-ip': `203.0.113.${++ipCounter}`, 'x-timezone': tz });
 const cid = () => crypto.randomBytes(12).toString('hex');
+// The GetFlashed user id of a client signed in through the fake Tidal.
+function userIdOf(srv, c) {
+  const db = new Database(path.join(srv.dataDir, 'data.db'), { readonly: true });
+  try { return db.prepare('SELECT id FROM users WHERE tidal_account_id = ?').get(c.account.id).id; } finally { db.close(); }
+}
 
 async function deckWithCards(c, n, name = 'Deck') {
   const deck = (await c('POST', '/api/decks', { name })).json;
@@ -27,7 +31,7 @@ const answer = (c, cardId, rating, extra = {}) =>
 
 describe('studying', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   test('new cards are not counted as due, and the daily new-card limit applies', async () => {
@@ -113,7 +117,7 @@ describe('studying', () => {
   test('streak and "today" follow the learner\'s time zone', async () => {
     const tz = 'Australia/Sydney';
     const c = await signedIn(srv.base, visitor(tz));
-    const me = (await c('GET', '/api/auth/me')).json;
+    const me = { id: userIdOf(srv, c) };
     const db = new Database(path.join(srv.dataDir, 'data.db'));
     const insert = db.prepare(`INSERT INTO reviews (card_id, user_id, rating, kind, prev_interval, new_interval, ts)
       VALUES (NULL, ?, 3, 'review', 1, 2, ?)`);
@@ -141,13 +145,13 @@ describe('studying', () => {
 
 describe('stats page', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   test('activity, streaks, retention, forecast, buttons, time, decks and most-forgotten cards', async () => {
     const tz = 'America/New_York';
     const c = await signedIn(srv.base, visitor(tz));
-    const me = (await c('GET', '/api/auth/me')).json;
+    const me = { id: userIdOf(srv, c) };
     const deck = await deckWithCards(c, 3);
     const [a, b, d] = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
     const now = Date.now();
@@ -187,7 +191,7 @@ describe('stats page', () => {
 
 describe('notes and card types', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   const note = (c, deckId, body) => c('POST', `/api/decks/${deckId}/notes`, body);
@@ -228,7 +232,7 @@ describe('notes and card types', () => {
 
   test('cards of the same note are never studied on the same day', async () => {
     const c = await signedIn(srv.base, visitor());
-    const me = (await c('GET', '/api/auth/me')).json;
+    const me = { id: userIdOf(srv, c) };
     const deck = (await c('POST', '/api/decks', { name: 'Siblings' })).json;
     const rev = (await note(c, deck.id, { template: 'reverse', front: 'hund', back: 'dog' })).json;
     await note(c, deck.id, { template: 'cloze', front: '{{c1::Paris}} is the capital of {{c2::France}}' });
@@ -307,7 +311,7 @@ describe('notes and card types', () => {
 
 describe('exam-aware pacing', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   // An exam at 10:00 on the study day `days` from today, so `days` study days are left before it.
@@ -367,7 +371,7 @@ describe('exam-aware pacing', () => {
 
 describe('personal scheduling (FSRS)', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   const waitForJob = async c => {
@@ -412,7 +416,7 @@ describe('personal scheduling (FSRS)', () => {
   test('optimising fits parameters to a long history, and can be reset', async () => {
     const c = await signedIn(srv.base, visitor());
     const deck = await deckWithCards(c, 400);
-    const me = (await c('GET', '/api/auth/me')).json;
+    const me = { id: userIdOf(srv, c) };
     const ids = (await c('GET', `/api/decks/${deck.id}/cards`)).json.map(x => x.id);
     // A synthetic learner whose memories last clearly longer than the FSRS defaults expect.
     // The cards held back for testing are picked by their (random) ids, so the difference
@@ -463,7 +467,7 @@ describe('personal scheduling (FSRS)', () => {
 
 describe('data integrity', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
   test('deleting cards keeps the study history', async () => {
@@ -539,57 +543,30 @@ describe('data integrity', () => {
 
 describe('account', () => {
   let srv;
-  before(async () => { srv = await startServer({ ALLOW_SIGNUP: 'true' }); });
+  before(async () => { srv = await startServer(); });
   after(() => srv.stop());
 
-  test('changing the password signs out other sessions', async () => {
-    const a = await signedIn(srv.base, visitor());
-    const other = client(srv.base, visitor());
-    assert.equal((await other('POST', '/api/auth/login', a.creds)).status, 200);
-    const newPassword = rnd() + rnd();
-    assert.equal((await a('POST', '/api/account/password', { currentPassword: 'wrong-password', newPassword })).status, 400);
-    assert.equal((await a('POST', '/api/account/password', { currentPassword: a.creds.password, newPassword: 'short' })).status, 400);
-    assert.equal((await a('POST', '/api/account/password', { currentPassword: a.creds.password, newPassword })).status, 200);
-    assert.equal((await a('GET', '/api/auth/me')).status, 200);
-    assert.equal((await other('GET', '/api/auth/me')).status, 401);
-    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', a.creds)).status, 401);
-    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', { ...a.creds, password: newPassword })).status, 200);
-  });
-
-  test('"sign out other devices"', async () => {
-    const a = await signedIn(srv.base, visitor());
-    const other = client(srv.base, visitor());
-    await other('POST', '/api/auth/login', a.creds);
+  test('sign out other devices ends the others', async () => {
+    const account = srv.tidal.addAccount();
+    const a = await signedIn(srv.base, visitor(), account);
+    const other = await signedIn(srv.base, visitor(), account);
+    assert.equal((await other('GET', '/api/me')).json.account.id, account.id);
     assert.equal((await a('POST', '/api/account/sign-out-others')).json.signedOut, 1);
-    assert.equal((await other('GET', '/api/auth/me')).status, 401);
-    assert.equal((await a('GET', '/api/auth/me')).status, 200);
+    assert.equal((await other('GET', '/api/me')).json.account, null);
+    assert.equal((await other('GET', '/api/decks')).status, 401);
+    assert.equal((await a('GET', '/api/me')).json.account.id, account.id);
   });
 
-  test('`npm run reset-password` sets a new password and signs out existing sessions', async () => {
-    const a = await signedIn(srv.base, visitor());
-    const run = (args, input) => spawnSync(process.execPath, ['scripts/reset-password.js', ...args], {
-      cwd: path.join(__dirname, '..'), input, encoding: 'utf8', env: { ...process.env, DATA_DIR: srv.dataDir },
-    });
-    assert.match(run([]).stdout, new RegExp(a.creds.username));
-    assert.equal(run([a.creds.username], 'short\n').status, 1);
-    assert.equal(run(['nobody-here'], 'long-enough-password\n').status, 1);
-    const newPassword = rnd() + rnd();
-    const ok = run([a.creds.username.toUpperCase()], newPassword + '\n');
-    assert.equal(ok.status, 0, ok.stderr);
-    assert.equal((await a('GET', '/api/auth/me')).status, 401);
-    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', a.creds)).status, 401);
-    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', { ...a.creds, password: newPassword })).status, 200);
-  });
-
-  test('deleting the account removes it and everything in it', async () => {
+  test('deleting the data empties the account and keeps the sign-in', async () => {
     const a = await signedIn(srv.base, visitor());
     await deckWithCards(a, 3);
-    assert.equal((await a('DELETE', '/api/account', { password: 'wrong-password' })).status, 400);
-    assert.equal((await a('DELETE', '/api/account', { password: a.creds.password })).status, 200);
-    assert.equal((await a('GET', '/api/auth/me')).status, 401);
-    assert.equal((await client(srv.base, visitor())('POST', '/api/auth/login', a.creds)).status, 401);
+    assert.equal((await a('DELETE', '/api/account', { confirm: 'delete' })).status, 400);
+    assert.equal((await a('GET', '/api/decks')).json.length, 1);
+    assert.equal((await a('DELETE', '/api/account', { confirm: 'DELETE' })).status, 200);
+    assert.equal((await a('GET', '/api/me')).json.account.id, a.account.id);
+    assert.deepEqual((await a('GET', '/api/decks')).json, []);
     const db = new Database(path.join(srv.dataDir, 'data.db'), { readonly: true });
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM users WHERE username = ?').get(a.creds.username).n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM users WHERE tidal_account_id = ?').get(a.account.id).n, 1);
     db.close();
   });
 });
@@ -598,7 +575,7 @@ describe('AI provider', () => {
   let srv, mock;
   before(async () => {
     mock = await startMockProvider();
-    srv = await startServer({ ALLOW_SIGNUP: 'true', ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url });
+    srv = await startServer({ ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url });
   });
   after(async () => { await srv.stop(); await mock.close(); });
 
@@ -636,7 +613,7 @@ describe('AI provider', () => {
   });
 
   test('an unreachable provider still lets you save, with a warning', async () => {
-    const offline = await startServer({ ALLOW_SIGNUP: 'true' });   // providers point at a closed port
+    const offline = await startServer();   // providers point at a closed port
     try {
       const c = await signedIn(offline.base, visitor());
       const r = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-whatever', provider: 'anthropic' });
@@ -670,8 +647,9 @@ describe('upgrading an old database', () => {
     `);
     const t = Date.now() - 5 * S.DAY;
     old.prepare("INSERT INTO config VALUES ('session_secret', 'x'), ('enc_key', 'y')").run();
+    const oldHash = bcrypt.hashSync('old-password-123', 10);
     old.prepare('INSERT INTO users (id, username, password_hash, created_at, api_key_enc) VALUES (1, ?, ?, ?, ?)')
-      .run('Owner', bcrypt.hashSync('old-password-123', 10), t, 'secret');
+      .run('Owner', oldHash, t, 'secret');
     old.prepare("INSERT INTO exams VALUES ('e1', 1, 'Midterm', '', '', ?, 90, ?)").run(t + 30 * S.DAY, t);
     old.prepare("INSERT INTO decks VALUES ('d1', 1, 'Bio', '', ?, ?, 'e1'), ('d2', 1, 'Orphan link', '', ?, NULL, 'gone')").run(t, t, t);
     old.prepare(`INSERT INTO cards (id, deck_id, front, back, created_at, interval, due, reviews, lapses) VALUES
@@ -687,8 +665,7 @@ describe('upgrading an old database', () => {
 
     const srv = await startServer({}, dir);
     try {
-      const c = client(srv.base, visitor());
-      assert.equal((await c('POST', '/api/auth/login', { username: 'owner', password: 'old-password-123' })).status, 200);
+      const c = await signedIn(srv.base, visitor(), srv.tidal.admin);   // the one old account is the admin's
       const decks = (await c('GET', '/api/decks')).json;
       assert.equal(decks.find(d => d.id === 'd1').examId, 'e1');
       assert.equal(decks.find(d => d.id === 'd2').examId, null);
@@ -712,7 +689,7 @@ describe('upgrading an old database', () => {
       [{ same: 1, template: 'basic', ord: 0, suspended: 0 }]);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM config WHERE key IN ('session_secret', 'enc_key')").get().n, 0);
     assert.equal(db.prepare('SELECT api_key_enc FROM users').get().api_key_enc, null);
-    assert.match(db.prepare('SELECT password_hash FROM users').get().password_hash, /^scrypt\$/);
+    assert.equal(db.prepare('SELECT password_hash FROM users').get().password_hash, oldHash);   // signing in through Tidal leaves it alone
     db.close();
 
     const backups = fs.readdirSync(path.join(dir, 'backups'));

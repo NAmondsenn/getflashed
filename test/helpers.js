@@ -8,7 +8,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
-const { startFakeTidal: startAccountsTidal, SUMMARY_KEY } = require('./fake-tidal');
+const { startFakeTidal, SUMMARY_KEY, SYNC_KEY } = require('./fake-tidal');
 
 const ROOT = path.join(__dirname, '..');
 const rnd = () => crypto.randomBytes(9).toString('base64url');
@@ -45,7 +45,7 @@ const tidalOf = new Map();
 // folder server.js runs from, so a test can run an older version.
 async function startServer(env = {}, dataDir = tempDir(), { tidal = null, root = ROOT } = {}) {
   const ownTidal = !tidal;
-  tidal ??= await startAccountsTidal();
+  tidal ??= await startFakeTidal();
   const port = await freePort();
   const proc = spawn(process.execPath, ['server.js'], {
     cwd: root,
@@ -86,31 +86,64 @@ async function startServer(env = {}, dataDir = tempDir(), { tidal = null, root =
   };
 }
 
-// Minimal cookie-keeping client. `headers` are sent with every request.
+// Minimal cookie-keeping client, like a browser's jar: cookies are kept by name, sent only on the paths they were
+// set for, and removed when the server expires them. Redirects are not followed, so a test sees the 302 itself.
+// `headers` are sent with every request. A reply has `setCookie` (every Set-Cookie line, joined with a newline, or null)
+// and `location`. c.cookies() lists the jar, c.set(name, value) plants a cookie, c.clear() empties it.
 function client(base, defaults = {}) {
-  let cookie = '';
+  const jar = new Map(); // name -> { value, path }
+  const header = path => [...jar].filter(([, c]) => path === c.path || path.startsWith(c.path === '/' ? '/' : c.path + '/'))
+    .map(([name, c]) => `${name}=${c.value}`).join('; ');
+  const absorb = line => {
+    const [pair, ...attrs] = line.split(';').map(part => part.trim());
+    const at = pair.indexOf('=');
+    const name = pair.slice(0, at), value = pair.slice(at + 1);
+    const attr = key => attrs.find(a => a.toLowerCase().startsWith(key + '='))?.slice(key.length + 1);
+    const maxAge = attr('max-age'), expires = attr('expires');
+    const gone = (maxAge !== undefined && Number(maxAge) <= 0) || (maxAge === undefined && expires !== undefined && Date.parse(expires) <= Date.now());
+    if (gone) jar.delete(name); else jar.set(name, { value, path: attr('path') || '/' });
+  };
   const call = async (method, url, body, headers = {}) => {
     const h = { ...defaults, ...headers };
     if (body !== undefined) h['content-type'] = 'application/json';
+    const cookie = header(new URL(url, base).pathname);
     if (cookie) h.cookie = cookie;
-    const r = await fetch(base + url, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
-    const setCookie = r.headers.get('set-cookie');
-    if (setCookie) cookie = setCookie.split(';')[0];
+    const r = await fetch(base + url, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' });
+    const lines = r.headers.getSetCookie();
+    for (const line of lines) absorb(line);
     const text = await r.text();
     let json; try { json = JSON.parse(text); } catch { json = undefined; }
-    return { status: r.status, json, text, headers: r.headers, setCookie };
+    return { status: r.status, json, text, headers: r.headers, setCookie: lines.length ? lines.join('\n') : null, location: r.headers.get('location') };
   };
-  call.cookie = () => cookie;
+  call.cookie = () => header('/');
+  call.cookies = () => Object.fromEntries([...jar].map(([name, c]) => [name, c.value]));
+  call.set = (name, value, path = '/') => jar.set(name, { value, path });
+  call.clear = () => jar.clear();
   return call;
 }
 
-// Registers a fresh account and returns its signed-in client.
-async function signedIn(base, defaults = {}) {
+// Signs `account` (an account of the fake Tidal this server was started with) in through the whole hand-over: the
+// start, what Tidal's approve does, and the callback. Returns the callback's reply.
+async function signIn(c, base, account, via = 'password') {
+  const fake = tidalOf.get(base);
+  if (!fake) throw new Error('signIn: no fake Tidal is known for ' + base);
+  const start = await c('GET', `/auth/start?via=${via}`);
+  if (start.status !== 302 || !start.location?.startsWith(fake.url)) throw new Error(`sign-in did not start: ${start.status} ${start.location}`);
+  const to = new URL(start.location);
+  const state = to.searchParams.get('state');
+  const code = fake.approve({ state, challenge: to.searchParams.get('code_challenge'), accountId: account.id });
+  return c('GET', `/auth/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`);
+}
+
+// A client signed in as `account`, or as a new approved account of the server's fake Tidal. `c.account` is it.
+async function signedIn(base, defaults = {}, account = undefined) {
+  const fake = tidalOf.get(base);
+  if (!fake) throw new Error('signedIn: no fake Tidal is known for ' + base);
+  account ??= fake.addAccount();
   const c = client(base, defaults);
-  const creds = { username: 'u_' + crypto.randomBytes(4).toString('hex'), password: rnd() + rnd() };
-  const r = await c('POST', '/api/auth/register', creds);
-  if (r.status !== 200) throw new Error(`register failed: ${r.status} ${r.text}`);
-  c.creds = creds;
+  const r = await signIn(c, base, account);
+  if (r.status !== 302 || r.location !== '/') throw new Error(`sign-in failed: ${r.status} ${r.location}`);
+  c.account = account;
   return c;
 }
 
@@ -182,7 +215,6 @@ const waitFor = async (check, ms = 4000, what = 'timed out waiting') => {
 };
 
 // ── Tidal, for the sync tests ─────────────────────────────────────────────────
-const SYNC_KEY = 'k'.repeat(40);
 const TIDAL_SERVER = path.join(process.env.TIDAL_SRC || path.join(ROOT, '..', 'tidal'), 'server', 'server.mjs');
 const tidalAvailable = fs.existsSync(TIDAL_SERVER);
 
@@ -215,39 +247,7 @@ async function startTidal() {
   };
 }
 
-// A small fake of Tidal's two sync routes that records every call. Subjects: empty replies.
-// Exams: `reply(body)` (sync or async) returns the actions to send back; `down` makes both
-// routes answer 503.
-function startFakeTidal() {
-  const fake = { calls: [], down: false, reply: () => ({}) };
-  const server = http.createServer((req, res) => {
-    let raw = '';
-    req.on('data', c => { raw += c; });
-    req.on('end', async () => {
-      const send = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-      if (req.headers.authorization !== `Bearer ${SYNC_KEY}`) return send(401, {});
-      if (fake.down) return send(503, {});
-      const body = raw ? JSON.parse(raw) : {};
-      if (req.url === '/internal/reconcile/flashcards') {
-        fake.calls.push({ route: 'subjects', body });
-        return send(200, { actions: { create: [], update: [], remove: [] } });
-      }
-      if (req.url === '/internal/exams/flashcards') {
-        fake.calls.push({ route: 'exams', body });
-        const actions = { create: [], update: [], remove: [], ...(await fake.reply(body)) };
-        return send(200, { actions });
-      }
-      send(404, {});
-    });
-  });
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(Object.assign(fake, {
-    url: `http://127.0.0.1:${server.address().port}`, key: SYNC_KEY,
-    exams: () => fake.calls.filter(c => c.route === 'exams').map(c => c.body),
-    close: () => new Promise(r => { server.closeAllConnections?.(); server.close(r); }),
-  }))));
-}
-
 module.exports = {
-  ROOT, rnd, tempDir, freePort, startServer, tidalOf, client, signedIn, startMockProvider,
+  ROOT, rnd, tempDir, freePort, startServer, tidalOf, client, signIn, signedIn, startMockProvider,
   startHookServer, waitFor, tidalAvailable, startTidal, startFakeTidal, SYNC_KEY,
 };

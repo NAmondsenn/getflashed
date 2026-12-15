@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-const { ROOT, startServer, client, tempDir, startMockProvider } = require('./helpers');
+const { ROOT, startServer, client, signedIn, tempDir, startMockProvider } = require('./helpers');
 const { startFakeTidal } = require('./fake-tidal');
 
 const OLD_COMMIT = '31c3190';
@@ -152,6 +152,45 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
     } finally { await tidal.close(); }
   });
 
+  test('the admin signs in through Tidal and finds everything', async () => {
+    const old = oldVersion();
+    const dir = tempDir();
+    await seedOwner(old, dir);
+    const before = fingerprints(dir);
+    const oldCols = oldUserColumns(dir).filter(c => c !== 'username');
+    const usersBefore = usersFingerprint(dir, oldCols);
+    const mock = await startMockProvider();
+    const srv = await startServer({ ...FIXED, ANTHROPIC_API_URL: mock.url }, dir);
+    try {
+      // No sync round may write while this runs: the check is of what the migration left.
+      srv.tidal.failFor.add(srv.tidal.admin.id);
+      const c = await signedIn(srv.base, {}, srv.tidal.admin);
+      const decks = (await c('GET', '/api/decks')).json;
+      assert.equal(decks.length, 1);
+      assert.equal((await c('GET', '/api/stats')).json.totalReviews, 1);
+      const settings = (await c('GET', '/api/settings')).json;
+      assert.equal(settings.hasKey, true);
+      assert.equal(settings.newPerDay, 7);
+      assert.equal((await c('GET', '/api/exams')).json.length, 1);
+      assert.equal((await c('GET', '/api/me')).json.account.id, srv.tidal.admin.id);
+      // The saved AI key still opens: the call reaches the provider with it.
+      const [card] = (await c('GET', `/api/decks/${decks[0].id}/cards`)).json;
+      const explained = await c('POST', `/api/cards/${card.id}/explain`, {});
+      assert.equal(explained.status, 200, explained.text);
+      assert.equal(mock.received.length, 1);
+      assert.equal(mock.received[0].headers['x-api-key'], 'sk-ant-good-key');
+    } finally { await srv.stop(); await mock.close(); }
+    const after = fingerprints(dir);
+    for (const t of KEPT_TABLES) assert.equal(after[t], before[t], `${t} changed`);
+    assert.equal(usersFingerprint(dir, oldCols), usersBefore, 'users changed on an old column');
+    withDb(dir, db => {
+      const row = db.prepare('SELECT username, password_hash, tidal_status FROM users').get();
+      assert.equal(row.username, 'nathaniel');
+      assert.match(row.password_hash, /^scrypt\$/, 'the old password hash must stay');
+      assert.equal(row.tidal_status, 'approved');
+    });
+  });
+
   async function twoUsers() {
     const old = oldVersion();
     const dir = tempDir();
@@ -209,15 +248,24 @@ test('a new database starts empty at version 10', async () => {
 describe('migration 10 on a copy of the real database', () => {
   const REAL = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', '..', 'bench', 'data', 'getflashed', 'data.db');
   const present = fs.existsSync(REAL);
-  test('keeps every row and ties the one user to the admin', { skip: present ? false : 'no copy of the real database here' }, async t => {
+  const skip = present ? false : 'no copy of the real database here';
+
+  // The real file copied into a folder of its own, and what it holds (counts only).
+  function copyReal() {
     const dir = tempDir();
     const src = new Database(REAL, { readonly: true });
     try { src.exec(`VACUUM INTO '${path.join(dir, 'data.db').replace(/'/g, "''")}'`); } finally { src.close(); }
     const start = withDb(dir, db => ({ version: db.pragma('user_version', { simple: true }), users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n }));
+    return { dir, ...start };
+  }
+  const countsOf = dir => withDb(dir, db => Object.fromEntries([...KEPT_TABLES, 'reviews'].map(t => [t, db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n])));
+
+  test('keeps every row and ties the one user to the admin', { skip }, async t => {
+    const { dir, ...start } = copyReal();
     // Only a one-user version 9 copy proves this path.
     if (start.version !== 9 || start.users !== 1) return t.skip('the copy is not version 9 with one user');
     const before = fingerprints(dir);
-    const counts = withDb(dir, db => Object.fromEntries(KEPT_TABLES.map(t => [t, db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n])));
+    const counts = countsOf(dir);
     const oldCols = oldUserColumns(dir);
     const usersBefore = usersFingerprint(dir, oldCols);
     const tidal = await startFakeTidal();
@@ -233,5 +281,32 @@ describe('migration 10 on a copy of the real database', () => {
       });
       assert.equal(usersFingerprint(dir, oldCols), usersBefore, 'users changed on an old column');
     } finally { await tidal.close(); }
+  });
+
+  // P20: the admin signs in to the migrated copy and finds exactly what the old tables held. Counts and fingerprints only.
+  test('the real database survives (P20)', { skip }, async t => {
+    const { dir, ...start } = copyReal();
+    if (start.users > 1) {
+      // More than one user: the Task 2 stop is the whole story.
+      const err = await refused(FIXED, dir);
+      assert.equal(err.exitCode, 1);
+      assert.match(err.message, /TIDAL_SYNC_USER/);
+      return;
+    }
+    if (start.version !== 9) return t.skip('the copy is not version 9');
+    const before = fingerprints(dir);
+    const counts = countsOf(dir);
+    const oldCols = oldUserColumns(dir).filter(c => c !== 'username');
+    const usersBefore = usersFingerprint(dir, oldCols);
+    const srv = await startServer(FIXED, dir);
+    try {
+      srv.tidal.failFor.add(srv.tidal.admin.id);   // no sync round may write
+      const c = await signedIn(srv.base, {}, srv.tidal.admin);
+      assert.equal((await c('GET', '/api/decks')).json.length, counts.decks, 'the decks the admin sees');
+      assert.equal((await c('GET', '/api/stats')).json.totalReviews, counts.reviews, 'the reviews the admin sees');
+    } finally { await srv.stop(); }
+    const after = fingerprints(dir);
+    for (const t of KEPT_TABLES) assert.equal(after[t], before[t], `${t} changed`);
+    assert.equal(usersFingerprint(dir, oldCols), usersBefore, 'users changed on an old column');
   });
 });
