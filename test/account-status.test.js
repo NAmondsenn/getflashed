@@ -212,6 +212,25 @@ describe('status checks', () => {
     }
   });
 
+  test('a grant that can\'t be read is tried once a minute and logged once', async () => {
+    const account = srv.tidal.addAccount();
+    const c = await signedIn(srv.base, visitor(), account);
+    const id = userRow(srv, account.id).id;
+    const db = new Database(path.join(srv.dataDir, 'data.db'));
+    try { db.prepare("UPDATE users SET tidal_grant_enc = 'bm90IGEgZ3JhbnQ=' WHERE id = ?").run(id); } finally { db.close(); }
+    const before = calls();
+    const lines = () => srv.output().split('\n').filter(l => l.includes(`Account ${id}:`)).length;
+    for (let i = 0; i < 3; i++) {
+      await sleep(EVERY + 100);
+      assert.equal(await status(c), 200);
+      assert.equal((await c('GET', '/api/me')).status, 200);
+    }
+    assert.equal(calls(), before, 'Tidal was asked with a grant that could not be read');
+    assert.equal(lines(), 1);
+    assert.ok(userRow(srv, account.id).tidal_checked_at > Date.now() - 2000);
+    assert.ok(!srv.output().includes('SyntaxError') && !srv.output().includes('Unsupported state'), 'an unhandled decrypt error was logged');
+  });
+
   test('a hung Tidal holds nothing up', async () => {
     const account = srv.tidal.addAccount();
     const c = await signedIn(srv.base, visitor(), account);
@@ -260,10 +279,10 @@ describe('the default interval', () => {
     assert.ok(userRow(srv, account.id).active_at > Date.now() - 60000);
   });
 
-  test('a sign-in the swap reply calls declined is written down, and the account\'s other sessions end', async () => {
+  test('a swap reply that calls the account declined refuses the sign-in and changes nothing else', async () => {
     const account = srv.tidal.addAccount();
     const other = await signedIn(srv.base, visitor(), account);
-    assert.equal(await status(other), 200);
+    const before = userRow(srv, account.id);
     srv.tidal.answer = (route) => (route === 'token'
       ? { status: 200, body: { account: { id: account.id, username: account.username, displayName: account.displayName, status: 'declined', role: 'user' }, grant: 'g'.repeat(43) } }
       : undefined);
@@ -271,8 +290,11 @@ describe('the default interval', () => {
     const r = await signIn(c, srv.base, account);
     srv.tidal.answer = null;
     assert.equal(r.location, '/?signin=failed');
-    assert.equal(userRow(srv, account.id).tidal_status, 'declined');
-    assert.equal(await status(other), 401);
     assert.equal(await status(c), 401);
+    // The row is as it was, and the account's other session carries on until Tidal itself refuses its grant.
+    const after = userRow(srv, account.id);
+    assert.equal(after.tidal_status, 'approved');
+    assert.equal(after.tidal_grant_enc, before.tidal_grant_enc);
+    assert.equal(await status(other), 200);
   });
 });

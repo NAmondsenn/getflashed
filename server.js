@@ -723,9 +723,11 @@ function checkAccount(userId) {
 async function runCheck(userId) {
   const row = db.prepare('SELECT tidal_account_id, tidal_grant_enc FROM users WHERE id = ?').get(userId);
   if (!row?.tidal_account_id || !row.tidal_grant_enc) return;
-  const grant = decryptSecret(row.tidal_grant_enc);
-  // Counted as a check whatever happens, so a Tidal that is down is asked again in a minute, not at every request.
+  // Counted as a check whatever happens (even a grant that can't be read), so a Tidal that is down is asked again in a
+  // minute, not at every request.
   db.prepare('UPDATE users SET tidal_checked_at = ? WHERE id = ?').run(Date.now(), userId);
+  let grant;
+  try { grant = decryptSecret(row.tidal_grant_enc); } catch { return logCheckOnce(userId, 'the stored grant could not be read'); }
   const reply = await tidal.account(grant);
 
   // The account may have signed in again (a new grant) or been ended while Tidal was answering: that answer is about the old grant.
@@ -1156,11 +1158,7 @@ async function authCallback(req, res) {
   const { account, grant } = reply;
   if (!isAccount(account)) return failed('Tidal sent an account that is not usable');
   if (!B64_32.test(grant)) return failed('Tidal sent a grant that is not usable');
-  if (account.status === 'declined') {
-    // The row's other sessions end at their next request, as the account gate sees the status.
-    db.prepare("UPDATE users SET tidal_status = 'declined' WHERE tidal_account_id = ?").run(account.id);
-    return failed('the account was not approved');
-  }
+  if (account.status === 'declined') return failed('the account was not approved');
 
   try {
     await startSession(req, upsertTidalUser(account, grant, Date.now()));
