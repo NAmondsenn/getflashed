@@ -394,8 +394,15 @@ describe('the page no longer handles passwords', () => {
 
   test('the README no longer documents the old settings', () => {
     const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
-    // The switching-back bullet may name TIDAL_SYNC_USER: the old version reads it, and it must stay unset on the way back.
-    const settings = readme.split('\n').filter(l => !l.startsWith('- **Switching back')).join('\n');
+    // The switching-back bullet (its first line to the next bullet, with its commands) may name the old settings: the way
+    // back puts TIDAL_SYNC_KEY back and must leave TIDAL_SYNC_USER unset. Everywhere else they must be gone.
+    const lines = readme.split('\n');
+    const start = lines.findIndex(l => l.startsWith('- **Switching back'));
+    assert.ok(start >= 0, 'the switching-back bullet is there');
+    assert.equal(lines.filter(l => l.startsWith('- **Switching back')).length, 1, 'one switching-back bullet');
+    const next = lines.findIndex((l, i) => i > start && /^(- \*\*|#)/.test(l));
+    assert.ok(next > start, 'the switching-back bullet ends before the next bullet or heading');
+    const settings = [...lines.slice(0, start), ...lines.slice(next)].join('\n');
     for (const gone of ['TIDAL_SYNC_KEY', 'TIDAL_SYNC_USER', 'ALLOW_SIGNUP', 'reset-password']) assert.ok(!settings.includes(gone), `README still has ${gone}`);
     for (const kept of ['TIDAL_URL', 'TIDAL_PUBLIC_URL', 'TIDAL_APP_KEY', 'TIDAL_ADMIN_ACCOUNT_ID', 'MEDIA_QUOTA_USER_MB', 'MIN_FREE_DISK_MB']) {
       assert.ok(readme.includes(kept), `README lost ${kept}`);
