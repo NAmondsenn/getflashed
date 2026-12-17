@@ -599,11 +599,24 @@ const sessionMiddleware = session({
 app.get('/auth/start', (req, res, next) => authStartLimiter(req, res, next), authStart);
 app.get('/auth/callback', (req, res, next) => authCallbackLimiter(req, res, next), sessionMiddleware, authCallback);
 
+// Cloudflare keeps scripts and styles in browsers for four hours whatever the server says, so after a deploy a
+// page could still run the old scripts against the new server. The page itself isn't kept, so it links every
+// local file with ?v=<a hash of its contents>: a changed file gets a new address and is fetched fresh.
+const revalidate = { cacheControl: false, setHeaders: res => res.set('Cache-Control', 'no-cache') };
+// Built on first use: vendorDirs, which localFile reads, is set further down.
+let versionedPageHtml = null;
+const versionedPage = () => versionedPageHtml ??= (() => {
+  const html = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+  return html.replace(/(\s(?:src|href)=")(\/[^"?#]+)"/g, (whole, attr, url) => {
+    const file = localFile(url);
+    if (!file || !fs.existsSync(file)) return whole;
+    const v = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 12);
+    return `${attr}${url}?v=${v}"`;
+  });
+})();
+app.get(['/', '/index.html'], (req, res) => res.set('Cache-Control', 'no-cache').type('html').send(versionedPage()));
 // API requests skip the static files: looking for one takes a thread-pool slot, so a busy pool
 // would make API calls wait behind them.
-// no-cache, not max-age=0: Cloudflare raises a low max-age to its own four hours, so a deploy
-// could meet a page still running the old scripts. no-cache makes each load ask, and the ETag keeps that cheap.
-const revalidate = { cacheControl: false, setHeaders: res => res.set('Cache-Control', 'no-cache') };
 const publicFiles = express.static(path.join(__dirname, 'public'), revalidate);
 app.use((req, res, next) => (req.path.startsWith('/api/') ? next() : publicFiles(req, res, next)));
 // Browser libraries are served from node_modules (pinned by package-lock.json)
@@ -616,6 +629,14 @@ const vendorDirs = {
 };
 for (const [url, dir] of Object.entries(vendorDirs)) {
   app.use(url, express.static(path.join(__dirname, 'node_modules', dir), { ...revalidate, fallthrough: false }));
+}
+// The file on disk behind a local address the page links, or null.
+function localFile(url) {
+  if (url === '/vendor/mammoth/mammoth.browser.min.js') return path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js');
+  for (const [prefix, dir] of Object.entries(vendorDirs)) {
+    if (url.startsWith(prefix + '/')) return path.join(__dirname, 'node_modules', dir, url.slice(prefix.length + 1));
+  }
+  return url.startsWith('/vendor/') ? null : path.join(__dirname, 'public', url.slice(1));
 }
 app.get('/vendor/mammoth/mammoth.browser.min.js', (req, res) =>
   res.sendFile(path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js'), { cacheControl: false, headers: { 'Cache-Control': 'no-cache' } }));

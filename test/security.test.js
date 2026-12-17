@@ -30,6 +30,22 @@ describe('hardened server', () => {
     }
   });
 
+  test('the page links its own files by a hash of their contents, so a deploy changes their addresses', async () => {
+    const html = await (await fetch(srv.base + '/')).text();
+    const app = html.match(/src="\/app\.js\?v=([0-9a-f]{12})"/);
+    assert.ok(app, 'app.js is versioned');
+    const want = require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(ROOT, 'public', 'app.js'))).digest('hex').slice(0, 12);
+    assert.equal(app[1], want);
+    assert.match(html, /href="\/app\.css\?v=[0-9a-f]{12}"/);
+    assert.match(html, /src="\/vendor\/katex\/katex\.min\.js\?v=[0-9a-f]{12}"/);
+    assert.match(html, /src="\/vendor\/mammoth\/mammoth\.browser\.min\.js\?v=[0-9a-f]{12}"/);
+    assert.doesNotMatch(html, /(src|href)="\/[^"?]+\.(js|css)"/, 'every local script and style is versioned');
+    const r = await fetch(srv.base + '/app.js?v=' + app[1]);
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-type'), /javascript/);
+    assert.equal((await fetch(srv.base + '/index.html')).headers.get('cache-control'), 'no-cache');
+  });
+
   test('sends security headers and hides the framework', async () => {
     const r = await fetch(srv.base + '/');
     const csp = r.headers.get('content-security-policy');
