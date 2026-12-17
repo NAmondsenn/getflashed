@@ -175,9 +175,9 @@ body > * { position: relative; z-index: 2; }
 .deck-swatch:hover { transform: scale(1.1); }
 .deck-swatch.on { box-shadow: 0 0 0 2px var(--surface-2, #1a1a1a), 0 0 0 0.25rem currentColor; color: var(--text, #f0ede8); }
 .deck-card-desc { font-size: 0.8125rem; color: var(--text-2); margin-bottom: 1.25rem; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.deck-card-meta { display: flex; align-items: center; justify-content: space-between; font-size: 0.75rem; color: var(--text-3); gap: 0.5rem 0.75rem; flex-wrap: wrap; margin-top: auto; }
+.deck-card-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 0.5rem; font-size: 0.75rem; color: var(--text-3); margin-top: auto; }
 .deck-card-counts { display: flex; gap: 0.375rem; align-items: center; flex-wrap: wrap; }
-.deck-card-when { white-space: nowrap; margin-left: auto; }
+.deck-card-when { white-space: nowrap; }
 .deck-card-count { background: var(--surface-3); color: var(--text-2); padding: 0.125rem 0.625rem; border-radius: 1.25rem; font-weight: 500; font-size: 0.75rem; }
 .count-chip { padding: 0.125rem 0.625rem; border-radius: 1.25rem; font-weight: 600; font-size: 0.75rem; white-space: nowrap; }
 .chip-new      { background: var(--sky-dim);   color: var(--sky); }
@@ -286,8 +286,10 @@ body > * { position: relative; z-index: 2; }
 
 /* ── Study view ───────────────────────────────────────────────────────── */
 .study-view { min-height: 100vh; display: flex; flex-direction: column; }
-.study-header { display: flex; align-items: center; justify-content: space-between; padding: 1.125rem 2rem; border-bottom: 1px solid var(--border); gap: 1rem; }
-.study-header-mid { display: flex; align-items: center; gap: 0.625rem; }
+/* Back on the left, the counter truly centred, the buttons on the right; the content stays within about the card's width on a wide screen. */
+.study-header { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; padding: 1.125rem max(2rem, calc((100% - 56rem) / 2)); border-bottom: 1px solid var(--border); gap: 1rem; }
+.study-header .back-btn { justify-self: start; max-width: 100%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.study-header-mid { display: flex; align-items: center; justify-content: center; gap: 0.625rem; }
 .study-progress-label { font-size: 0.8438rem; color: var(--text-2); font-weight: 500; }
 .study-mode-badge { font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.6px; color: var(--accent); background: var(--accent-dim); padding: 0.1875rem 0.5625rem; border-radius: 0.25rem; font-weight: 600; }
 .sync-status { font-size: 0.7188rem; color: var(--text-3); min-width: 0; text-align: right; }
@@ -582,6 +584,7 @@ a.menu-item { text-decoration: none; }
 /* ── Responsive ───────────────────────────────────────────────────────── */
 @media (max-width: 700px) {
   .header, .study-header { padding: 0.875rem 1.125rem; }
+  .study-header { grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.625rem; }
   .header-search-trigger { min-width: 0; padding: 0.4375rem 0.5625rem; }
   .header-search-trigger span.search-label { display: none; }
   .main { padding: 1.5rem 1.125rem; }
