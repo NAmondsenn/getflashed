@@ -21,6 +21,15 @@ describe('hardened server', () => {
     assert.match(srv.output(), /running at http:\/\/127\.0\.0\.1:/);
   });
 
+  test('page files ask the server each load, so a deploy is never mixed with old scripts', async () => {
+    for (const p of ['/', '/app.js', '/app.css', '/vendor/katex/katex.min.js', '/vendor/mammoth/mammoth.browser.min.js']) {
+      const r = await fetch(srv.base + p);
+      assert.equal(r.status, 200, p);
+      assert.equal(r.headers.get('cache-control'), 'no-cache', p);
+      assert.ok(r.headers.get('etag') || r.headers.get('last-modified'), p);
+    }
+  });
+
   test('sends security headers and hides the framework', async () => {
     const r = await fetch(srv.base + '/');
     const csp = r.headers.get('content-security-policy');

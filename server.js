@@ -601,7 +601,10 @@ app.get('/auth/callback', (req, res, next) => authCallbackLimiter(req, res, next
 
 // API requests skip the static files: looking for one takes a thread-pool slot, so a busy pool
 // would make API calls wait behind them.
-const publicFiles = express.static(path.join(__dirname, 'public'));
+// no-cache, not max-age=0: Cloudflare raises a low max-age to its own four hours, so a deploy
+// could meet a page still running the old scripts. no-cache makes each load ask, and the ETag keeps that cheap.
+const revalidate = { cacheControl: false, setHeaders: res => res.set('Cache-Control', 'no-cache') };
+const publicFiles = express.static(path.join(__dirname, 'public'), revalidate);
 app.use((req, res, next) => (req.path.startsWith('/api/') ? next() : publicFiles(req, res, next)));
 // Browser libraries are served from node_modules (pinned by package-lock.json)
 // instead of a CDN, so a compromised CDN can't inject code into the app.
@@ -612,10 +615,10 @@ const vendorDirs = {
   '/vendor/pdfjs':     'pdfjs-dist/legacy/build',
 };
 for (const [url, dir] of Object.entries(vendorDirs)) {
-  app.use(url, express.static(path.join(__dirname, 'node_modules', dir), { fallthrough: false }));
+  app.use(url, express.static(path.join(__dirname, 'node_modules', dir), { ...revalidate, fallthrough: false }));
 }
 app.get('/vendor/mammoth/mammoth.browser.min.js', (req, res) =>
-  res.sendFile(path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js')));
+  res.sendFile(path.join(__dirname, 'node_modules', 'mammoth', 'mammoth.browser.min.js'), { cacheControl: false, headers: { 'Cache-Control': 'no-cache' } }));
 
 // Larger bodies only where they're needed; everything else is capped at 100 kB.
 app.use('/api/decks/import',         express.json({ limit: '8mb' }));
