@@ -404,6 +404,7 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
 .demo-slot .waiting-card { max-width: 440px; }
 .dialog-signin { margin-top: 4px; }
 .header-signin { white-space: nowrap; }
+.header-signin .signin-short { display: none; }
 .waiting-text { font-size: 14px; line-height: 1.55; color: var(--text-2); margin-bottom: 6px; }
 a.menu-item { text-decoration: none; }
 .menu .menu-item { white-space: nowrap; }
@@ -735,6 +736,9 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .header { position: static; gap: 10px; }
   .header-right { flex-wrap: nowrap; gap: 6px; }
   .btn-label { display: none; }
+  .header-demo-new { display: none; }   /* the demo's New deck only asks to sign in; the room goes to Sign in */
+  .header-signin .signin-full { display: none; }
+  .header-signin .signin-short { display: inline; }
   .header .btn { padding: 8px 10px; }
   .header-search-trigger .kbd-hint { display: none; }
   .stats-strip { gap: 8px; }

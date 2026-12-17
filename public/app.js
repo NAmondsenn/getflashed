@@ -1752,9 +1752,17 @@ async function finishSession() {
 // ── Study modes ────────────────────────────────────────────────────────────
 // Typing the answer (any session), a multiple-choice quiz (practice), reading cards aloud
 // and "Explain this answer". Preferences are this browser's own.
+// The demo writes nothing to the browser: its choices live in the page until it is reloaded.
 const prefs = {
-  get(key, fallback) { try { const v = localStorage.getItem(`gf.${key}`); return v == null ? fallback : JSON.parse(v); } catch { return fallback; } },
-  set(key, value) { try { localStorage.setItem(`gf.${key}`, JSON.stringify(value)); } catch {} },
+  demo: new Map(),
+  get(key, fallback) {
+    if (state.demo && this.demo.has(key)) return this.demo.get(key);
+    try { const v = localStorage.getItem(`gf.${key}`); return v == null ? fallback : JSON.parse(v); } catch { return fallback; }
+  },
+  set(key, value) {
+    if (state.demo) { this.demo.set(key, value); return; }
+    try { localStorage.setItem(`gf.${key}`, JSON.stringify(value)); } catch {}
+  },
 };
 
 // What a card side says, as plain text: for checking typed answers and reading aloud.
@@ -2200,10 +2208,11 @@ function buildHeader() {
         h('span', { html: I.calendar }),
         // The short label takes over on narrower screens, before the labels go altogether.
         h('span', { cls: 'btn-label btn-label-full' }, 'Exams / Coursework'), h('span', { cls: 'btn-label btn-label-short' }, 'Exams')),
-      h('button', { cls: `btn ${state.demo ? 'btn-ghost' : 'btn-primary'}`, 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
+      h('button', { cls: `btn ${state.demo ? 'btn-ghost header-demo-new' : 'btn-primary'}`, 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
         h('span', { html: I.plus }), h('span', { cls: 'btn-label' }, 'New deck')),
       // Signed out the way in is a full-page link; a waiting account has its card on home instead.
-      state.demo && !state.waiting ? h('a', { cls: 'btn btn-primary header-signin', href: AccountPage.signInHref('password') }, 'Sign in with Tidal') : null,
+      state.demo && !state.waiting ? h('a', { cls: 'btn btn-primary header-signin', href: AccountPage.signInHref('password'), 'aria-label': 'Sign in with Tidal' },
+        h('span', { cls: 'signin-full' }, 'Sign in with Tidal'), h('span', { cls: 'signin-short' }, 'Sign in')) : null,
       buildMenu(),
     ),
   );
@@ -2271,7 +2280,7 @@ function statsStrip() {
     ),
     h('div', { cls: 'stat-cell' },
       h('div', { cls: 'stat-cell-label', title: 'Share of answers in the last 7 days not marked Again' }, 'Accuracy (7d)'),
-      h('div', { cls: 'stat-cell-value' }, s.accuracy == null ? '·' : `${s.accuracy}%`),
+      h('div', { cls: 'stat-cell-value' }, s.accuracy == null ? 'None yet' : `${s.accuracy}%`),
       h('div', { cls: 'stat-cell-sub' }, `${s.newCards} not yet studied`),
     ),
   );
@@ -2648,7 +2657,7 @@ function viewDeck() {
     h('div', {}, h('div', { cls: 'stat-value' }, String(totals.learningCount)), h('div', { cls: 'stat-label' }, 'Learning')),
     h('div', {}, h('div', { cls: 'stat-value' }, String(totals.newCount)),
       h('div', { cls: 'stat-label', title: `New cards you can start today (${totals.newTotal} not yet studied in total)` }, 'New today')),
-    h('div', {}, h('div', { cls: 'stat-value' }, totals.lastStudied ? fmtDate(totals.lastStudied) : '·'), h('div', { cls: 'stat-label' }, 'Last Studied')),
+    h('div', {}, h('div', { cls: 'stat-value' }, totals.lastStudied ? fmtDate(totals.lastStudied) : 'Not yet'), h('div', { cls: 'stat-label' }, 'Last Studied')),
   ));
   if (kids.length) {
     main.appendChild(h('section', { cls: 'subdecks', 'aria-label': 'Decks inside this one' },
@@ -3193,7 +3202,7 @@ function viewStats() {
     tile('Answers (30 days)', answers30.toLocaleString(), `on ${plural(st.time.studyDays30, 'day')} of 30`),
     tile('Time studied (30 days)', fmtMinutes(st.time.month),
       st.time.studyDays30 ? `${fmtMinutes(st.time.month / st.time.studyDays30)} a study day · ${fmtMinutes(st.time.today)} today` : `${fmtMinutes(st.time.total)} in all`),
-    tile('Remembered (30 days)', reviews30 ? `${pct(recalled30, reviews30)}%` : '·', `of ${plural(reviews30, 'review')} · target ${Math.round(st.desiredRetention * 100)}%`),
+    tile('Remembered (30 days)', reviews30 ? `${pct(recalled30, reviews30)}%` : 'None yet', `of ${plural(reviews30, 'review')} · target ${Math.round(st.desiredRetention * 100)}%`),
   ));
 
   const section = (title, sub, ...kids) => h('section', { cls: 'viz-card' },

@@ -58,7 +58,7 @@ describe('signed out: the demo home', () => {
   test('has Sign in with Tidal in the header, a link and never a fetch', async () => {
     const page = await boot();
     const header = page.$('.header');
-    const link = header.querySelectorAll('a').find(a => a.textContent.trim() === 'Sign in with Tidal');
+    const link = header.querySelector('.header-signin');
     assert.ok(link, 'the header button');
     assert.equal(link.getAttribute('href'), '/auth/start?via=password');
     assert.ok(!page.fetches.some(f => f.url.startsWith('/auth/')), 'nothing fetched from /auth');
@@ -102,7 +102,7 @@ describe('signed out: the demo home', () => {
     assert.equal(page.$$('.signin-card').length, 1);
     assert.equal(deckCards(page).length, 2, 'the demo is still there to look at');
     assert.equal(page.eval('waiter && waiter.running'), true, 'the approval check is running');
-    assert.ok(!page.$('.header').querySelectorAll('a').some(a => a.textContent.trim() === 'Sign in with Tidal'), 'no second sign-in button for a waiting account');
+    assert.equal(page.$('.header-signin'), null, 'no second sign-in button for a waiting account');
     noDataCalls(page);
 
     const declined = await boot({ me: { account: { ...SAM, status: 'declined' } } });
@@ -135,6 +135,89 @@ describe('signed out: the demo home', () => {
     assert.equal(again.eval('state.stats.reviewsToday'), 0);
     noDataCalls(first);
     noDataCalls(again);
+  });
+});
+
+describe('signed out: small things', () => {
+  test('the header’s sign-in button has a compact “Sign in” for narrow screens, and the stylesheet switches to it', async () => {
+    const page = await boot();
+    const link = page.$('.header-signin');
+    assert.equal(link.getAttribute('aria-label'), 'Sign in with Tidal');
+    assert.equal(link.querySelector('.signin-full').textContent, 'Sign in with Tidal');
+    assert.equal(link.querySelector('.signin-short').textContent, 'Sign in');
+    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
+    const narrow = css.slice(css.indexOf('@media (max-width: 700px)'));
+    assert.match(narrow, /\.header-signin \.signin-full \{ display: none; \}/);
+    assert.match(narrow, /\.header-signin \.signin-short \{ display: inline; \}/);
+    assert.match(narrow, /\.header-demo-new \{ display: none; \}/, 'and the demo’s New deck gives up its room');
+    assert.ok(page.$('[data-key="btn-new-deck"]').classList.contains('header-demo-new'));
+    // The layout itself (scrollWidth at 320 to 430 px) needs a real browser; this harness has no layout. It was measured
+    // in Chromium: scrollingElement.scrollWidth equalled the viewport at 320, 360, 390, 430 and 1200 px.
+  });
+
+  test('no tile shows a stray dot: no accuracy yet says “None yet”', async () => {
+    const page = await boot();
+    const tiles = page.$$('.stat-cell').map(c => c.textContent);
+    assert.ok(tiles.some(t => t.includes('Accuracy (7d)None yet')), tiles.join(' | '));
+    assert.ok(!page.$('.stats-strip').textContent.includes('·'));
+    await page.click('.deck-card');
+    assert.ok(!page.$('.stats-bar').textContent.includes('·'), 'the deck page’s tiles have no stray dot either');
+  });
+
+  test('the demo keeps its study choices in the page, not in the browser', async () => {
+    const page = await boot();
+    await page.click('.deck-card');
+    await page.click('[data-key="btn-study"]');
+    await page.click('[data-key="study-typing"]');
+    assert.equal(page.eval('state.study.typing'), true, 'the choice works');
+    assert.equal(page.eval("prefs.get('typeAnswers', false)"), true);
+    page.eval("prefs.set('readAloud', true)");
+    assert.equal(page.localStorage.length, 0, 'nothing in localStorage');
+    const fresh = await boot();
+    assert.equal(fresh.eval("prefs.get('typeAnswers', false)"), false, 'a reload forgets it');
+  });
+});
+
+describe('an approved account leaves the demo', () => {
+  const APPROVED = { ...SAM, status: 'approved' };
+  const card = { id: 'c1', deckId: 'd1', noteId: 'n1', template: 'basic', ord: 0, front: 'Q', back: 'A', tags: [], suspended: false, buriedUntil: null,
+    createdAt: 1, state: 'new', step: 0, ease: 2.5, stability: null, difficulty: null, interval: 0, due: 0, reviews: 0, lapses: 0, lastReview: null };
+  const deck = { id: 'd1', name: 'Real deck', description: '', createdAt: 1, lastStudied: null, parentId: null, color: null, speechFront: '', speechBack: '',
+    examId: null, effectiveExamId: null, cardCount: 1, suspendedCount: 0, newCount: 1, newLimit: 20, newTotal: 1, learningCount: 0, reviewCount: 0, dueCount: 0, examPace: null };
+  const stats = { totalCards: 1, newCards: 1, newToday: 1, learningNow: 0, dueNow: 0, reviewsToday: 0, totalReviews: 0, accuracy: null, streak: 0, sparkline: [0] };
+
+  test('boots to the real app: the server is asked for the decks, and a grade is queued under the account', async () => {
+    const answers = [];
+    const page = await boot({
+      me: { account: APPROVED },
+      fetchOther: (url, opts, json) => {
+        if (url === '/api/decks') return json(200, [deck]);
+        if (url === '/api/stats') return json(200, stats);
+        if (url === '/api/exams') return json(200, []);
+        if (url === '/api/settings') return json(200, { hasKey: false, provider: 'anthropic', newPerDay: 20 });
+        if (url === '/api/decks/d1/study') return json(200, { cards: [card], counts: {}, truncated: false, nextDue: null });
+        if (url === '/api/decks/d1/cards') return json(200, [card]);
+        if (url === '/api/cards/c1/review') { answers.push(JSON.parse(opts.body)); return new Promise(() => {}); }   // never answers: it stays queued
+        return json(404, { error: 'Not found' });
+      },
+    });
+    assert.equal(page.eval('state.demo'), false);
+    assert.equal(page.eval('demo'), null);
+    assert.ok(page.fetches.some(f => f.url === '/api/decks'), 'the decks were really fetched');
+    assert.ok(page.hasText('Real deck'));
+    assert.ok(!page.hasText('Getting started with GetFlashed'), 'none of the sample');
+    assert.equal(page.$('.header-signin'), null);
+
+    await page.click('.deck-card');
+    await page.click('[data-key="btn-study"]');
+    await page.press(' ');
+    await page.press('3');
+    const queued = JSON.parse(page.localStorage.getItem(`gf.pendingAnswers.${APPROVED.id}`));
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].cardId, 'c1');
+    assert.equal(queued[0].rating, 3);
+    assert.equal(answers.length, 1, 'and it goes to the server');
+    assert.ok(page.fetches.some(f => f.url === '/api/cards/c1/review' && f.method === 'POST'));
   });
 });
 
@@ -172,6 +255,7 @@ describe('signed out: studying the demo', () => {
     assert.ok(page.$('.results-actions'));
     assert.ok(page.hasText('Back to deck'));
     noDataCalls(page);
+    assert.equal(page.localStorage.length, 0, 'the demo wrote nothing to the browser');
   });
 
   test('grading changes what the deck and home say, in this page only', async () => {
