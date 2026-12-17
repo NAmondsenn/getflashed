@@ -12,8 +12,8 @@ let state = {
   modal: null,
   study: null,
   tidalUrl: null,           // where Tidal is, from /api/me: the "Manage your account" link
-  preview: null,            // /api/preview, for the signed-out page
-  previewFailed: false,
+  demo: false,              // signed out: the page runs on the sample decks, answered in the page (see startDemo)
+  demoNeeds: null,          // which page of the account's own the demo was asked for (Stats, Exams)
   signinMessage: null,      // shown above the sign-in buttons
   googleOffered: false,     // /api/auth-options: the Google button shows only when Tidal has it
   waiting: null,            // the account that signed up and waits for approval, or null
@@ -28,6 +28,7 @@ let state = {
   statsError: null,
 };
 
+let demo = null;               // the demo's stand-in for the server, only while state.demo
 let searchDebounce = null;
 let countdownTicker = null;
 let authEpoch = 0;
@@ -38,6 +39,8 @@ let statsRequest = 0;
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const api = {
   async req(method, url, body, { keepalive = false } = {}) {
+    // Signed out, nothing but the three public questions goes to the server: the demo answers the rest in the page.
+    if (state.demo && !Demo.isPublic(url)) return demo.request(method, url, body);
     const epoch = authEpoch;
     const opts = { method, credentials: 'same-origin', keepalive, headers: { 'X-Timezone': TZ } };
     if (body !== undefined) {
@@ -493,7 +496,7 @@ function go(path, { replace = false } = {}) {
 window.addEventListener('hashchange', () => route());
 
 async function route() {
-  if (!state.user) return;
+  if (!state.user && !state.demo) return;
   const path = location.hash.slice(1) || '/';
   state.overlay = null;
   state.menuOpen = false;
@@ -514,6 +517,8 @@ async function route() {
   state.activeDeck = null;
   state.view = path === '/exams' ? 'exams' : path === '/stats' ? 'stats' : 'home';
   if (path !== '/exams' && path !== '/stats' && path !== '/') history.replaceState(null, '', '#/');
+  // Stats and Exams are the account's own: the demo says so instead of asking for them.
+  if (state.demo && state.view !== 'home') { state.demoNeeds = state.view === 'stats' ? 'Stats' : 'Exams / Coursework'; state.view = 'needs-account'; }
   if (state.view === 'stats') loadStats();
   render();
   if (state.view === 'exams') refreshExams(true);
@@ -650,6 +655,7 @@ function field(label, control, hint = null) {
 // ── Download / Import ──────────────────────────────────────────────────────
 // One entry per note: { front, back } plus its card type and tags when it has them.
 const downloadDeck = deck => {
+  if (state.demo) return signInNeeded();
   const blob = new Blob([JSON.stringify({
     name: deck.name,
     description: deck.description,
@@ -901,23 +907,7 @@ function buildImportModal(modal, box, title, close) {
   }
 }
 
-const SAMPLE_DECK = {
-  name: 'Getting started with GetFlashed',
-  description: 'A short sample deck. Delete it whenever you like.',
-  cards: [
-    { front: 'What is spaced repetition?', back: 'Reviewing something at growing intervals, just before you would forget it.' },
-    { front: 'Active recall', back: 'Pulling an answer out of memory instead of re-reading it. Try to answer before you flip!' },
-    { front: 'What do the four buttons mean?', back: '**Again**: forgot it\n**Hard**: got it, barely\n**Good**: got it\n**Easy**: no effort at all' },
-    { front: 'Reveal the answer with the keyboard', back: '<kbd>Space</kbd> or <kbd>Enter</kbd>, then grade with <kbd>1</kbd>–<kbd>4</kbd>' },
-    { front: 'Tapped the wrong button?', back: 'Press **Z** (or Undo at the top) to take the last answer back.' },
-    { front: 'Cards understand *Markdown*', back: 'Like **bold**, `code`, and lists:\n- one\n- two' },
-    { front: '…and LaTeX maths', back: '$e^{i\\pi} + 1 = 0$' },
-    { template: 'cloze', front: 'Cloze cards hide part of a sentence: the {{c1::mitochondria}} makes {{c2::ATP}}.',
-      back: 'Each cloze number becomes a card of its own, studied on different days.' },
-    { template: 'reverse', front: 'bonjour', back: 'hello', tags: ['french'] },
-    { front: 'How many new cards a day?', back: '20 per deck by default. Change it in **Settings**.' },
-  ],
-};
+const SAMPLE_DECK = Demo.SAMPLE_DECK;   // the same words the demo shows (public/demo.js)
 
 // ── Bulk parse ─────────────────────────────────────────────────────────────
 const SEP_MAP = {
@@ -961,7 +951,8 @@ function parseBulk(text, sepKey) {
 const A = {
   // Ends this device's session. Signing in is Tidal's: the buttons on the front page are links to /auth/start.
   async logout() {
-    try { await api.post('/api/logout'); } catch {}
+    // A waiting account's Sign out is the one call to the server the demo makes besides the sign-in questions.
+    try { await (state.demo ? fetch('/api/logout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Timezone': TZ } }) : api.post('/api/logout')); } catch {}
     signedOut();
   },
   async openSettings() {
@@ -1463,7 +1454,10 @@ const A = {
       if (Scheduler.isLearning(card)) { s.queue.push(card); comesBack = true; }
     }
     if (!comesBack) s.done++;
-    reviewSync.enqueue({ cardId: card.id, rating, practice: s.practice, clientId, durationMs: Math.max(0, answeredAt - s.shownAt) });
+    const answer = { cardId: card.id, rating, practice: s.practice, clientId, durationMs: Math.max(0, answeredAt - s.shownAt) };
+    // The demo keeps its answers in the page: nothing to save offline or send.
+    if (state.demo) api.post(`/api/cards/${card.id}/review`, answer).catch(() => {});
+    else reviewSync.enqueue(answer);
 
     s.current = pickNext(s, card);
     s.shownAt = Date.now();
@@ -1506,6 +1500,16 @@ const A = {
     if (card) openNoteEditor(card.deckId, card);
   },
 };
+
+// Signed out, these belong to an account (AI, import, settings, editing, exams, deleting): the demo shows the sign-in
+// prompt instead of running them. What is left in A (studying, grading, undo, flipping) works on the demo.
+for (const name of ['openSettings', 'saveApiKey', 'saveReminders', 'testReminder', 'removeApiKey', 'saveNewPerDay', 'saveRetention', 'optimize',
+  'resetOptimization', 'signOutOthers', 'deleteMyData', 'generateCards', 'extractFileText', 'createExam', 'updateExam', 'deleteExam',
+  'createDeck', 'updateDeck', 'deleteDeck', 'createNote', 'saveNote', 'bulkAddCards', 'deleteCards', 'suspendCards', 'buryCards',
+  'moveCards', 'resetCards', 'importDeck', 'importAnki', 'importCsv', 'restoreBackup', 'createSampleDeck', 'examPrep', 'explain', 'editCurrentCard']) {
+  const real = A[name];
+  A[name] = function (...args) { return state.demo ? signInNeeded() : real.apply(this, args); };
+}
 
 // After a note is saved: its cards in the open deck are replaced (a cloze may have been
 // added or removed), and any in the study session get the new text.
@@ -1655,11 +1659,11 @@ function signedOut({ expired = false } = {}) {
   pendingDeletes.clear();
   reviewSync.unload();
   waiter?.stop();
-  Object.assign(state, { user: null, waiting: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'preview',
+  Object.assign(state, { user: null, waiting: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'loading',
     signinMessage: expired ? 'You’ve been signed out. Sign in again to carry on.' : null, overlay: null, settings: null, modal: null, menuOpen: false, statsDetail: null, statsError: null,
     cardView: null, focusCardId: null, searchQuery: '', searchResults: { decks: [], cards: [] }, searchLoading: false });
   history.replaceState(null, '', '#/');
-  showPreview();
+  startDemo();
 }
 
 // ── Study sessions ─────────────────────────────────────────────────────────
@@ -2059,65 +2063,48 @@ function viewError() {
 }
 
 // ── The front page, for anyone who isn't signed in ─────────────────────────
-// The admin's live numbers (from /api/preview, numbers only) with the sign-in card where the deck list would be; for an
-// account that signed up and waits for approval, the waiting card takes the card's place.
+// The real app in demo mode: the sample decks, studied and graded in the page by public/demo.js, nothing saved and none
+// of anyone's data, with the sign-in card on home and a sign-in button in the header. Features that need an account say
+// "Sign in to use this." (signInNeeded). An account that signed up and waits for approval sees the waiting card in the
+// sign-in card's place and the same demo.
 let waiter = null;
 const signedInAs = () => `Signed in as ${state.user?.displayName || state.user?.username || ''} (${state.user?.username ?? ''}) through Tidal`;
 
-async function showPreview() {
-  state.view = 'preview';
+async function startDemo() {
+  demo = Demo.create({ tz: TZ });
+  Object.assign(state, { demo: true, view: 'loading' });
   render();
-  // Two small public questions; either failing only leaves its part out.
-  const [numbers, options] = await Promise.all([
-    api.get('/api/preview').catch(() => null),
-    api.get('/api/auth-options').catch(() => null),
-  ]);
-  if (state.view !== 'preview') return;
-  state.preview = numbers;
-  state.previewFailed = !numbers;
-  state.googleOffered = options?.google === true;
-  render();
+  try {
+    // All of it answered in the page, except which sign-in buttons Tidal offers.
+    const [decks, stats, exams, settings, options] = await Promise.all([
+      api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'), api.get('/api/settings'),
+      api.get('/api/auth-options').catch(() => null),
+    ]);
+    Object.assign(state, { decks, stats, exams, settings, googleOffered: options?.google === true, view: 'home' });
+    await route();
+  } catch (e) {
+    state.view = 'error';
+    state.loadError = e.message;
+    render();
+  }
 }
 
-function viewPreview() {
-  const waiting = state.waiting;
-  const sign = h('section', { cls: 'preview-card-slot' }, waiting ? waitingCard(waiting) : signInCard());
-  const tiles = AccountPage.previewTiles(state.preview);
-  const days = AccountPage.previewDays(state.preview);
-  const note = state.previewFailed
-    ? h('p', { cls: 'preview-note', role: 'status' }, 'The live numbers aren’t available right now.') : null;
-  return h('div', { cls: 'fade-in preview-page' },
-    h('header', { cls: 'header' },
-      h('span', { cls: 'logo' },
-        h('span', { cls: 'logo-mark', html: LOGO_MARK }),
-        h('span', { cls: 'logo-text' }, 'Get', h('span', {}, 'Flashed')))),
-    h('main', { cls: 'main preview-main', id: 'main' },
-      h('div', { cls: 'page-title preview-title' },
-        h('h1', {}, 'GetFlashed'),
-        h('p', { cls: 'preview-label' }, AccountPage.PREVIEW_LABEL)),
-      note,
-      h('section', { cls: 'stats-strip five', 'aria-label': 'Live preview: study numbers' },
-        ...tiles.map(t => h('div', { cls: 'stat-cell' },
-          h('div', { cls: 'stat-cell-label' }, t.label),
-          h('div', { cls: `stat-cell-value${t.tone ? ' ' + t.tone : ''}` }, t.value),
-          t.sub ? h('div', { cls: 'stat-cell-sub' }, t.sub) : null))),
-      sign,
-      days.length ? h('section', { cls: 'viz-card' },
-        h('h2', { cls: 'viz-title' }, 'Reviews per day'),
-        h('p', { cls: 'viz-sub' }, 'The last 30 days.'),
-        h('div', { cls: 'viz', 'data-chart': 'previewDays' }),
-        vizTable('Reviews per day for the last 30 days', ['Day', 'Reviews'], days.map(d => [d.label, d.reviews]).reverse())) : null,
-    ));
-}
-
-function signInCard() {
-  const failed = state.signinMessage;
-  return h('div', { cls: 'auth-box signin-card', role: 'region', 'aria-labelledby': 'signin-title' },
-    h('h2', { cls: 'signin-title', id: 'signin-title' }, 'Sign in'),
-    failed ? h('div', { cls: 'auth-error', role: 'alert' }, failed) : null,
+// The three sign-in buttons (full-page links to /auth/start, never fetched) and the two lines under them.
+function signInLinks() {
+  return [
     ...AccountPage.signInChoices(state.googleOffered).map((s, i) => h('a',
       { cls: `btn ${i === 0 ? 'btn-primary' : 'btn-ghost'} signin-button`, href: AccountPage.signInHref(s.via) }, s.label)),
-    h('p', { cls: 'signin-line' }, AccountPage.SIGN_IN_LINE));
+    h('p', { cls: 'signin-line' }, AccountPage.SIGN_IN_LINE),
+    h('p', { cls: 'signin-line signin-preview' }, AccountPage.PREVIEW_LINE),
+  ];
+}
+
+function signInCard(title = 'Sign in') {
+  const failed = state.signinMessage;
+  return h('div', { cls: 'auth-box signin-card', role: 'region', 'aria-labelledby': 'signin-title' },
+    h('h2', { cls: 'signin-title', id: 'signin-title' }, title),
+    failed ? h('div', { cls: 'auth-error', role: 'alert' }, failed) : null,
+    ...signInLinks());
 }
 
 function waitingCard(account) {
@@ -2130,8 +2117,23 @@ function waitingCard(account) {
     h('button', { cls: 'btn btn-ghost signin-button', onclick: () => A.logout() }, 'Sign out'));
 }
 
+// What takes the place of anything that needs an account while the page is a demo.
+function signInNeeded() {
+  state.menuOpen = false;
+  state.modal = { type: 'signin-needed', draft: {}, initial: {}, returnFocus: document.activeElement?.dataset?.key || null };
+  render();
+}
+
+// Stats and Exams / Coursework in the demo: the header stays, the page says to sign in.
+function viewNeedsAccount() {
+  return h('div', { cls: 'fade-in' }, buildHeader(),
+    h('main', { cls: 'main', id: 'main' },
+      h('div', { cls: 'page-title' }, h('h1', {}, state.demoNeeds)),
+      h('section', { cls: 'demo-slot' }, state.waiting ? waitingCard(state.waiting) : signInCard(AccountPage.SIGN_IN_NEEDED))));
+}
+
 // A reply from /api/me: what to show. An approved account opens the app; a waiting one gets the waiting card and is
-// checked every 30 seconds; anyone else gets the front page with the sign-in card.
+// checked every 30 seconds; anyone else gets the demo with the sign-in card.
 async function enter(me) {
   state.tidalUrl = typeof me?.tidalUrl === 'string' ? me.tidalUrl : null;
   const account = me?.account ?? null;
@@ -2141,6 +2143,7 @@ async function enter(me) {
   if (account?.status === 'approved') {
     AccountPage.adoptLegacyAnswers(localStorage, account);
     state.user = account;
+    state.demo = false; demo = null;
     await loadHome();
     // A signed-in person who came back from a failed sign-in (to restore a backup, say) is told too.
     if (signinMessage) toast(signinMessage, { type: 'error' });
@@ -2149,7 +2152,7 @@ async function enter(me) {
   state.user = null;
   state.waiting = account && (account.status === 'pending' || account.status === 'declined') ? account : null;
   state.signinMessage = signinMessage;
-  showPreview();
+  startDemo();
   if (state.waiting?.status === 'pending') watchApproval(state.waiting);
 }
 
@@ -2177,8 +2180,10 @@ async function boot() {
 }
 
 function buildHeader() {
-  const onExams = state.view === 'exams';
-  const onStats = state.view === 'stats';
+  // In the demo, Stats and Exams are pages that ask for an account, but the header still shows which one was asked for.
+  const asked = state.view === 'needs-account' ? state.demoNeeds : null;
+  const onExams = state.view === 'exams' || asked === 'Exams / Coursework';
+  const onStats = state.view === 'stats' || asked === 'Stats';
   return h('header', { cls: 'header' },
     h('a', { cls: 'logo', href: '#/', 'aria-label': 'GetFlashed: all decks' },
       h('span', { cls: 'logo-mark', html: LOGO_MARK }),
@@ -2195,8 +2200,10 @@ function buildHeader() {
         h('span', { html: I.calendar }),
         // The short label takes over on narrower screens, before the labels go altogether.
         h('span', { cls: 'btn-label btn-label-full' }, 'Exams / Coursework'), h('span', { cls: 'btn-label btn-label-short' }, 'Exams')),
-      h('button', { cls: 'btn btn-primary', 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
+      h('button', { cls: `btn ${state.demo ? 'btn-ghost' : 'btn-primary'}`, 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
         h('span', { html: I.plus }), h('span', { cls: 'btn-label' }, 'New deck')),
+      // Signed out the way in is a full-page link; a waiting account has its card on home instead.
+      state.demo && !state.waiting ? h('a', { cls: 'btn btn-primary header-signin', href: AccountPage.signInHref('password') }, 'Sign in with Tidal') : null,
       buildMenu(),
     ),
   );
@@ -2215,12 +2222,12 @@ function buildMenu() {
     h('button', { cls: 'btn btn-ghost btn-icon menu-button', 'aria-label': 'More options', 'aria-haspopup': 'menu',
       'aria-expanded': String(state.menuOpen), 'data-key': 'btn-menu', onclick: toggle }, h('span', { html: I.more })),
     state.menuOpen ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More options', onkeydown: menuKeys },
-      h('div', { cls: 'menu-user' }, signedInAs()),
-      state.tidalUrl ? h('a', { cls: 'menu-item', role: 'menuitem', tabindex: '-1', href: state.tidalUrl, target: '_blank', rel: 'noopener noreferrer' }, h('span', { html: I.user }), 'Manage your account in Tidal') : null,
+      state.demo ? null : h('div', { cls: 'menu-user' }, signedInAs()),
+      state.tidalUrl && !state.demo ? h('a', { cls: 'menu-item', role: 'menuitem', tabindex: '-1', href: state.tidalUrl, target: '_blank', rel: 'noopener noreferrer' }, h('span', { html: I.user }), 'Manage your account in Tidal') : null,
       item(I.upload,   'Import…',            () => openImport()),
       item(I.settings, 'Settings',           () => A.openSettings()),
       item(I.keyboard, 'Keyboard shortcuts', () => { state.overlay = 'shortcuts'; render(); }),
-      item(I.logout,   'Sign out',           () => A.logout()),
+      state.demo ? null : item(I.logout, 'Sign out', () => A.logout()),
     ) : null,
   );
 }
@@ -2369,6 +2376,7 @@ function viewHome() {
   }
 
   main.appendChild(h('h1', { cls: 'visually-hidden' }, 'Your decks'));
+  if (state.demo) main.appendChild(h('section', { cls: 'demo-slot' }, state.waiting ? waitingCard(state.waiting) : signInCard()));
   const strip = statsStrip();
   if (strip) main.appendChild(strip);
 
@@ -3025,33 +3033,6 @@ function studyDaysBack(n) {
 }
 
 const charts = {
-  // Reviews per day over the last 30 days, on the front page (numbers from /api/preview).
-  previewDays(el, width) {
-    const data = AccountPage.previewDays(state.preview);
-    const left = 34, bottom = 22, top = 16, height = 170;
-    const plotW = Math.max(120, width - left - 4), plotH = height - top - bottom;
-    const ticks = niceTicks(Math.max(0, ...data.map(d => d.reviews)));
-    const max = ticks[ticks.length - 1];
-    const y = v => top + plotH - (v / max) * plotH;
-    const band = plotW / data.length;
-    const barW = Math.max(2, Math.min(24, band - 2));
-    const svg = svgEl('svg', { width, height, class: 'viz-svg', role: 'img', 'aria-label': 'Reviews on each of the last 30 days. The table below has the numbers.' });
-    for (const t of ticks) {
-      svg.appendChild(svgEl('line', { x1: left, x2: left + plotW, y1: y(t), y2: y(t), class: t ? 'viz-grid' : 'viz-baseline' }));
-      svg.appendChild(svgEl('text', { x: left - 6, y: y(t) + 4, class: 'viz-axis-label', 'text-anchor': 'end' }, compact(t)));
-    }
-    data.forEach((d, i) => {
-      const x = left + i * band + (band - barW) / 2;
-      if (d.reviews) svg.appendChild(roundedBar(x, y(d.reviews), barW, y(0) - y(d.reviews)));
-      if (i === 0 || i === data.length - 1) {
-        svg.appendChild(svgEl('text', { x: left + i * band + band / 2, y: height - 6, class: 'viz-axis-label', 'text-anchor': i ? 'end' : 'start' }, d.label));   // the oldest bar is 29 days back, and says so
-      }
-      const hit = svgEl('rect', { x: left + i * band, y: top, width: band, height: plotH, class: 'viz-hit', tabindex: '0', 'aria-label': d.label + ': ' + plural(d.reviews, 'review') });
-      svg.appendChild(withTip(hit, () => [{ value: plural(d.reviews, 'review'), label: d.label }]));
-    });
-    el.replaceChildren(svg);
-  },
-
   // Answers per study day: weeks as columns, Monday to Sunday down each one.
   heatmap(el, width) {
     const st = state.statsDetail;
@@ -3167,7 +3148,7 @@ const charts = {
 
 // Draws every chart on the page at its box's current width.
 function drawCharts() {
-  if (!(state.view === 'stats' && state.statsDetail) && !(state.view === 'preview' && state.preview)) return;
+  if (!(state.view === 'stats' && state.statsDetail)) return;
   vizTip.hide();
   document.querySelectorAll('[data-chart]').forEach(el => charts[el.dataset.chart]?.(el, el.clientWidth));
 }
@@ -3310,6 +3291,7 @@ async function loadStats() {
 // Each modal keeps what's typed in modal.draft (bound with bindDraft), so it survives
 // re-renders, and asks before discarding changes.
 function openModal(modal, draft = {}) {
+  if (state.demo && modal.type !== 'nothing-due') return signInNeeded();   // the demo has no use for any other dialog
   state.menuOpen = false;
   state.modal = { ...modal, draft: { ...draft }, initial: { ...draft },
     returnFocus: document.activeElement?.dataset?.key || null };
@@ -3746,6 +3728,16 @@ function viewModal() {
     ));
     box.appendChild(h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close')));
 
+  } else if (modal.type === 'signin-needed') {
+    box.appendChild(title(AccountPage.SIGN_IN_NEEDED));
+    if (state.waiting) {
+      box.appendChild(h('p', { cls: 'dialog-message' }, 'Your account is waiting for approval. This opens once it has been approved.'));
+    } else {
+      box.appendChild(h('p', { cls: 'dialog-message' }, 'This needs an account. The sample decks here are a preview, and nothing in them is saved.'));
+      box.appendChild(h('div', { cls: 'signin-card dialog-signin' }, ...signInLinks()));
+    }
+    box.appendChild(h('div', { cls: 'form-actions' }, h('button', { cls: 'btn btn-ghost', onclick: close }, 'Close')));
+
   } else if (modal.type === 'nothing-due') {
     box.appendChild(title('Nothing to study right now'));
     box.appendChild(h('p', { cls: 'dialog-message' },
@@ -4147,7 +4139,7 @@ function render() {
   const modalScroll = app.querySelector('.modal')?.scrollTop ?? null;
 
   app.innerHTML = '';
-  const views = { loading: viewLoading, error: viewError, preview: viewPreview, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
+  const views = { loading: viewLoading, error: viewError, 'needs-account': viewNeedsAccount, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
   app.appendChild((views[state.view] || viewHome)());
   const modal = viewModal();
   if (modal) app.appendChild(modal);
@@ -4165,11 +4157,11 @@ function render() {
   }
   if (modalScroll != null) { const m = app.querySelector('.modal'); if (m) m.scrollTop = modalScroll; }
 
-  const titles = { deck: state.activeDeck?.name, exams: 'Exams / Coursework', stats: 'Stats', study: 'Studying', results: 'Session complete' };
+  const titles = { deck: state.activeDeck?.name, exams: 'Exams / Coursework', stats: 'Stats', study: 'Studying', results: 'Session complete', 'needs-account': state.demoNeeds };
   document.title = titles[state.view] ? `${titles[state.view]} · GetFlashed` : 'GetFlashed, a study notebook';
 
   // Live countdown ticker: only when something on screen needs it
-  if (state.view === 'stats' || state.view === 'preview') requestAnimationFrame(drawCharts);
+  if (state.view === 'stats') requestAnimationFrame(drawCharts);
   else vizTip.hide();
 
   if (document.querySelector('[data-countdown]')) startCountdownTicker();
@@ -4269,7 +4261,7 @@ function renderTidal() {
   const el = tidal.el;
   el.innerHTML = '';
   const data = tidal.data;
-  if (!data || state.view === 'preview') return;
+  if (!data) return;
   const t = data.timer;
   const ctx = tidalContextDeck();
   const here = ctx ? data.subjects.find(s => s.itemId === ctx.root.id) : null;
@@ -4382,7 +4374,7 @@ const inManyDecksSession = () => state.view === 'study' && !!state.study && !sta
 // card for now, it is not a reason to stop offering.
 function studyPromptView(ignoreReach = false) {
   const data = tidal.data, p = data?.prompt;
-  if (!data || !(tidal.reachable || ignoreReach) || !p || !p.enabled || state.view === 'preview') return null;
+  if (!data || !(tidal.reachable || ignoreReach) || !p || !p.enabled) return null;
   const now = Date.now();
   if (now < p.snoozedUntil || now < studyPrompt.hiddenUntil) return null;
   if (state.view === 'study' && state.study && (state.study.deckId || state.study.promptDone)) return null;

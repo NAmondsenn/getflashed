@@ -1,0 +1,210 @@
+// The signed-out page's demo: an in-page stand-in for the server, so the real app (home, deck, study, results) runs on
+// the sample deck with nothing saved and none of anyone's data. app.js sends every API call here while signed out; this
+// module answers the few the demo supports from memory, with the same client scheduler the app studies with, and refuses
+// the rest with "Sign in to use this." It never touches the network, the page or storage, and a reload starts again.
+// A plain script in the browser (global Demo) and a module in the tests, like scheduler.js.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.Demo = factory();
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  const DAY = 24 * 60 * 60 * 1000;
+  const NEW_PER_DAY = 20;
+  const NEEDS_ACCOUNT = 'Sign in to use this.';
+
+  // What "Try a sample deck" makes, and what the demo shows (shared, so there is one copy of the words).
+  const SAMPLE_DECK = {
+    name: 'Getting started with GetFlashed',
+    description: 'A short sample deck. Delete it whenever you like.',
+    cards: [
+      { front: 'What is spaced repetition?', back: 'Reviewing something at growing intervals, just before you would forget it.' },
+      { front: 'Active recall', back: 'Pulling an answer out of memory instead of re-reading it. Try to answer before you flip!' },
+      { front: 'What do the four buttons mean?', back: '**Again**: forgot it\n**Hard**: got it, barely\n**Good**: got it\n**Easy**: no effort at all' },
+      { front: 'Reveal the answer with the keyboard', back: '<kbd>Space</kbd> or <kbd>Enter</kbd>, then grade with <kbd>1</kbd>–<kbd>4</kbd>' },
+      { front: 'Tapped the wrong button?', back: 'Press **Z** (or Undo at the top) to take the last answer back.' },
+      { front: 'Cards understand *Markdown*', back: 'Like **bold**, `code`, and lists:\n- one\n- two' },
+      { front: '…and LaTeX maths', back: '$e^{i\\pi} + 1 = 0$' },
+      { template: 'cloze', front: 'Cloze cards hide part of a sentence: the {{c1::mitochondria}} makes {{c2::ATP}}.',
+        back: 'Each cloze number becomes a card of its own, studied on different days.' },
+      { template: 'reverse', front: 'bonjour', back: 'hello', tags: ['french'] },
+      { front: 'How many new cards a day?', back: '20 per deck by default. Change it in **Settings**.' },
+    ],
+  };
+
+  // The sample as two decks, by position in SAMPLE_DECK.cards. `studied` notes start as reviews that came due, so the
+  // home page shows due counts as a real user's does; the rest are new.
+  const DECKS = [
+    { id: 'demo-deck-1', name: 'Getting started with GetFlashed', description: 'How the app works. Study it to try it.',
+      color: '#34c759', notes: [0, 1, 2, 3, 4, 9], studied: [0, 1] },
+    { id: 'demo-deck-2', name: 'Card types and formatting', description: 'Markdown, maths, cloze and reverse cards.',
+      color: '#007aff', notes: [5, 6, 7, 8], studied: [5] },
+  ];
+
+  // Only these go to the real server: who is signed in, whether Google is offered, and whether it is up.
+  const PUBLIC = new Set(['/api/me', '/api/auth-options', '/api/health']);
+  const isPublic = url => PUBLIC.has(url);
+
+  const fail = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
+  const needsAccount = () => fail(403, NEEDS_ACCOUNT, { needsAccount: true });
+  const fold = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const copy = c => ({ ...c, tags: [...c.tags] });
+  const SCHEDULE = ['state', 'step', 'ease', 'interval', 'due', 'reviews', 'lapses', 'lastReview', 'stability', 'difficulty'];
+
+  function create({ Scheduler = globalThis.Scheduler, Notes = globalThis.Notes, tz = 'UTC', now = Date.now, rng = Math.random } = {}) {
+    const start = now();
+    const decks = [];
+    const cards = [];
+    const reviews = [];   // { cardId, noteId, rating, kind, ts, clientId, before }
+
+    // Notes become cards the way the server makes them: one per template side or cloze number.
+    DECKS.forEach((def, d) => {
+      decks.push({ id: def.id, name: def.name, description: def.description, color: def.color, createdAt: start - d, seeded: null });
+      def.notes.forEach((at, n) => {
+        const note = SAMPLE_DECK.cards[at];
+        const template = note.template || 'basic';
+        const noteId = `demo-note-${at}`;
+        for (const ord of Notes.ordsFor(template, note.front)) {
+          const card = {
+            id: `demo-card-${cards.length + 1}`, deckId: def.id, noteId, template, ord, front: note.front, back: note.back,
+            tags: [...(note.tags || [])], suspended: false, buriedUntil: null, createdAt: start - DAY * 7 + cards.length,
+            state: 'new', step: 0, ease: 2.5, stability: null, difficulty: null, interval: 0, due: 0, reviews: 0, lapses: 0, lastReview: null,
+          };
+          if (def.studied.includes(at)) {
+            // Learnt five days ago, back today.
+            Object.assign(card, { state: 'review', interval: 4, due: Scheduler.studyDayStart(start, tz), reviews: 3, stability: 4,
+              difficulty: 5.5, lastReview: start - DAY * 5 });
+            decks[d].seeded = card.lastReview;
+          }
+          cards.push(card);
+        }
+      });
+    });
+
+    const dayStart = t => Scheduler.studyDayStart(t, tz);
+    const deckOf = id => decks.find(d => d.id === id);
+    const cardOf = id => cards.find(c => c.id === id);
+    // Siblings (cards of one note) are never studied on the same day, as on the server.
+    const siblingStudiedToday = (c, t) => reviews.some(r => r.noteId === c.noteId && r.cardId !== c.id && r.kind !== 'practice' && r.ts >= dayStart(t));
+    const siblingDue = (c, t) => cards.some(s => s.noteId === c.noteId && s.id !== c.id && s.state !== 'new' && s.due <= t);
+    const firstNew = c => c.ord === Math.min(...cards.filter(s => s.noteId === c.noteId && s.state === 'new').map(s => s.ord));
+    const newReady = (c, t) => c.state === 'new' && firstNew(c) && !siblingStudiedToday(c, t) && !siblingDue(c, t);
+    const reviewReady = (c, t) => c.state === 'review' && c.due <= t && !siblingStudiedToday(c, t);
+    const learningDue = (c, t) => Scheduler.isLearning(c) && c.due <= t;
+    const onePerNote = (list, seen = new Set()) => list.filter(c => !seen.has(c.noteId) && seen.add(c.noteId));
+
+    function summary(deck, t) {
+      const mine = cards.filter(c => c.deckId === deck.id);
+      const startedToday = new Set(reviews.filter(r => r.kind === 'new' && r.ts >= dayStart(t) && mine.some(c => c.id === r.cardId)).map(r => r.cardId)).size;
+      const learning = mine.filter(c => learningDue(c, t)).length;
+      const review = new Set(mine.filter(c => reviewReady(c, t)).map(c => c.noteId)).size;
+      const mineReviews = reviews.filter(r => mine.some(c => c.id === r.cardId));
+      return {
+        id: deck.id, name: deck.name, description: deck.description, createdAt: deck.createdAt,
+        lastStudied: Math.max(deck.seeded ?? 0, ...mineReviews.map(r => r.ts)) || null,
+        parentId: null, color: deck.color, speechFront: '', speechBack: '', examId: null, effectiveExamId: null,
+        cardCount: mine.length, suspendedCount: 0,
+        newCount: Math.max(0, Math.min(mine.filter(c => newReady(c, t)).length, NEW_PER_DAY - startedToday)), newLimit: NEW_PER_DAY,
+        newTotal: mine.filter(c => c.state === 'new').length, learningCount: learning, reviewCount: review, dueCount: learning + review, examPace: null,
+      };
+    }
+
+    function queue(deckId, t) {
+      const scope = deckId ? cards.filter(c => c.deckId === deckId) : cards;
+      const learning = scope.filter(c => Scheduler.isLearning(c) && c.due <= t + Scheduler.CONFIG.learnAheadMinutes * Scheduler.MINUTE).sort((a, b) => a.due - b.due);
+      const seen = new Set(learning.map(c => c.noteId));
+      const review = onePerNote(scope.filter(c => reviewReady(c, t)).sort((a, b) => a.due - b.due), seen);
+      const fresh = onePerNote(decks.map(d => summary(d, t)).filter(d => d.newCount > 0 && (!deckId || d.id === deckId)).flatMap(d =>
+        cards.filter(c => c.deckId === d.id && newReady(c, t)).sort((a, b) => a.createdAt - b.createdAt).slice(0, d.newCount)), seen);
+      const next = scope.filter(c => c.state !== 'new' && c.due > t).map(c => c.due);
+      return {
+        cards: [...learning, ...review, ...fresh].map(c => ({ ...copy(c), deckName: deckOf(c.deckId).name })),
+        counts: { learning: learning.length, review: review.length, new: fresh.length },
+        truncated: false, nextDue: next.length ? Math.min(...next) : null,
+      };
+    }
+
+    function stats(t) {
+      const all = decks.map(d => summary(d, t));
+      const sum = key => all.reduce((n, d) => n + d[key], 0);
+      const today = reviews.filter(r => r.ts >= dayStart(t)).length;
+      const week = reviews.filter(r => r.ts >= Scheduler.addStudyDays(t, -6, tz));
+      // Only this page's answers exist, so the streak is today or nothing.
+      return {
+        totalCards: sum('cardCount'), newCards: sum('newTotal'), newToday: sum('newCount'), learningNow: sum('learningCount'), dueNow: sum('dueCount'),
+        reviewsToday: today, totalReviews: reviews.length, streak: today ? 1 : 0, sparkline: [...Array(13).fill(0), today],
+        accuracy: week.length ? Math.round(100 * week.filter(r => r.rating > 1).length / week.length) : null,
+      };
+    }
+
+    function review(cardId, body) {
+      const { rating, practice = false, clientId = null } = body ?? {};
+      if (![1, 2, 3, 4].includes(rating)) throw fail(400, 'Invalid rating (1-4)');
+      if (typeof practice !== 'boolean') throw fail(400, 'Invalid practice flag');
+      if (clientId !== null && !(typeof clientId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(clientId))) throw fail(400, 'Invalid client id');
+      const card = cardOf(cardId);
+      if (clientId && reviews.some(r => r.clientId === clientId)) return { card: card ? copy(card) : null, duplicate: true };
+      if (!card) throw fail(404, 'Card not found');
+      const t = now();
+      const before = Object.fromEntries(SCHEDULE.map(k => [k, card[k]]));
+      let kind = 'practice';
+      if (!practice) {
+        const { kind: was, ...next } = Scheduler.schedule(card, rating, t, { tz, rng });
+        Object.assign(card, next, { lastReview: t });
+        kind = was;
+      }
+      reviews.push({ cardId, noteId: card.noteId, rating, kind, ts: t, clientId, before });
+      return { card: copy(card) };
+    }
+
+    function undo(clientId) {
+      const i = reviews.findIndex(r => r.clientId === clientId);
+      if (i < 0) throw fail(404, 'Answer not found');
+      const r = reviews[i];
+      if (reviews.some((o, j) => j > i && o.cardId === r.cardId)) throw fail(409, 'Only the most recent answer for a card can be undone');
+      Object.assign(cardOf(r.cardId), r.before);
+      reviews.splice(i, 1);
+      return { card: copy(cardOf(r.cardId)) };
+    }
+
+    function search(q) {
+      const word = fold(q.trim());
+      if (!word) return { decks: [], cards: [] };
+      const t = now();
+      const hit = (...text) => text.some(s => fold(s).includes(word));
+      return {
+        decks: decks.filter(d => hit(d.name, d.description)).map(d => summary(d, t)),
+        cards: onePerNote(cards.filter(c => hit(c.front, c.back, c.tags.join(' ')))).slice(0, 30).map(c => ({ ...copy(c), deckName: deckOf(c.deckId).name })),
+      };
+    }
+
+    async function request(method, url, body) {
+      const [pathname, query = ''] = String(url).split('?');
+      const params = new URLSearchParams(query);
+      const t = now();
+      let m;
+      if (method === 'GET') {
+        if (pathname === '/api/decks') return decks.map(d => summary(d, t));
+        if (pathname === '/api/stats') return stats(t);
+        if (pathname === '/api/exams') return [];
+        if (pathname === '/api/settings') {
+          return { hasKey: false, provider: 'anthropic', newPerDay: NEW_PER_DAY, desiredRetention: Scheduler.CONFIG.defaultRetention, fsrsParams: null };
+        }
+        if (pathname === '/api/study') return queue(null, t);
+        if (pathname === '/api/search') return search(params.get('q') || '');
+        if ((m = pathname.match(/^\/api\/decks\/([\w-]+)\/(cards|study)$/))) {
+          if (!deckOf(m[1])) throw fail(404, 'Deck not found');
+          return m[2] === 'study' ? queue(m[1], t) : cards.filter(c => c.deckId === m[1]).map(copy);
+        }
+      } else if (method === 'POST') {
+        if ((m = pathname.match(/^\/api\/cards\/([\w-]+)\/review$/))) return review(m[1], body);
+        if ((m = pathname.match(/^\/api\/reviews\/([\w-]+)\/undo$/))) return undo(m[1]);
+      }
+      throw needsAccount();
+    }
+
+    return { request };
+  }
+
+  return { create, isPublic, SAMPLE_DECK, NEEDS_ACCOUNT };
+});

@@ -790,9 +790,9 @@ async function liveUser(req, res) {
   return null;
 }
 
-// A waiting account's session works for these only: its status, signing out, what a visitor sees (the preview and the
-// sign-in options) and the health check.
-const WAITING_MAY = new Set(['GET /me', 'HEAD /me', 'POST /logout', 'GET /preview', 'HEAD /preview', 'GET /auth-options', 'HEAD /auth-options', 'GET /health', 'HEAD /health']);
+// A waiting account's session works for these only: its status, signing out, what a visitor sees (the sign-in options)
+// and the health check.
+const WAITING_MAY = new Set(['GET /me', 'HEAD /me', 'POST /logout', 'GET /auth-options', 'HEAD /auth-options', 'GET /health', 'HEAD /health']);
 
 // Every /api request passes here after the sign-in's own checks. A session whose account is gone, ended or not approved
 // is ended; a waiting account reaches only WAITING_MAY; a due status check starts in the background (req.statusCheck, which
@@ -2206,8 +2206,7 @@ app.post('/api/reviews/:clientId/undo', requireAuth, (req, res) => {
 });
 
 // ── Stats ─────────────────────────────────────────────────────────────────────
-// The numbers behind the home page's stats strip, for one user at `now` in time zone `tz`. The preview for visitors
-// uses the same function, so the two can never disagree about what a streak or a due card is.
+// The numbers behind the home page's stats strip, for one user at `now` in time zone `tz`.
 function statsFor(userId, now, tz) {
   const dayStart = n => Scheduler.addStudyDays(now, n, tz);   // start of the study day n days from today
 
@@ -3063,42 +3062,7 @@ Output JSON only, no prose before or after, exactly:
 });
 
 // ── What a visitor sees before signing in ────────────────────────────────────
-// The admin's study numbers, for anyone, signed in or not. Only numbers come out of here: each value is built from a count
-// or a date's position in a list, never from a row's text, so a deck, card, subject, exam or picture can't leak through.
-const PREVIEW_MS = 60 * 1000;
-let previewCache = null;   // { numbers, until }
-
-// { streak, totalCards, dueToday, reviewsToday, accuracy, reviewsPerDay } for the admin's account, in the admin's saved
-// reminder time zone or else the server's; zeros before the admin has signed in once. reviewsPerDay is 30 counts, oldest
-// first, today last. The numbers are the ones the admin's own home page shows (statsFor).
-function previewNumbers(now = Date.now()) {
-  const adminId = adminUserId();
-  const saved = adminId == null ? null : db.prepare('SELECT reminder_tz FROM users WHERE id = ?').get(adminId)?.reminder_tz;
-  const tz = saved && Scheduler.isValidTimeZone(saved) ? saved : SERVER_TZ;
-  const count = n => (Number.isFinite(n) ? n : 0);
-  if (adminId == null) {
-    return { streak: 0, totalCards: 0, dueToday: 0, reviewsToday: 0, accuracy: null, reviewsPerDay: new Array(30).fill(0) };
-  }
-  const stats = statsFor(adminId, now, tz);
-  const starts = Array.from({ length: 31 }, (_, i) => Scheduler.addStudyDays(now, i - 29, tz));
-  const perDay = db.prepare('SELECT COUNT(*) AS n FROM reviews WHERE user_id = ? AND ts >= ? AND ts < ?');
-  return {
-    streak: count(stats.streak),
-    totalCards: count(stats.totalCards),
-    dueToday: count(stats.dueNow),
-    reviewsToday: count(stats.reviewsToday),
-    accuracy: stats.accuracy === null ? null : count(stats.accuracy),
-    reviewsPerDay: starts.slice(0, 30).map((start, i) => count(perDay.get(adminId, start, starts[i + 1]).n)),
-  };
-}
-
-// Kept for a minute here as well as by the browser, so a crowd of visitors is one pass over the admin's reviews.
-app.get('/api/preview', (req, res) => {
-  const now = Date.now();
-  if (!previewCache || now >= previewCache.until) previewCache = { numbers: previewNumbers(now), until: now + PREVIEW_MS };
-  res.set('Cache-Control', 'public, max-age=60').json(previewCache.numbers);
-});
-
+// Nothing of anyone's data: the page shows a demo of its own (public/demo.js). Only this, so the sign-in card knows its buttons.
 // Whether Tidal offers Google, so the sign-in card shows the button only when it will work. Asked of Tidal's public route
 // at most every 5 minutes (a call under way is shared, so a crowd is one call); an answer that is only "can't reach Tidal"
 // or an odd reply means no, and is kept for 30 seconds, so Google comes back soon after Tidal does.

@@ -14,7 +14,9 @@
     { via: 'signup', label: 'Create a Tidal account' },
   ];
   const SIGN_IN_LINE = 'GetFlashed uses your Tidal account.';
-  const PREVIEW_LABEL = 'Live preview · read only';
+  // Said under the sign-in buttons while the page is a demo, and when a feature needs an account.
+  const PREVIEW_LINE = 'Preview: nothing here is saved.';
+  const SIGN_IN_NEEDED = 'Sign in to use this.';
   const WAIT_POLL_MS = 30000;
   const WAIT_CHECK_TIMEOUT_MS = 10000;
   const SIGNIN_FAILED = 'Signing in didn’t finish. Try again.';
@@ -34,31 +36,6 @@
   // Tidal's own words for a new sign-up, with this app's name where it needs one (there is none to name here).
   const waitingText = name =>
     `Thanks for signing up, ${name}. New sign-ups require admin approval. You will be signed in automatically once your account has been approved. In the meantime, you can view the live preview.`;
-
-  // The five numbers under the heading, in order. `p` is /api/preview's reply; a missing number shows a dot, except an
-  // accuracy of null in a reply that arrived: no answers in the last 7 days, which says so.
-  function previewTiles(p) {
-    const n = v => (Number.isFinite(v) ? v : null);
-    const show = v => (n(v) === null ? '·' : n(v).toLocaleString('en-GB'));
-    const streak = n(p?.streak);
-    const accuracy = n(p?.accuracy);
-    return [
-      { label: 'Study streak', value: show(p?.streak), sub: streak === null ? '' : streak === 1 ? 'day' : 'days', tone: 'accent' },
-      { label: 'Total cards', value: show(p?.totalCards), sub: '', tone: '' },
-      { label: 'Due today', value: show(p?.dueToday), sub: '', tone: n(p?.dueToday) > 0 ? 'amber' : '' },
-      { label: 'Reviews today', value: show(p?.reviewsToday), sub: '', tone: '' },
-      { label: '7-day accuracy', value: accuracy !== null ? `${accuracy}%` : p && p.accuracy === null ? 'None yet' : '·', sub: '', tone: '' },
-    ];
-  }
-  // The last 30 days, oldest first. A server's idea of "today" may not be the visitor's, so the days are named by how
-  // far back they are, never by date.
-  function previewDays(p) {
-    const list = Array.isArray(p?.reviewsPerDay) ? p.reviewsPerDay.map(v => (Number.isFinite(v) ? v : 0)) : [];
-    return list.map((reviews, i) => {
-      const back = list.length - 1 - i;
-      return { reviews, label: back === 0 ? 'Today' : back === 1 ? 'Yesterday' : `${back} days ago` };
-    });
-  }
 
   // What to do with answers queued for `accountId`, given what /api/me says now. They are sent only to the account that
   // queued them: another account signed in on this device (in another tab, say) must never receive them. Anything else
@@ -160,8 +137,8 @@
   }
 
   return {
-    SIGN_IN, SIGN_IN_LINE, PREVIEW_LABEL, WAIT_POLL_MS, WAIT_CHECK_TIMEOUT_MS, RESTORE_SIGN_IN_AGAIN,
-    signInChoices, signInHref, signinMessage, waitingText, previewTiles, previewDays,
+    SIGN_IN, SIGN_IN_LINE, PREVIEW_LINE, SIGN_IN_NEEDED, WAIT_POLL_MS, WAIT_CHECK_TIMEOUT_MS, RESTORE_SIGN_IN_AGAIN,
+    signInChoices, signInHref, signinMessage, waitingText,
     queueVerdict, adoptLegacyAnswers, createWaiter,
   };
 });

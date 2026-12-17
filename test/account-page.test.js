@@ -1,4 +1,4 @@
-// The sign-in pages' logic (public/account-page.js): the sign-in and waiting cards' words, the preview's numbers, which
+// The sign-in pages' logic (public/account-page.js): the sign-in and waiting cards' words, the demo's sign-in lines, which
 // account may send answers saved offline, and how the waiting card checks for approval. Also what the page's source
 // may no longer contain (passwords) and must now contain (the Tidal sign-in).
 const { test, describe } = require('node:test');
@@ -27,7 +27,8 @@ describe('sign-in messages', () => {
       { via: 'signup', label: 'Create a Tidal account' },
     ]);
     assert.equal(AccountPage.SIGN_IN_LINE, 'GetFlashed uses your Tidal account.');
-    assert.equal(AccountPage.PREVIEW_LABEL, 'Live preview · read only');
+    assert.equal(AccountPage.PREVIEW_LINE, 'Preview: nothing here is saved.');
+    assert.equal(AccountPage.SIGN_IN_NEEDED, 'Sign in to use this.');
     assert.equal(AccountPage.WAIT_POLL_MS, 30000);
     // Google shows only when Tidal offers it.
     assert.deepEqual(AccountPage.signInChoices(false).map(s => s.via), ['password', 'signup']);
@@ -39,28 +40,6 @@ describe('sign-in messages', () => {
   test('the waiting card’s words', () => {
     assert.equal(AccountPage.waitingText('Sam'),
       'Thanks for signing up, Sam. New sign-ups require admin approval. You will be signed in automatically once your account has been approved. In the meantime, you can view the live preview.');
-  });
-});
-
-describe('the preview’s numbers', () => {
-  test('five tiles with the stated labels, a dot for what is missing', () => {
-    const tiles = AccountPage.previewTiles({ streak: 4, totalCards: 1234, dueToday: 7, reviewsToday: 0, accuracy: 91 });
-    assert.deepEqual(tiles.map(t => t.label), ['Study streak', 'Total cards', 'Due today', 'Reviews today', '7-day accuracy']);
-    assert.deepEqual(tiles.map(t => t.value), ['4', '1,234', '7', '0', '91%']);
-    const none = AccountPage.previewTiles({ streak: 0, totalCards: 0, dueToday: 0, reviewsToday: 0, accuracy: null });
-    assert.equal(none[4].value, 'None yet', 'no answers in 7 days says so, with no stray dot');
-    assert.equal(AccountPage.previewTiles({ streak: 1, accuracy: undefined })[4].value, '·');
-    assert.deepEqual(AccountPage.previewTiles(null).map(t => t.value), ['·', '·', '·', '·', '·']);
-  });
-
-  test('thirty days, oldest first, named by how far back', () => {
-    const days = AccountPage.previewDays({ reviewsPerDay: Array.from({ length: 30 }, (_, i) => i) });
-    assert.equal(days.length, 30);
-    assert.deepEqual([days[29].label, days[28].label, days[27].label, days[0].label], ['Today', 'Yesterday', '2 days ago', '29 days ago']);
-    assert.equal(days[29].reviews, 29);
-    assert.deepEqual(AccountPage.previewDays({}), []);
-    // The chart's axis takes its words from these labels, so the oldest bar is never called "30 days ago".
-    assert.equal(/30 days ago/.test(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'public', 'app.js'), 'utf8')), false);
   });
 });
 
@@ -341,7 +320,7 @@ describe('the page’s start-up', () => {
       localStorage: { length: 0, key: () => null, getItem: () => null, setItem() {}, removeItem() {} },
       location: { search, pathname: '/', hash: '#/' },
       history: { replaceState: (a, b, url) => log.replaced.push(url) },
-      loadHome: async () => {}, showPreview: () => { log.shown++; }, watchApproval() {},
+      loadHome: async () => {}, startDemo: () => { log.shown++; }, watchApproval() {},
       toast: (message, options) => log.toasts.push({ message, options }),
     };
     vm.createContext(sandbox);
@@ -382,10 +361,17 @@ describe('the page no longer handles passwords', () => {
     for (const gone of ['/api/auth/', 'current-password', 'new-password', 'signupOpen', 'authMode', 'authError', 'viewAuth', 'changePassword', 'ALLOW_PRIVATE_WEBHOOKS']) {
       assert.ok(!appSource.includes(gone), `app.js still has ${gone}`);
     }
-    for (const kept of ['/api/me', '/api/preview', '/api/logout', '/auth/start?via=', 'Delete my GetFlashed data', 'RESTORE', 'DELETE', 'Manage your account in Tidal']) {
+    for (const kept of ['/api/me', '/api/auth-options', '/api/logout', '/auth/start?via=', 'Delete my GetFlashed data', 'RESTORE', 'DELETE', 'Manage your account in Tidal']) {
       assert.ok(appSource.includes(kept), `app.js lost ${kept}`);
     }
     assert.doesNotMatch(appSource, /\/api\/account\/password/);
+  });
+
+  test('the numbers-only preview is gone from the page and from the sign-in logic', () => {
+    for (const gone of ['/api/preview', 'previewNumbers', 'showPreview', 'viewPreview', 'previewTiles', 'previewDays', 'state.preview']) {
+      assert.ok(!appSource.includes(gone), `app.js still has ${gone}`);
+    }
+    for (const gone of ['previewTiles', 'previewDays', 'PREVIEW_LABEL']) assert.equal(AccountPage[gone], undefined, gone);
   });
 
   test('index.html loads account-page.js before app.js', () => {
