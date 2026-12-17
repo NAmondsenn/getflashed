@@ -2344,7 +2344,8 @@ function deckCard(deck) {
         h('span', { cls: 'deck-card-count' }, plural(totals.cardCount, 'card')),
         ...countChips(totals),
       ),
-      h('span', {}, totals.lastStudied ? fmtDate(totals.lastStudied) : 'Not studied'),
+      // The demo's sample decks have never been studied by the visitor, so they say nothing here until they are.
+      totals.lastStudied ? h('span', { cls: 'deck-card-when' }, fmtDate(totals.lastStudied)) : state.demo ? null : h('span', { cls: 'deck-card-when' }, 'Not studied'),
     ),
     exam ? examBadge(exam) : null,
   ];

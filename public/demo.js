@@ -35,9 +35,9 @@
   // The sample as two decks, by position in SAMPLE_DECK.cards. `studied` notes start as reviews that came due, so the
   // home page shows due counts as a real user's does; the rest are new.
   const DECKS = [
-    { id: 'demo-deck-1', name: 'Getting started with GetFlashed', description: 'How the app works. Study it to try it.',
+    { id: 'demo-deck-1', name: 'How GetFlashed works', description: 'Six cards on studying, grading and when cards come back.',
       color: '#34c759', notes: [0, 1, 2, 3, 4, 9], studied: [0, 1] },
-    { id: 'demo-deck-2', name: 'Card types and formatting', description: 'Markdown, maths, cloze and reverse cards.',
+    { id: 'demo-deck-2', name: 'Writing good cards', description: 'Formatting, maths, cloze and reverse cards.',
       color: '#007aff', notes: [5, 6, 7, 8], studied: [5] },
   ];
 
@@ -67,7 +67,7 @@
 
     // Notes become cards the way the server makes them: one per template side or cloze number.
     DECKS.forEach((def, d) => {
-      decks.push({ id: def.id, name: def.name, description: def.description, color: def.color, createdAt: start - d, seeded: null });
+      decks.push({ id: def.id, name: def.name, description: def.description, color: def.color, createdAt: start - d });
       def.notes.forEach((at, n) => {
         const note = SAMPLE_DECK.cards[at];
         const template = note.template || 'basic';
@@ -79,10 +79,9 @@
             state: 'new', step: 0, ease: 2.5, stability: null, difficulty: null, interval: 0, due: 0, reviews: 0, lapses: 0, lastReview: null,
           };
           if (def.studied.includes(at)) {
-            // Learnt five days ago, back today.
+            // Learnt five days ago, back today (the sample decks show no last-studied date until the visitor studies).
             Object.assign(card, { state: 'review', interval: 4, due: Scheduler.studyDayStart(start, tz), reviews: 3, stability: 4,
               difficulty: 5.5, lastReview: start - DAY * 5 });
-            decks[d].seeded = card.lastReview;
           }
           cards.push(card);
         }
@@ -109,7 +108,7 @@
       const mineReviews = reviews.filter(r => mine.some(c => c.id === r.cardId));
       return {
         id: deck.id, name: deck.name, description: deck.description, createdAt: deck.createdAt,
-        lastStudied: Math.max(deck.seeded ?? 0, ...mineReviews.map(r => r.ts)) || null,
+        lastStudied: Math.max(0, ...mineReviews.map(r => r.ts)) || null,
         parentId: null, color: deck.color, speechFront: '', speechBack: '', examId: null, effectiveExamId: null,
         cardCount: mine.length, suspendedCount: 0,
         newCount: Math.max(0, Math.min(mine.filter(c => newReady(c, t)).length, NEW_PER_DAY - startedToday)), newLimit: NEW_PER_DAY,

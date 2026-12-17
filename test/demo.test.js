@@ -43,6 +43,17 @@ describe('the sample decks', () => {
     assert.ok([...decks, ...all].every(x => /^demo-/.test(x.id)));
   });
 
+  test('have plain names and no last-studied date until the visitor studies one', async () => {
+    const d = make();
+    const decks = await get(d, '/api/decks');
+    assert.deepEqual(decks.map(x => x.name), ['How GetFlashed works', 'Writing good cards']);
+    assert.deepEqual(decks.map(x => x.lastStudied), [null, null], 'the sample was never studied by the visitor');
+    const { cards } = await get(d, `/api/decks/${decks[0].id}/study`);
+    await answer(d, cards[0].id, 3);
+    const after = (await get(d, '/api/decks')).find(x => x.id === decks[0].id);
+    assert.equal(after.lastStudied, NOW, 'their own answer sets it');
+  });
+
   test('home’s numbers add up to the decks’', async () => {
     const d = make();
     const decks = await get(d, '/api/decks');
@@ -184,7 +195,7 @@ describe('studying in the demo', () => {
     assert.equal(r.cards.length, 1);
     assert.ok(r.cards[0].deckName);
     assert.deepEqual((await get(d, '/api/search?q=')), { decks: [], cards: [] });
-    assert.equal((await get(d, '/api/search?q=' + encodeURIComponent('getting started'))).decks.length, 1);
+    assert.equal((await get(d, '/api/search?q=' + encodeURIComponent('how getflashed'))).decks.length, 1);
   });
 });
 

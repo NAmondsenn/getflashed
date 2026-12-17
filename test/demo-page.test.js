@@ -42,8 +42,11 @@ describe('signed out: the demo home', () => {
     assert.deepEqual(page.fetches.map(f => f.url).sort(), ['/api/auth-options', '/api/me']);
     const cards = homeNumbers(page);
     assert.equal(cards.length, 2);
-    assert.match(cards[0], /Getting started with GetFlashed/);
-    assert.match(cards[1], /Card types and formatting/);
+    assert.match(cards[0], /How GetFlashed works/);
+    assert.match(cards[1], /Writing good cards/);
+    assert.match(cards[0], /Six cards on studying, grading and when cards come back\./);
+    assert.match(cards[1], /Formatting, maths, cloze and reverse cards\./);
+    assert.ok(!/ago|Not studied|Just now/.test(cards[0] + cards[1]), 'no last-studied label on the samples');
     assert.match(cards[0], /6 cards/);
     assert.match(cards[1], /6 cards/);   // four notes: a reverse and a cloze make two cards each
     assert.match(cards[0], /\d+ new/);
@@ -117,7 +120,7 @@ describe('signed out: the demo home', () => {
     assert.ok(top.querySelector('.demo-top-main .review-banner'));
     assert.equal(top.children[0].classList.contains('demo-top-card'), true, 'the card first: top of the phone page');
     const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
-    assert.match(css, /@media \(min-width: 901px\)[^{]*\{[^@]*\.demo-top \{ display: grid; grid-template-columns: minmax\(0, 1fr\) 360px;/);
+    assert.match(css, /@media \(min-width: 901px\)[^{]*\{[^@]*\.demo-top \{ display: grid; grid-template-columns: minmax\(0, 1fr\) 22.5rem;/);
   });
 
   test('?signin=failed says so on the card, and the address bar is cleaned', async () => {
@@ -268,7 +271,7 @@ describe('signed out: studying the demo', () => {
     const page = await boot();
     await page.click('.deck-card');
     assert.equal(page.location.hash, '#/deck/demo-deck-1');
-    assert.ok(page.hasText('Getting started with GetFlashed'));
+    assert.ok(page.hasText('How GetFlashed works'));
     assert.ok(page.hasText('What is spaced repetition?'), 'its cards are listed');
     assert.ok(page.hasText('Tapped the wrong button?'));
     assert.ok(page.$('[data-key="btn-study"]'));
@@ -456,5 +459,26 @@ describe('the page’s files', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
     assert.match(src, /Demo\.isPublic\(url\)/);
     assert.ok(!/api\/preview/.test(src));
+  });
+});
+
+describe('the deck cards’ look', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
+  const rule = sel => css.split('\n').reduce((out, l, i, a) => out ?? (l.startsWith(sel + ' {') ? a.slice(i, i + a.slice(i).findIndex(x => x.includes('}')) + 1).join('\n') : null), null);
+
+  test('are plain: no ruled lines, no margin line, and the same corners as the tiles and strips', () => {
+    const card = rule('.deck-card');
+    assert.ok(card && !/repeating-linear-gradient/.test(card), 'no ruled lines');
+    assert.ok(!/\.deck-card::before/.test(css), 'no margin line');
+    assert.match(card, /border-radius: var\(--r\);/);
+    assert.match(rule('.stat-cell'), /border-radius: var\(--r\);/);
+    assert.match(rule('.review-banner'), /border-radius: var\(--r\);/);
+    assert.match(css, /\.demo-top-card \.auth-box \{[^}]*border-radius: var\(--r\)/);
+  });
+
+  test('the interface scales with one root size on wide screens, in rem, so nothing that measures the page sees a zoom', () => {
+    assert.match(css, /^html \{ font-size: clamp\(100%, [^;]*120%\); \}/m);
+    assert.ok(!/(^|[^-\w])zoom\s*:/.test(css), 'no CSS zoom');
+    assert.match(rule('.main'), /max-width: 70rem/);
   });
 });
