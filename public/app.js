@@ -1049,7 +1049,7 @@ const A = {
       toast(r.signedOut ? `Signed out ${plural(r.signedOut, 'other session')}.` : 'No other devices were signed in.');
     } catch (e) { toast(e.message, { type: 'error' }); }
   },
-  // Empties this app's side of the account. The Tidal account, and Notes, are not touched, and this device stays signed in.
+  // Empties this app's side of the account. The Tidal account, and the other apps, are not touched, and this device stays signed in.
   async deleteMyData() {
     const word = await ui.confirm({
       title: 'Delete my GetFlashed data?',
@@ -3344,7 +3344,7 @@ function bindDraft(modal, el, key) {
   el.addEventListener('change', sync);
   return el;
 }
-// Top-level decks are the subjects shared with Tidal and Notes, so they carry the subject's colour.
+// Top-level decks are the account's subjects in Tidal, so they carry the subject's colour.
 const DECK_COLORS = ['#007aff', '#30b0c7', '#34c759', '#ffcc00', '#ff9500', '#ff3b30', '#ff2d55', '#af52de', '#5856d6', '#00c7be', '#a2845e', '#8e8e93'];
 const isDeckColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const deckColorDot = deck => !deck.parentId && isDeckColor(deck.color)
@@ -4196,7 +4196,7 @@ function render() {
 }
 
 // ── Tidal ────────────────────────────────────────────────────────────────────
-// Tidal times study across Notes and GetFlashed, and its subjects are the top-level decks.
+// Tidal times study across the study apps, and its subjects are the top-level decks.
 // Starting a study session starts Tidal on that deck's subject (or carries on if it's
 // already running for it); the pill pauses, resumes and ends it, and shows today's total.
 // Lives outside #app, so the page re-rendering doesn't touch it.

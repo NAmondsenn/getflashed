@@ -9,7 +9,7 @@ Group=getflashed
 WorkingDirectory=/opt/getflashed
 Environment=NODE_ENV=production
 # Secrets and settings (DATA_DIR, PORT, HOST, PUBLIC_URL, ...) are in /opt/getflashed/.env.
-ExecStart=/opt/node24/bin/node --expose-gc /opt/getflashed/server.js
+ExecStart=/opt/node24/bin/node /opt/getflashed/server.js
 Restart=always
 RestartSec=3
 NoNewPrivileges=true

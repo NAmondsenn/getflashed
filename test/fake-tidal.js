@@ -7,7 +7,6 @@ const crypto = require('node:crypto');
 
 const APP_KEY = 'a'.repeat(40);
 const SYNC_KEY = 'k'.repeat(40);
-const SUMMARY_KEY = 's'.repeat(40);
 
 const APP = 'flashcards';
 const CODE_MS = 60_000;
@@ -314,4 +313,4 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
   return fake;
 }
 
-module.exports = { startFakeTidal, APP_KEY, SYNC_KEY, SUMMARY_KEY };
+module.exports = { startFakeTidal, APP_KEY, SYNC_KEY };

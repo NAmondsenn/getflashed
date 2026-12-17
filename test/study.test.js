@@ -612,6 +612,33 @@ describe('AI provider', () => {
     assert.equal((await other('POST', `/api/cards/${note.cards[0].id}/explain`)).status, 404);
   });
 
+  test('the request is the plain one, and the answer is read past a thinking block or in parts', async () => {
+    const c = await signedIn(srv.base, visitor());
+    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
+    const deck = (await c('POST', '/api/decks', { name: 'Rivers' })).json;
+    const note = (await c('POST', `/api/decks/${deck.id}/notes`, { template: 'cloze', front: 'The {{c1::Nile}} is in Africa' })).json;
+    const explain = () => c('POST', `/api/cards/${note.cards[0].id}/explain`);
+    mock.handler = () => ({ json: { content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: 'Because ' }, { type: 'text', text: 'rivers.' }] } });
+    try {
+      const r = await explain();
+      assert.equal(r.status, 200, r.text);
+      assert.equal(r.json.explanation, 'Because rivers.');
+    } finally { mock.handler = null; }
+    const anthropic = mock.received.at(-1);
+    assert.equal(anthropic.url, '/v1/messages');
+    assert.deepEqual(Object.keys(anthropic.body).sort(), ['max_tokens', 'messages', 'model']);
+    assert.equal(anthropic.body.model, 'claude-haiku-4-5');
+    assert.equal(anthropic.body.max_tokens, 700);
+    assert.equal(typeof anthropic.body.messages[0].content, 'string');   // a plain string, not blocks
+
+    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-good-key', provider: 'openai' });
+    assert.equal((await explain()).status, 200);
+    const openai = mock.received.at(-1);
+    assert.equal(openai.url, '/v1/chat/completions');
+    assert.deepEqual(Object.keys(openai.body).sort(), ['messages', 'model']);
+    assert.equal(typeof openai.body.messages[0].content, 'string');
+  });
+
   test('an unreachable provider still lets you save, with a warning', async () => {
     const offline = await startServer();   // providers point at a closed port
     try {

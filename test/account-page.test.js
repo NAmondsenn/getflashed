@@ -397,7 +397,7 @@ describe('the page no longer handles passwords', () => {
     // The switching-back bullet may name TIDAL_SYNC_USER: the old version reads it, and it must stay unset on the way back.
     const settings = readme.split('\n').filter(l => !l.startsWith('- **Switching back')).join('\n');
     for (const gone of ['TIDAL_SYNC_KEY', 'TIDAL_SYNC_USER', 'ALLOW_SIGNUP', 'reset-password']) assert.ok(!settings.includes(gone), `README still has ${gone}`);
-    for (const kept of ['TIDAL_URL', 'TIDAL_PUBLIC_URL', 'TIDAL_APP_KEY', 'TIDAL_ADMIN_ACCOUNT_ID', 'SUMMARY_KEY', 'MEDIA_QUOTA_USER_MB', 'MIN_FREE_DISK_MB']) {
+    for (const kept of ['TIDAL_URL', 'TIDAL_PUBLIC_URL', 'TIDAL_APP_KEY', 'TIDAL_ADMIN_ACCOUNT_ID', 'MEDIA_QUOTA_USER_MB', 'MIN_FREE_DISK_MB']) {
       assert.ok(readme.includes(kept), `README lost ${kept}`);
     }
   });

@@ -60,7 +60,7 @@ async function refused(...args) {
 describe('start-up settings', () => {
   for (const [name, value] of [
     ['TIDAL_URL', ''], ['TIDAL_PUBLIC_URL', 'nope'], ['TIDAL_APP_KEY', 'short'],
-    ['TIDAL_ADMIN_ACCOUNT_ID', 'nathaniel'], ['TIDAL_ADMIN_ACCOUNT_ID', crypto.randomUUID().toUpperCase()], ['SUMMARY_KEY', 'short'],
+    ['TIDAL_ADMIN_ACCOUNT_ID', 'nathaniel'], ['TIDAL_ADMIN_ACCOUNT_ID', crypto.randomUUID().toUpperCase()],
   ]) {
     test(`refuses to start with ${name} ${value ? `wrong (${value.length} characters)` : 'empty'}`, async () => {
       const err = await refused({ [name]: value });
@@ -69,8 +69,8 @@ describe('start-up settings', () => {
     });
   }
 
-  test('starts with the Tidal settings and without SUMMARY_KEY', async () => {
-    const srv = await startServer({ SUMMARY_KEY: '' });
+  test('starts with the Tidal settings', async () => {
+    const srv = await startServer();
     try { assert.equal((await fetch(srv.base + '/api/health')).status, 200); } finally { await srv.stop(); }
   });
 });

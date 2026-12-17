@@ -8,7 +8,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
-const { startFakeTidal, SUMMARY_KEY, SYNC_KEY } = require('./fake-tidal');
+const { startFakeTidal, SYNC_KEY } = require('./fake-tidal');
 
 const ROOT = path.join(__dirname, '..');
 const rnd = () => crypto.randomBytes(9).toString('base64url');
@@ -56,7 +56,7 @@ async function startServer(env = {}, dataDir = tempDir(), { tidal = null, root =
       DATA_KEY: crypto.randomBytes(32).toString('hex'),
       ANTHROPIC_API_URL: 'http://127.0.0.1:9', OPENAI_API_URL: 'http://127.0.0.1:9',
       TIDAL_URL: tidal.url, TIDAL_PUBLIC_URL: tidal.url, TIDAL_APP_KEY: tidal.key,
-      TIDAL_ADMIN_ACCOUNT_ID: tidal.admin.id, SUMMARY_KEY,
+      TIDAL_ADMIN_ACCOUNT_ID: tidal.admin.id,
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

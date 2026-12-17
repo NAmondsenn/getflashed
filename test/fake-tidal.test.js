@@ -2,7 +2,7 @@
 const { test, describe, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { startFakeTidal, APP_KEY, SYNC_KEY, SUMMARY_KEY } = require('./fake-tidal');
+const { startFakeTidal, APP_KEY, SYNC_KEY } = require('./fake-tidal');
 
 const b64 = (buf) => Buffer.from(buf).toString('base64url');
 const pair = () => { const v = b64(crypto.randomBytes(32)); return { verifier: v, challenge: b64(crypto.createHash('sha256').update(v).digest()) }; };
@@ -37,7 +37,6 @@ describe('fake Tidal', () => {
   test('exports the constants', () => {
     assert.equal(APP_KEY, 'a'.repeat(40));
     assert.equal(SYNC_KEY, 'k'.repeat(40));
-    assert.equal(SUMMARY_KEY, 's'.repeat(40));
     assert.equal(fake.key, APP_KEY);
     assert.equal(fake.syncKey, SYNC_KEY);
     assert.deepEqual(Object.keys(fake.admin).sort(), ['displayName', 'id', 'role', 'status', 'username']);
