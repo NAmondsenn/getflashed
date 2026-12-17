@@ -41,14 +41,16 @@ describe('signed out: the demo home', () => {
     const page = await boot();
     assert.deepEqual(page.fetches.map(f => f.url).sort(), ['/api/auth-options', '/api/me']);
     const cards = homeNumbers(page);
-    assert.equal(cards.length, 2);
-    assert.match(cards[0], /How GetFlashed works/);
-    assert.match(cards[1], /Writing good cards/);
-    assert.match(cards[0], /Studying, grading and when cards come back\./);
-    assert.match(cards[1], /Formatting, maths, cloze and reverse cards\./);
-    assert.ok(!/ago|Not studied|Just now/.test(cards[0] + cards[1]), 'no last-studied label on the samples');
-    assert.match(cards[0], /6 cards/);
-    assert.match(cards[1], /6 cards/);   // four notes: a reverse and a cloze make two cards each
+    assert.equal(cards.length, 3);
+    assert.match(cards[0], /Cell biology/);
+    assert.match(cards[1], /Spanish verbs/);
+    assert.match(cards[2], /The solar system/);
+    assert.match(cards[0], /Organelles, photosynthesis and osmosis\./);
+    assert.match(cards[1], /The present tense, ser and estar, and a few common verbs\./);
+    assert.ok(!/ago|Not studied|Just now/.test(cards.join(' ')), 'no last-studied label on the samples');
+    assert.match(cards[0], /7 cards/);   // a cloze with two blanks makes two cards
+    assert.match(cards[1], /6 cards/);   // a reverse note makes two
+    assert.match(cards[2], /7 cards/);
     assert.match(cards[0], /\d+ new/);
     assert.match(cards[0], /\d+ due/);
     assert.ok(page.$('.stats-strip'), 'the stats strip');
@@ -141,7 +143,7 @@ describe('signed out: the demo home', () => {
     assert.ok(card.textContent.includes('Thanks for signing up, Sam. New sign-ups require admin approval.'));
     assert.deepEqual(hrefs(card), [], 'no sign-in links in the waiting card');
     assert.equal(page.$$('.signin-card').length, 1);
-    assert.equal(deckCards(page).length, 2, 'the demo is still there to look at');
+    assert.equal(deckCards(page).length, 3, 'the demo is still there to look at');
     assert.equal(page.eval('waiter && waiter.running'), true, 'the approval check is running');
     assert.equal(page.$('.header-signin'), null, 'no second sign-in button for a waiting account');
     noDataCalls(page);
@@ -157,7 +159,7 @@ describe('signed out: the demo home', () => {
     assert.deepEqual(page.dataCalls().map(c => `${c.method} ${c.url}`), ['POST /api/logout']);
     assert.equal(page.eval('state.waiting'), null);
     assert.deepEqual(hrefs(page.$('.signin-card')), ['/auth/start?via=password', '/auth/start?via=signup']);
-    assert.equal(deckCards(page).length, 2);
+    assert.equal(deckCards(page).length, 3);
   });
 
   test('a reload shows the untouched sample again', async () => {
@@ -250,7 +252,7 @@ describe('an approved account leaves the demo', () => {
     const tiles = page.$('.stats-strip').textContent;
     assert.ok(tiles.includes('Start one today') && tiles.includes('None yet') && tiles.includes('0 all-time'));
     assert.ok(!tiles.includes('612') && !tiles.includes('88%'));
-    assert.ok(!page.hasText('How GetFlashed works'), 'none of the sample');
+    assert.ok(!page.hasText('Cell biology'), 'none of the sample');
     assert.equal(page.$('.header-signin'), null);
 
     await page.click('.deck-card');
@@ -271,9 +273,9 @@ describe('signed out: studying the demo', () => {
     const page = await boot();
     await page.click('.deck-card');
     assert.equal(page.location.hash, '#/deck/demo-deck-1');
-    assert.ok(page.hasText('How GetFlashed works'));
-    assert.ok(page.hasText('What is spaced repetition?'), 'its cards are listed');
-    assert.ok(page.hasText('Tapped the wrong button?'));
+    assert.ok(page.hasText('Cell biology'));
+    assert.ok(page.hasText('What does the nucleus do?'), 'its cards are listed');
+    assert.ok(page.hasText('What is osmosis?'));
     assert.ok(page.$('[data-key="btn-study"]'));
 
     await page.click('[data-key="btn-study"]');
@@ -353,7 +355,7 @@ describe('signed out: studying the demo', () => {
     const page = await boot();
     page.eval('openSearch()');
     await page.settle();
-    page.eval("runSearch('bonjour')");
+    page.eval("runSearch('hablar')");
     await page.settle(20);
     assert.equal(page.eval('state.searchResults.cards.length'), 1);
     noDataCalls(page);
@@ -396,8 +398,8 @@ describe('signed out: what needs an account', () => {
       await promptAfter(page, () => page.click(page.button(label)));
     }
     // The deck is still there, with its cards.
-    assert.equal(page.eval('state.decks.length'), 2);
-    assert.ok(page.hasText('What is spaced repetition?'));
+    assert.equal(page.eval('state.decks.length'), 3);
+    assert.ok(page.hasText('What does the nucleus do?'));
     // The keys for them say the same.
     await promptAfter(page, () => page.press('a'));
     noDataCalls(page);
@@ -414,7 +416,7 @@ describe('signed out: what needs an account', () => {
       assert.ok(page.$('.header'), 'the header is still there');
     }
     await page.click(page.button('GetFlashed: all decks'));
-    assert.equal(deckCards(page).length, 2);
+    assert.equal(deckCards(page).length, 3);
     noDataCalls(page);
   });
 

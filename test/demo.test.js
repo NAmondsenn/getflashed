@@ -18,11 +18,11 @@ let seq = 0;
 const answer = (d, cardId, rating, extra = {}) => post(d, `/api/cards/${cardId}/review`, { rating, practice: false, clientId: `demo-answer-${++seq}-abcdef`, ...extra });
 
 describe('the sample decks', () => {
-  test('are the app’s own sample deck content, as two decks with counts like a real user’s', async () => {
+  test('are everyday school subjects, as three decks with counts like a real user’s', async () => {
     const d = make();
     const decks = await get(d, '/api/decks');
-    assert.equal(decks.length, 2);
-    const fronts = new Set(Demo.SAMPLE_DECK.cards.map(c => c.front));
+    assert.equal(decks.length, 3);
+    const fronts = new Set(Demo.NOTES.map(c => c.front));
     const all = [];
     for (const deck of decks) {
       assert.ok(deck.name && deck.description, 'named and described');
@@ -33,9 +33,9 @@ describe('the sample decks', () => {
       assert.equal(deck.newTotal + deck.dueCount, cards.length, 'every card is new, due or learning');
       all.push(...cards);
     }
-    for (const c of all) assert.ok(fronts.has(c.front), 'every card comes from the sample deck');
-    // Every note of the sample is in a deck, and a reverse or cloze note makes its own cards.
-    const cardsOf = Demo.SAMPLE_DECK.cards.reduce((n, c) => n + Notes.ordsFor(c.template || 'basic', c.front).length, 0);
+    for (const c of all) assert.ok(fronts.has(c.front), 'every card comes from the demo’s notes');
+    // Every demo note is in a deck, and a reverse or cloze note makes its own cards.
+    const cardsOf = Demo.NOTES.reduce((n, c) => n + Notes.ordsFor(c.template || 'basic', c.front).length, 0);
     assert.equal(all.length, cardsOf);
     assert.ok(decks.some(x => x.dueCount > 0), 'something is due');
     assert.ok(decks.every(x => x.newCount > 0), 'something is new in each');
@@ -46,8 +46,8 @@ describe('the sample decks', () => {
   test('have plain names and no last-studied date until the visitor studies one', async () => {
     const d = make();
     const decks = await get(d, '/api/decks');
-    assert.deepEqual(decks.map(x => x.name), ['How GetFlashed works', 'Writing good cards']);
-    assert.deepEqual(decks.map(x => x.lastStudied), [null, null], 'the sample was never studied by the visitor');
+    assert.deepEqual(decks.map(x => x.name), ['Cell biology', 'Spanish verbs', 'The solar system']);
+    assert.deepEqual(decks.map(x => x.lastStudied), [null, null, null], 'the sample was never studied by the visitor');
     const { cards } = await get(d, `/api/decks/${decks[0].id}/study`);
     await answer(d, cards[0].id, 3);
     const after = (await get(d, '/api/decks')).find(x => x.id === decks[0].id);
@@ -191,11 +191,11 @@ describe('studying in the demo', () => {
 
   test('a deck’s cards can be searched, one result per note', async () => {
     const d = make();
-    const r = await get(d, '/api/search?q=bonjour');
+    const r = await get(d, '/api/search?q=hablar');
     assert.equal(r.cards.length, 1);
     assert.ok(r.cards[0].deckName);
     assert.deepEqual((await get(d, '/api/search?q=')), { decks: [], cards: [] });
-    assert.equal((await get(d, '/api/search?q=' + encodeURIComponent('how getflashed'))).decks.length, 1);
+    assert.equal((await get(d, '/api/search?q=' + encodeURIComponent('cell biology'))).decks.length, 1);
   });
 });
 

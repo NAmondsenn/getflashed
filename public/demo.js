@@ -32,13 +32,41 @@
     ],
   };
 
-  // The sample as two decks, by position in SAMPLE_DECK.cards. `studied` notes start as reviews that came due, so the
-  // home page shows due counts as a real user's does; the rest are new.
+  // What the demo shows a visitor: three everyday school subjects, written as a student would write them, using the same
+  // features as real cards (bold, lists, maths, cloze and reverse). Separate from SAMPLE_DECK above, which is the signed-in
+  // "Try a sample deck" import.
+  const NOTES = [
+    // Cell biology
+    { front: 'What does the nucleus do?', back: 'It stores the cell’s **DNA** and controls what the cell does.' },
+    { front: 'Which organelle releases most of a cell’s energy?', back: 'The **mitochondria**, by aerobic respiration.' },
+    { template: 'cloze', front: '{{c1::Ribosomes}} build {{c2::proteins}} from amino acids.', back: 'Ribosomes are found in the cytoplasm and on the rough endoplasmic reticulum.' },
+    { front: 'Plant cells have three things that animal cells lack:', back: '- a cell wall\n- chloroplasts\n- a large permanent vacuole' },
+    { front: 'What is the equation for photosynthesis?', back: '$6CO_2 + 6H_2O \\rightarrow C_6H_{12}O_6 + 6O_2$\n\nIt needs light energy.' },
+    { front: 'What is osmosis?', back: 'The net movement of **water** across a partially permeable membrane, from a dilute solution to a more concentrated one.' },
+    // Spanish verbs
+    { template: 'reverse', front: 'hablar', back: 'to speak', tags: ['spanish'] },
+    { template: 'cloze', front: 'Yo {{c1::hablo}} español todos los días.', back: 'I speak Spanish every day.', tags: ['spanish'] },
+    { front: 'What are the present tense forms of **ser** (to be)?', back: '- yo **soy**\n- tú **eres**\n- él, ella **es**\n- nosotros **somos**\n- vosotros **sois**\n- ellos **son**', tags: ['spanish'] },
+    { front: 'When do you use **estar** instead of *ser*?', back: 'For where something is and for states that can change: *estoy cansado* (I am tired).', tags: ['spanish'] },
+    { front: 'How do regular **-ar** verbs end in the present tense?', back: 'Drop -ar and add **-o, -as, -a, -amos, -áis, -an**.', tags: ['spanish'] },
+    // The solar system
+    { front: 'Which planet is closest to the Sun?', back: 'Mercury.' },
+    { front: 'Which planet is the largest?', back: '**Jupiter**. It has about two and a half times the mass of all the other planets put together.' },
+    { template: 'cloze', front: 'Light from the Sun takes about {{c1::eight minutes}} to reach {{c2::Earth}}.', back: 'The Sun is about 150 million km away.' },
+    { front: 'Name the four rocky planets.', back: '- Mercury\n- Venus\n- Earth\n- Mars' },
+    { front: 'How long does Earth take to orbit the Sun?', back: 'About **365.25 days**, which is why we add a leap day every four years.' },
+    { front: 'What is the formula for the force of gravity between two masses?', back: '$F = \\dfrac{G m_1 m_2}{r^2}$' },
+  ];
+
+  // The sample as three decks, by position in NOTES. `studied` notes start as reviews that came due, so the home page
+  // shows due counts as a real user's does; the rest are new.
   const DECKS = [
-    { id: 'demo-deck-1', name: 'How GetFlashed works', description: 'Studying, grading and when cards come back.',
-      color: '#34c759', notes: [0, 1, 2, 3, 4, 9], studied: [0, 1] },
-    { id: 'demo-deck-2', name: 'Writing good cards', description: 'Formatting, maths, cloze and reverse cards.',
-      color: '#007aff', notes: [5, 6, 7, 8], studied: [5] },
+    { id: 'demo-deck-1', name: 'Cell biology', description: 'Organelles, photosynthesis and osmosis.',
+      color: '#34c759', notes: [0, 1, 2, 3, 4, 5], studied: [0, 1] },
+    { id: 'demo-deck-2', name: 'Spanish verbs', description: 'The present tense, ser and estar, and a few common verbs.',
+      color: '#007aff', notes: [6, 7, 8, 9, 10], studied: [8, 9] },
+    { id: 'demo-deck-3', name: 'The solar system', description: 'The planets, their order and a little gravity.',
+      color: '#ff9500', notes: [11, 12, 13, 14, 15, 16], studied: [11, 15] },
   ];
 
   // The numbers the demo's Stats tiles start from, so the page looks lived in instead of showing zeros. Made up, and only
@@ -69,7 +97,7 @@
     DECKS.forEach((def, d) => {
       decks.push({ id: def.id, name: def.name, description: def.description, color: def.color, createdAt: start - d });
       def.notes.forEach((at, n) => {
-        const note = SAMPLE_DECK.cards[at];
+        const note = NOTES[at];
         const template = note.template || 'basic';
         const noteId = `demo-note-${at}`;
         for (const ord of Notes.ordsFor(template, note.front)) {
@@ -215,5 +243,5 @@
     return { request };
   }
 
-  return { create, isPublic, SAMPLE_DECK, EXAMPLE_STATS, NEEDS_ACCOUNT };
+  return { create, isPublic, SAMPLE_DECK, NOTES, EXAMPLE_STATS, NEEDS_ACCOUNT };
 });
