@@ -44,7 +44,7 @@ describe('signed out: the demo home', () => {
     assert.equal(cards.length, 2);
     assert.match(cards[0], /How GetFlashed works/);
     assert.match(cards[1], /Writing good cards/);
-    assert.match(cards[0], /Six cards on studying, grading and when cards come back\./);
+    assert.match(cards[0], /Studying, grading and when cards come back\./);
     assert.match(cards[1], /Formatting, maths, cloze and reverse cards\./);
     assert.ok(!/ago|Not studied|Just now/.test(cards[0] + cards[1]), 'no last-studied label on the samples');
     assert.match(cards[0], /6 cards/);
@@ -250,7 +250,7 @@ describe('an approved account leaves the demo', () => {
     const tiles = page.$('.stats-strip').textContent;
     assert.ok(tiles.includes('Start one today') && tiles.includes('None yet') && tiles.includes('0 all-time'));
     assert.ok(!tiles.includes('612') && !tiles.includes('88%'));
-    assert.ok(!page.hasText('Getting started with GetFlashed'), 'none of the sample');
+    assert.ok(!page.hasText('How GetFlashed works'), 'none of the sample');
     assert.equal(page.$('.header-signin'), null);
 
     await page.click('.deck-card');

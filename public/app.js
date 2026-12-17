@@ -592,6 +592,9 @@ function renderRich(target, text) {
 }
 
 // ── Icons ──────────────────────────────────────────────────────────────────
+// Icons are drawn at their pixel size in the markup and sized in rem as well, so they grow with the text when the page
+// scales up on a wide screen (the width and height attributes stay as the fallback).
+const sized = svg => svg.replace(/width="(\d+)" height="(\d+)"/, (m, w, hh) => `${m} style="width:${w / 16}rem;height:${hh / 16}rem"`);
 const I = {
   plus:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
   left:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>`,
@@ -619,6 +622,7 @@ const I = {
   chart:    `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="20"/><line x1="7" y1="16" x2="7" y2="11"/><line x1="12" y1="16" x2="12" y2="6"/><line x1="17" y1="16" x2="17" y2="9"/></svg>`,
   book:     `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`,
 };
+for (const k of Object.keys(I)) I[k] = sized(I[k]);
 const LOGO_MARK = '<img src="/icon.svg" alt="" width="24" height="24">';   // the same picture as the browser tab
 
 // ── h() ────────────────────────────────────────────────────────────────────
@@ -2098,7 +2102,7 @@ async function startDemo() {
 }
 
 // Tidal's G, drawn small inside the white Google button.
-const GOOGLE_G = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285f4" d="M23 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.2a5.3 5.3 0 0 1-2.3 3.5v2.9h3.7c2.2-2 3.4-5 3.4-8.5z"/><path fill="#34a853" d="M12 23.5c3.1 0 5.7-1 7.6-2.8l-3.7-2.9c-1 .7-2.3 1.1-3.9 1.1-3 0-5.5-2-6.4-4.7H1.8v3A11.5 11.5 0 0 0 12 23.5z"/><path fill="#fbbc05" d="M5.6 14.2a6.9 6.9 0 0 1 0-4.4v-3H1.8a11.5 11.5 0 0 0 0 10.4l3.8-3z"/><path fill="#ea4335" d="M12 4.6c1.7 0 3.2.6 4.4 1.7l3.3-3.3A11.5 11.5 0 0 0 1.8 6.8l3.8 3c.9-2.8 3.4-5.2 6.4-5.2z"/></svg>';
+const GOOGLE_G = sized('<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285f4" d="M23 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.2a5.3 5.3 0 0 1-2.3 3.5v2.9h3.7c2.2-2 3.4-5 3.4-8.5z"/><path fill="#34a853" d="M12 23.5c3.1 0 5.7-1 7.6-2.8l-3.7-2.9c-1 .7-2.3 1.1-3.9 1.1-3 0-5.5-2-6.4-4.7H1.8v3A11.5 11.5 0 0 0 12 23.5z"/><path fill="#fbbc05" d="M5.6 14.2a6.9 6.9 0 0 1 0-4.4v-3H1.8a11.5 11.5 0 0 0 0 10.4l3.8-3z"/><path fill="#ea4335" d="M12 4.6c1.7 0 3.2.6 4.4 1.7l3.3-3.3A11.5 11.5 0 0 0 1.8 6.8l3.8 3c.9-2.8 3.4-5.2 6.4-5.2z"/></svg>');
 
 // What the sign-in card does, as Tidal's own card does it but without password boxes (passwords are typed on Tidal's page
 // only): Google and "or" when Tidal offers it, the Sign in with Tidal button, the Create an account link and the small
@@ -2335,10 +2339,14 @@ function deckCard(deck) {
   const exam = examOf(deck);
   const kids = childDecks(deck.id);
   const href = '#' + paths.deck(deck.id);
+  const subs = kids.length ? h('ul', { cls: 'subdeck-list', 'aria-label': `Decks inside ${deck.name}` }, ...kids.map(subdeckItem)) : null;
+  // The sub-decks and the exam badge sit above the counts row, which is last, so the chips line up across a row of cards.
   const body = [
     totals.dueCount > 0 ? h('span', { cls: 'deck-due-dot', title: 'Cards due' }) : null,
     h('h3', { cls: 'deck-card-name' }, deckColorDot(deck), deck.name),
     deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
+    subs,
+    exam ? examBadge(exam) : null,
     h('div', { cls: 'deck-card-meta' },
       h('div', { cls: 'deck-card-counts' },
         h('span', { cls: 'deck-card-count' }, plural(totals.cardCount, 'card')),
@@ -2347,13 +2355,11 @@ function deckCard(deck) {
       // The demo's sample decks have never been studied by the visitor, so they say nothing here until they are.
       totals.lastStudied ? h('span', { cls: 'deck-card-when' }, fmtDate(totals.lastStudied)) : state.demo ? null : h('span', { cls: 'deck-card-when' }, 'Not studied'),
     ),
-    exam ? examBadge(exam) : null,
   ];
   if (!kids.length) return h('a', { cls: 'deck-card', href }, ...body);
   return h('div', { cls: 'deck-card has-subdecks' },
     h('a', { cls: 'deck-card-cover', href, 'aria-label': deck.name }),
     ...body,
-    h('ul', { cls: 'subdeck-list', 'aria-label': `Decks inside ${deck.name}` }, ...kids.map(subdeckItem)),
   );
 }
 
@@ -2412,7 +2418,7 @@ function viewHome() {
     const c = examCountdown(nextExam);
     top.appendChild(h('a', { cls: `exam-banner${c.urgency === 1 ? ' urgent' : ''}`, href: '#/exams' },
       h('div', { cls: 'exam-banner-left' },
-        h('div', { cls: 'exam-banner-icon', html: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.5"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>` }),
+        h('div', { cls: 'exam-banner-icon', html: sized(`<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.5"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`) }),
         h('div', { cls: 'exam-banner-text' },
           h('div', { cls: 'exam-banner-name' }, `${c.live ? 'Happening now' : 'Next'}: ${nextExam.name}`),
           h('div', { cls: 'exam-banner-sub' },
@@ -2675,7 +2681,8 @@ function viewDeck() {
     h('div', {}, h('div', { cls: 'stat-value' }, String(totals.learningCount)), h('div', { cls: 'stat-label' }, 'Learning')),
     h('div', {}, h('div', { cls: 'stat-value' }, String(totals.newCount)),
       h('div', { cls: 'stat-label', title: `New cards you can start today (${totals.newTotal} not yet studied in total)` }, 'New today')),
-    h('div', {}, h('div', { cls: 'stat-value' }, totals.lastStudied ? fmtDate(totals.lastStudied) : 'Not yet'), h('div', { cls: 'stat-label' }, 'Last Studied')),
+    // Nothing to say for the demo's sample decks until the visitor has studied one.
+    totals.lastStudied || !state.demo ? h('div', {}, h('div', { cls: 'stat-value' }, totals.lastStudied ? fmtDate(totals.lastStudied) : 'Not yet'), h('div', { cls: 'stat-label' }, 'Last Studied')) : null,
   ));
   if (kids.length) {
     main.appendChild(h('section', { cls: 'subdecks', 'aria-label': 'Decks inside this one' },
@@ -2905,7 +2912,7 @@ function viewExams() {
 
   if (state.exams.length === 0) {
     main.appendChild(h('div', { cls: 'empty-state' },
-      h('div', { cls: 'empty-state-icon', html: `<svg width="44" height="44" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.4"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>` }),
+      h('div', { cls: 'empty-state-icon', html: sized(`<svg width="44" height="44" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.4"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`) }),
       h('h2', {}, 'Nothing here yet'),
       h('p', {}, 'Add an exam or a piece of coursework to see a live countdown. Decks can be linked to exams.'),
       h('button', { cls: 'btn btn-primary btn-lg', onclick: newExam }, h('span', { html: I.plus }), 'Add an entry'),
@@ -3277,7 +3284,7 @@ function viewStats() {
       h('thead', {}, h('tr', {}, ...['Deck', 'Cards', 'New', 'Young', 'Mature', 'Suspended', 'Due now', 'Remembered (30d)', 'Time (30d)']
         .map((label, i) => h('th', { scope: 'col', cls: i ? 'num' : null }, label)))),
       h('tbody', {}, ...ordered.map(([d, depth]) => h('tr', {},
-        h('th', { scope: 'row', style: `padding-left:${10 + depth * 16}px` }, h('a', { href: '#' + paths.deck(d.id) }, d.name)),
+        h('th', { scope: 'row', style: `padding-left:${0.625 + depth}rem` }, h('a', { href: '#' + paths.deck(d.id) }, d.name)),
         ...[d.cards, d.new, d.young, d.mature, d.suspended, d.dueToday,
           d.reviews30 ? `${pct(d.recalled30, d.reviews30)}% of ${d.reviews30}` : '·', d.minutes30 ? `${d.minutes30} min` : '·']
           .map(v => h('td', { cls: 'num' }, String(v)))))),
@@ -3603,7 +3610,7 @@ function viewModal() {
     box.appendChild(title('Settings'));
 
     // Studying
-    const perDayIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '0', max: '9999', style: 'max-width: 110px;' }), 'newPerDay');
+    const perDayIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '0', max: '9999', style: 'max-width: 6.875rem;' }), 'newPerDay');
     const savePerDay = async () => {
       const n = Number(d.newPerDay);
       if (!Number.isInteger(n) || n < 0 || n > 9999) { perDayIn.focus(); return; }
@@ -3623,7 +3630,7 @@ function viewModal() {
     ));
 
     // Target recall and personal FSRS parameters
-    const retentionIn = h('select', { cls: 'form-input', style: 'max-width: 260px;', 'data-key': 'settings-retention' },
+    const retentionIn = h('select', { cls: 'form-input', style: 'max-width: 16.25rem;', 'data-key': 'settings-retention' },
       ...[0.8, 0.85, 0.88, 0.9, 0.92, 0.95].map(r => h('option', { value: String(r) },
         `${Math.round(r * 100)}%${r === 0.9 ? ' (recommended)' : r < 0.9 ? ': fewer reviews' : ': more reviews'}`)));
     retentionIn.value = String(s.desiredRetention ?? 0.9);
@@ -3694,7 +3701,7 @@ function viewModal() {
     const placeholders = { ntfy: 'https://ntfy.sh/a-long-secret-topic-name', discord: 'https://discord.com/api/webhooks/…', slack: 'https://hooks.slack.com/services/…' };
     const urlIn = h('input', { cls: 'form-input', type: 'url', autocomplete: 'off', placeholder: placeholders[rem.service], value: rem.url, 'data-key': 'settings-rem-url' });
     urlIn.addEventListener('input', () => { rem.url = urlIn.value; });
-    const timeIn = h('input', { cls: 'form-input', type: 'time', value: rem.time, style: 'max-width: 130px;', 'data-key': 'settings-rem-time' });
+    const timeIn = h('input', { cls: 'form-input', type: 'time', value: rem.time, style: 'max-width: 8.125rem;', 'data-key': 'settings-rem-time' });
     timeIn.addEventListener('input', () => { rem.time = timeIn.value; });
     const examsIn = h('input', { type: 'checkbox', cls: 'card-check', 'data-key': 'settings-rem-exams' });
     examsIn.checked = rem.exams;
@@ -3932,7 +3939,7 @@ function buildGenerateModal(modal, box, title, close) {
     dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragging'));
     dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('dragging'); handleFile(e.dataTransfer.files[0]); });
 
-    const countIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '1', max: '40', style: 'max-width: 90px;' }), 'count');
+    const countIn = bindDraft(modal, h('input', { cls: 'form-input', type: 'number', min: '1', max: '40', style: 'max-width: 5.625rem;' }), 'count');
 
     const submit = async () => {
       const text = d.input.trim();

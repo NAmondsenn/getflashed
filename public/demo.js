@@ -15,7 +15,7 @@
 
   // What "Try a sample deck" makes, and what the demo shows (shared, so there is one copy of the words).
   const SAMPLE_DECK = {
-    name: 'Getting started with GetFlashed',
+    name: 'How GetFlashed works',
     description: 'A short sample deck. Delete it whenever you like.',
     cards: [
       { front: 'What is spaced repetition?', back: 'Reviewing something at growing intervals, just before you would forget it.' },
@@ -35,7 +35,7 @@
   // The sample as two decks, by position in SAMPLE_DECK.cards. `studied` notes start as reviews that came due, so the
   // home page shows due counts as a real user's does; the rest are new.
   const DECKS = [
-    { id: 'demo-deck-1', name: 'How GetFlashed works', description: 'Six cards on studying, grading and when cards come back.',
+    { id: 'demo-deck-1', name: 'How GetFlashed works', description: 'Studying, grading and when cards come back.',
       color: '#34c759', notes: [0, 1, 2, 3, 4, 9], studied: [0, 1] },
     { id: 'demo-deck-2', name: 'Writing good cards', description: 'Formatting, maths, cloze and reverse cards.',
       color: '#007aff', notes: [5, 6, 7, 8], studied: [5] },
