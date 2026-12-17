@@ -8,9 +8,9 @@ const path = require('node:path');
 const { createPage } = require('./fake-dom');
 
 const SAM = { id: 'a1b2c3d4-0000-4000-8000-000000000001', username: 'sam', displayName: 'Sam', role: 'user', status: 'pending' };
-const CARD_FOOT = 'Uses your Tidal account. Nothing here is saved.';
-const TITLE = 'Make your own flashcards';
-const INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New accounts are approved by hand.';
+const CARD_FOOT = 'This preview doesn’t save changes.';
+const TITLE = 'Make your flashcards';
+const INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New sign-ups require approval.';
 const NEEDED = 'Sign in to use this.';
 
 async function boot(opts = {}) {
@@ -49,6 +49,15 @@ describe('signed out: the demo home', () => {
     assert.match(cards[0], /\d+ new/);
     assert.match(cards[0], /\d+ due/);
     assert.ok(page.$('.stats-strip'), 'the stats strip');
+    // The example numbers stand in for zeros; Due now is the real count, the same as the Ready to study strip says.
+    const tiles = [...page.$('.stats-strip').querySelectorAll('.stat-cell')].map(c => c.textContent);
+    assert.match(tiles[0], /Streak.*9.*days/);
+    assert.match(tiles[2], /Reviews Today.*24.*612 all-time/);
+    assert.match(tiles[3], /Accuracy \(7d\).*88%/);
+    const due = page.eval('state.stats.dueNow');
+    assert.ok(due > 0);
+    assert.match(tiles[1], new RegExp(`Due Now${due}`));
+    assert.ok(page.$('.review-banner').textContent.includes(`${due} review`));
     assert.ok(page.hasText('Your Decks'));
     assert.ok(page.hasText('Study all decks'), 'the study banner a real user sees');
     assert.ok(!page.hasText('Live preview'));
@@ -157,10 +166,10 @@ describe('signed out: the demo home', () => {
     await first.click(first.button('GetFlashed: all decks'));
     assert.notDeepEqual(homeNumbers(first), before, 'the answers changed this page’s home');
     assert.ok(first.$('.stats-strip').textContent.includes('Reviews Today'));
-    assert.notEqual(first.eval('state.stats.reviewsToday'), 0);
+    assert.ok(first.eval('state.stats.reviewsToday') > 24, 'the grades were added to the example count');
     const again = await boot();
     assert.deepEqual(homeNumbers(again), before);
-    assert.equal(again.eval('state.stats.reviewsToday'), 0);
+    assert.equal(again.eval('state.stats.reviewsToday'), 24);
     noDataCalls(first);
     noDataCalls(again);
   });
@@ -183,10 +192,10 @@ describe('signed out: small things', () => {
     // in Chromium: scrollingElement.scrollWidth equalled the viewport at 320, 360, 390, 430 and 1200 px.
   });
 
-  test('no tile shows a stray dot: no accuracy yet says “None yet”', async () => {
+  test('no tile shows a stray dot', async () => {
     const page = await boot();
     const tiles = page.$$('.stat-cell').map(c => c.textContent);
-    assert.ok(tiles.some(t => t.includes('Accuracy (7d)None yet')), tiles.join(' | '));
+    assert.ok(tiles.some(t => t.includes('Accuracy (7d)88%')), tiles.join(' | '));
     assert.ok(!page.$('.stats-strip').textContent.includes('·'));
     await page.click('.deck-card');
     assert.ok(!page.$('.stats-bar').textContent.includes('·'), 'the deck page’s tiles have no stray dot either');
@@ -233,6 +242,10 @@ describe('an approved account leaves the demo', () => {
     assert.equal(page.eval('demo'), null);
     assert.ok(page.fetches.some(f => f.url === '/api/decks'), 'the decks were really fetched');
     assert.ok(page.hasText('Real deck'));
+    // The signed-in numbers are the server's, not the demo's examples.
+    const tiles = page.$('.stats-strip').textContent;
+    assert.ok(tiles.includes('Start one today') && tiles.includes('None yet') && tiles.includes('0 all-time'));
+    assert.ok(!tiles.includes('612') && !tiles.includes('88%'));
     assert.ok(!page.hasText('Getting started with GetFlashed'), 'none of the sample');
     assert.equal(page.$('.header-signin'), null);
 
@@ -298,8 +311,8 @@ describe('signed out: studying the demo', () => {
     assert.equal(page.eval('state.study.ratings[1]'), 1);
     page.eval("location.hash = '#/'");
     await page.settle(20);
-    assert.equal(page.eval('state.stats.reviewsToday'), 1);
-    assert.equal(page.eval('state.stats.totalReviews'), 1);
+    assert.equal(page.eval('state.stats.reviewsToday'), 25);
+    assert.equal(page.eval('state.stats.totalReviews'), 613);
     assert.notDeepEqual(page.eval('state.decks.map(d => [d.id, d.newTotal, d.dueCount])'), before);
     noDataCalls(page);
   });

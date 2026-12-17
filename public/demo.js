@@ -41,6 +41,14 @@
       color: '#007aff', notes: [5, 6, 7, 8], studied: [5] },
   ];
 
+  // The numbers the demo's Stats tiles start from, so the page looks lived in instead of showing zeros. Made up, and only
+  // here: the visitor's own answers are added on top. The streak counts today (24 reviews), the 14-day sparkline ends with
+  // today, and accuracyOutOf is how many of the last week's answers accuracyRight was counted from.
+  const EXAMPLE_STATS = {
+    streak: 9, reviewsToday: 24, totalReviews: 612, accuracyRight: 88, accuracyOutOf: 100,
+    sparkline: [14, 21, 17, 26, 0, 19, 23, 28, 16, 22, 20, 27, 18, 24],
+  };
+
   // Only these go to the real server: who is signed in, whether Google is offered, and whether it is up.
   const PUBLIC = new Set(['/api/me', '/api/auth-options', '/api/health']);
   const isPublic = url => PUBLIC.has(url);
@@ -129,11 +137,13 @@
       const sum = key => all.reduce((n, d) => n + d[key], 0);
       const today = reviews.filter(r => r.ts >= dayStart(t)).length;
       const week = reviews.filter(r => r.ts >= Scheduler.addStudyDays(t, -6, tz));
-      // Only this page's answers exist, so the streak is today or nothing.
+      // The example numbers plus this page's own answers (the streak already counts today).
+      const E = EXAMPLE_STATS;
       return {
         totalCards: sum('cardCount'), newCards: sum('newTotal'), newToday: sum('newCount'), learningNow: sum('learningCount'), dueNow: sum('dueCount'),
-        reviewsToday: today, totalReviews: reviews.length, streak: today ? 1 : 0, sparkline: [...Array(13).fill(0), today],
-        accuracy: week.length ? Math.round(100 * week.filter(r => r.rating > 1).length / week.length) : null,
+        reviewsToday: E.reviewsToday + today, totalReviews: E.totalReviews + reviews.length, streak: E.streak,
+        sparkline: [...E.sparkline.slice(0, 13), E.reviewsToday + today],
+        accuracy: Math.round(100 * (E.accuracyRight + week.filter(r => r.rating > 1).length) / (E.accuracyOutOf + week.length)),
       };
     }
 
@@ -206,5 +216,5 @@
     return { request };
   }
 
-  return { create, isPublic, SAMPLE_DECK, NEEDS_ACCOUNT };
+  return { create, isPublic, SAMPLE_DECK, EXAMPLE_STATS, NEEDS_ACCOUNT };
 });

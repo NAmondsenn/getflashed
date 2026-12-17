@@ -415,9 +415,14 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
 .demo-slot { display: flex; justify-content: center; margin: 6px 0 22px; }
 .demo-slot .waiting-card { max-width: 440px; }
 @media (min-width: 901px) {
-  .demo-top { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 24px; align-items: start; }
-  .demo-top-card { order: 2; }
-  .demo-top-main .stats-strip { grid-template-columns: repeat(2, 1fr); }   /* four tiles do not fit beside the card in one row */
+  /* Both columns are as tall as the taller of the two (grid stretch): the card fills its cell, and in the left column the
+     tiles share any extra height evenly, so the tops and bottoms line up whatever the card holds. */
+  .demo-top { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 24px; align-items: stretch; }
+  .demo-top-card { order: 2; display: flex; flex-direction: column; }
+  .demo-top-card > * { flex: 1; }
+  .demo-top-main { display: flex; flex-direction: column; }
+  .demo-top-main .stats-strip { grid-template-columns: repeat(2, 1fr); grid-auto-rows: 1fr; flex: 1; }   /* four tiles do not fit beside the card in one row */
+  .demo-top-main .stat-cell { justify-content: center; }
 }
 .dialog-signin { margin-top: 4px; }
 .header-signin { white-space: nowrap; }

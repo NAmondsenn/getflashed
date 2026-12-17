@@ -9,14 +9,14 @@
 
   // The sign-in card's words. Its buttons are full-page links to /auth/start?via=<via>; the page never fetches them, and
   // there are no password boxes: passwords are only ever typed on Tidal's page.
-  const SIGN_IN_TITLE = 'Make your own flashcards';
-  const SIGN_IN_INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New accounts are approved by hand.';
+  const SIGN_IN_TITLE = 'Make your flashcards';
+  const SIGN_IN_INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New sign-ups require approval.';
   const GOOGLE_LABEL = 'Continue with Google';
   const SIGN_IN_LABEL = 'Sign in with Tidal';
   const NEW_HERE = 'New here?';
   const CREATE_LABEL = 'Create an account';
   // Said under the card's buttons, and when a feature needs an account.
-  const CARD_FOOT = 'Uses your Tidal account. Nothing here is saved.';
+  const CARD_FOOT = 'This preview doesn’t save changes.';
   const SIGN_IN_NEEDED = 'Sign in to use this.';
   const WAIT_POLL_MS = 30000;
   const WAIT_CHECK_TIMEOUT_MS = 10000;

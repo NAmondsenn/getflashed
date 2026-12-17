@@ -51,8 +51,12 @@ describe('the sample decks', () => {
     assert.equal(stats.dueNow, decks.reduce((n, x) => n + x.dueCount, 0));
     assert.equal(stats.newToday, decks.reduce((n, x) => n + x.newCount, 0));
     assert.equal(stats.newCards, decks.reduce((n, x) => n + x.newTotal, 0));
-    assert.deepEqual([stats.reviewsToday, stats.totalReviews, stats.streak, stats.accuracy], [0, 0, 0, null]);
-    assert.equal(stats.sparkline.length, 14);
+    const E = Demo.EXAMPLE_STATS;
+    assert.deepEqual([stats.reviewsToday, stats.totalReviews, stats.streak, stats.accuracy], [24, 612, 9, 88]);
+    assert.equal(E.sparkline.length, 14);
+    assert.deepEqual(stats.sparkline, E.sparkline, 'a believable 14 days that end on today’s example count');
+    assert.equal(stats.sparkline[13], stats.reviewsToday);
+    assert.ok(stats.sparkline.slice(-9).every(n => n > 0), 'the 9-day streak has a review on each of its days');
     assert.deepEqual(await get(d, '/api/exams'), []);
     const settings = await get(d, '/api/settings');
     assert.equal(settings.newPerDay, 20);
@@ -93,8 +97,9 @@ describe('studying in the demo', () => {
     assert.equal(after.newTotal, deck.newTotal - 1);
     assert.equal(after.lastStudied, NOW);
     const stats = await get(d, '/api/stats');
-    assert.deepEqual([stats.reviewsToday, stats.totalReviews, stats.streak, stats.accuracy], [1, 1, 1, 100]);
-    assert.equal(stats.sparkline[13], 1);
+    assert.deepEqual([stats.reviewsToday, stats.totalReviews, stats.streak], [25, 613, 9]);
+    assert.equal(stats.accuracy, Math.round(100 * 89 / 101), 'a Good adds one right answer to the example week');
+    assert.equal(stats.sparkline[13], 25, 'today’s bar grows with it');
   });
 
   test('Again on a due review card makes it relearn and counts a lapse', async () => {
@@ -105,7 +110,7 @@ describe('studying in the demo', () => {
     const r = await answer(d, due.id, 1);
     assert.equal(r.card.state, 'relearning');
     assert.equal(r.card.lapses, due.lapses + 1);
-    assert.equal((await get(d, '/api/stats')).accuracy, 0);
+    assert.equal((await get(d, '/api/stats')).accuracy, Math.round(100 * 88 / 101), 'an Again adds a wrong answer to the example week');
     assert.ok((await get(d, '/api/decks')).reduce((n, x) => n + x.dueCount, 0) <= decks.reduce((n, x) => n + x.dueCount, 0));
   });
 
@@ -127,7 +132,7 @@ describe('studying in the demo', () => {
     assert.equal(r.card.state, card.state);
     assert.equal(r.card.due, card.due);
     assert.equal(r.card.reviews, card.reviews);
-    assert.equal((await get(d, '/api/stats')).reviewsToday, 1, 'but it is an answer today');
+    assert.equal((await get(d, '/api/stats')).reviewsToday, 25, 'but it is an answer today');
   });
 
   test('undo puts the card back exactly, and the same answer twice counts once', async () => {
@@ -138,10 +143,10 @@ describe('studying in the demo', () => {
     const r2 = await post(d, `/api/cards/${card.id}/review`, { rating: 2, clientId: id });
     assert.equal(r2.duplicate, true);
     assert.equal(r2.card.reviews, r1.card.reviews);
-    assert.equal((await get(d, '/api/stats')).totalReviews, 1);
+    assert.equal((await get(d, '/api/stats')).totalReviews, 613);
     const u = await post(d, `/api/reviews/${id}/undo`);
     assert.deepEqual(u.card, card);
-    assert.equal((await get(d, '/api/stats')).totalReviews, 0);
+    assert.equal((await get(d, '/api/stats')).totalReviews, 612);
     await assert.rejects(post(d, `/api/reviews/${id}/undo`), e => e.status === 404);
   });
 
