@@ -21,20 +21,19 @@ describe('sign-in messages', () => {
   });
 
   test('the sign-in card’s words and links', () => {
-    assert.deepEqual(AccountPage.SIGN_IN, [
-      { via: 'password', label: 'Sign in with Tidal' },
-      { via: 'google', label: 'Continue with Google' },
-      { via: 'signup', label: 'Create a Tidal account' },
-    ]);
-    assert.equal(AccountPage.SIGN_IN_LINE, 'GetFlashed uses your Tidal account.');
-    assert.equal(AccountPage.PREVIEW_LINE, 'Preview: nothing here is saved.');
+    assert.equal(AccountPage.SIGN_IN_TITLE, 'Make your own flashcards');
+    assert.equal(AccountPage.SIGN_IN_INTRO, 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New accounts are approved by hand.');
+    assert.equal(AccountPage.GOOGLE_LABEL, 'Continue with Google');
+    assert.equal(AccountPage.SIGN_IN_LABEL, 'Sign in with Tidal');
+    assert.equal(AccountPage.NEW_HERE, 'New here?');
+    assert.equal(AccountPage.CREATE_LABEL, 'Create an account');
+    assert.equal(AccountPage.CARD_FOOT, 'Uses your Tidal account. Nothing here is saved.');
     assert.equal(AccountPage.SIGN_IN_NEEDED, 'Sign in to use this.');
     assert.equal(AccountPage.WAIT_POLL_MS, 30000);
-    // Google shows only when Tidal offers it.
-    assert.deepEqual(AccountPage.signInChoices(false).map(s => s.via), ['password', 'signup']);
-    assert.deepEqual(AccountPage.signInChoices(undefined).map(s => s.via), ['password', 'signup']);
-    assert.deepEqual(AccountPage.signInChoices(true).map(s => s.via), ['password', 'google', 'signup']);
+    assert.equal(AccountPage.signInHref('password'), '/auth/start?via=password');
     assert.equal(AccountPage.signInHref('signup'), '/auth/start?via=signup');
+    assert.equal(AccountPage.PREVIEW_LINE, undefined, 'the monospace preview line is gone');
+    assert.equal(AccountPage.signInChoices, undefined, 'no password boxes or extra buttons: the card is fixed');
   });
 
   test('the waiting card’s words', () => {

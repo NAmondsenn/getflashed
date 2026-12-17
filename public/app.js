@@ -2097,20 +2097,32 @@ async function startDemo() {
   }
 }
 
-// The three sign-in buttons (full-page links to /auth/start, never fetched) and the two lines under them.
+// Tidal's G, drawn small inside the white Google button.
+const GOOGLE_G = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285f4" d="M23 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.2a5.3 5.3 0 0 1-2.3 3.5v2.9h3.7c2.2-2 3.4-5 3.4-8.5z"/><path fill="#34a853" d="M12 23.5c3.1 0 5.7-1 7.6-2.8l-3.7-2.9c-1 .7-2.3 1.1-3.9 1.1-3 0-5.5-2-6.4-4.7H1.8v3A11.5 11.5 0 0 0 12 23.5z"/><path fill="#fbbc05" d="M5.6 14.2a6.9 6.9 0 0 1 0-4.4v-3H1.8a11.5 11.5 0 0 0 0 10.4l3.8-3z"/><path fill="#ea4335" d="M12 4.6c1.7 0 3.2.6 4.4 1.7l3.3-3.3A11.5 11.5 0 0 0 1.8 6.8l3.8 3c.9-2.8 3.4-5.2 6.4-5.2z"/></svg>';
+
+// What the sign-in card does, as Tidal's own card does it but without password boxes (passwords are typed on Tidal's page
+// only): Google and "or" when Tidal offers it, the Sign in with Tidal button, the Create an account link and the small
+// line under them. Every one is a full-page link to /auth/start, never fetched.
 function signInLinks() {
   return [
-    ...AccountPage.signInChoices(state.googleOffered).map((s, i) => h('a',
-      { cls: `btn ${i === 0 ? 'btn-primary' : 'btn-ghost'} signin-button`, href: AccountPage.signInHref(s.via) }, s.label)),
-    h('p', { cls: 'signin-line' }, AccountPage.SIGN_IN_LINE),
-    h('p', { cls: 'signin-line signin-preview' }, AccountPage.PREVIEW_LINE),
+    ...(state.googleOffered ? [
+      h('a', { cls: 'google-button', href: AccountPage.signInHref('google') }, h('span', { cls: 'google-mark', html: GOOGLE_G }), AccountPage.GOOGLE_LABEL),
+      h('div', { cls: 'or-divider', 'aria-hidden': 'true' }, h('span'), 'or', h('span')),
+    ] : []),
+    h('a', { cls: 'btn btn-primary signin-button', href: AccountPage.signInHref('password') }, AccountPage.SIGN_IN_LABEL),
+    h('p', { cls: 'signin-switch' }, `${AccountPage.NEW_HERE} `, h('a', { href: AccountPage.signInHref('signup') }, AccountPage.CREATE_LABEL)),
+    h('p', { cls: 'signin-foot' }, AccountPage.CARD_FOOT),
   ];
 }
 
-function signInCard(title = 'Sign in') {
+// The card. Its own heading and line on the front page; a page that needs an account passes its words as `title` and
+// gets no line.
+function signInCard(title = AccountPage.SIGN_IN_TITLE) {
   const failed = state.signinMessage;
+  const front = title === AccountPage.SIGN_IN_TITLE;
   return h('div', { cls: 'auth-box signin-card', role: 'region', 'aria-labelledby': 'signin-title' },
     h('h2', { cls: 'signin-title', id: 'signin-title' }, title),
+    front ? h('p', { cls: 'signin-intro' }, AccountPage.SIGN_IN_INTRO) : null,
     failed ? h('div', { cls: 'auth-error', role: 'alert' }, failed) : null,
     ...signInLinks());
 }
@@ -2385,14 +2397,20 @@ function viewHome() {
   }
 
   main.appendChild(h('h1', { cls: 'visually-hidden' }, 'Your decks'));
-  if (state.demo) main.appendChild(h('section', { cls: 'demo-slot' }, state.waiting ? waitingCard(state.waiting) : signInCard()));
+  // The demo's top: the card on the right on a wide screen, first on a phone; the numbers on the left. Others have no card.
+  let top = main;
+  if (state.demo) {
+    top = h('div', { cls: 'demo-top-main' });
+    main.appendChild(h('div', { cls: 'demo-top' },
+      h('section', { cls: 'demo-top-card' }, state.waiting ? waitingCard(state.waiting) : signInCard()), top));
+  }
   const strip = statsStrip();
-  if (strip) main.appendChild(strip);
+  if (strip) top.appendChild(strip);
 
   const nextExam = nextUpcomingExam();
   if (nextExam) {
     const c = examCountdown(nextExam);
-    main.appendChild(h('a', { cls: `exam-banner${c.urgency === 1 ? ' urgent' : ''}`, href: '#/exams' },
+    top.appendChild(h('a', { cls: `exam-banner${c.urgency === 1 ? ' urgent' : ''}`, href: '#/exams' },
       h('div', { cls: 'exam-banner-left' },
         h('div', { cls: 'exam-banner-icon', html: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.5"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>` }),
         h('div', { cls: 'exam-banner-text' },
@@ -2413,7 +2431,7 @@ function viewHome() {
       state.stats.dueNow   ? plural(state.stats.dueNow, 'review') : null,
       state.stats.newToday ? `${state.stats.newToday} new` : null,
     ].filter(Boolean).join(' and ');
-    main.appendChild(h('div', { cls: 'review-banner' },
+    top.appendChild(h('div', { cls: 'review-banner' },
       h('div', { cls: 'review-banner-text' },
         h('div', { cls: 'review-banner-title' }, `Ready to study: ${parts}`),
         h('div', { cls: 'review-banner-sub' }, 'One session across all your decks'),

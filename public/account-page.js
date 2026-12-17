@@ -7,23 +7,23 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  // Every button is a full-page link to /auth/start?via=<via>; the page never fetches them.
-  const SIGN_IN = [
-    { via: 'password', label: 'Sign in with Tidal' },
-    { via: 'google', label: 'Continue with Google' },
-    { via: 'signup', label: 'Create a Tidal account' },
-  ];
-  const SIGN_IN_LINE = 'GetFlashed uses your Tidal account.';
-  // Said under the sign-in buttons while the page is a demo, and when a feature needs an account.
-  const PREVIEW_LINE = 'Preview: nothing here is saved.';
+  // The sign-in card's words. Its buttons are full-page links to /auth/start?via=<via>; the page never fetches them, and
+  // there are no password boxes: passwords are only ever typed on Tidal's page.
+  const SIGN_IN_TITLE = 'Make your own flashcards';
+  const SIGN_IN_INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New accounts are approved by hand.';
+  const GOOGLE_LABEL = 'Continue with Google';
+  const SIGN_IN_LABEL = 'Sign in with Tidal';
+  const NEW_HERE = 'New here?';
+  const CREATE_LABEL = 'Create an account';
+  // Said under the card's buttons, and when a feature needs an account.
+  const CARD_FOOT = 'Uses your Tidal account. Nothing here is saved.';
   const SIGN_IN_NEEDED = 'Sign in to use this.';
   const WAIT_POLL_MS = 30000;
   const WAIT_CHECK_TIMEOUT_MS = 10000;
   const SIGNIN_FAILED = 'Signing in didn’t finish. Try again.';
   const RESTORE_SIGN_IN_AGAIN = 'Sign in again to restore.';
 
-  // The sign-in link for a button. Google is left out unless Tidal offers it (/api/auth-options).
-  const signInChoices = googleOffered => SIGN_IN.filter(s => s.via !== 'google' || googleOffered === true);
+  // The sign-in link for a button (Google is only drawn when Tidal offers it: /api/auth-options).
   const signInHref = via => `/auth/start?via=${via}`;
 
   // /?signin=failed says so; /?signin=cancelled (the person chose to stop) and anything else say nothing.
@@ -137,8 +137,9 @@
   }
 
   return {
-    SIGN_IN, SIGN_IN_LINE, PREVIEW_LINE, SIGN_IN_NEEDED, WAIT_POLL_MS, WAIT_CHECK_TIMEOUT_MS, RESTORE_SIGN_IN_AGAIN,
-    signInChoices, signInHref, signinMessage, waitingText,
+    SIGN_IN_TITLE, SIGN_IN_INTRO, GOOGLE_LABEL, SIGN_IN_LABEL, NEW_HERE, CREATE_LABEL, CARD_FOOT, SIGN_IN_NEEDED,
+    WAIT_POLL_MS, WAIT_CHECK_TIMEOUT_MS, RESTORE_SIGN_IN_AGAIN,
+    signInHref, signinMessage, waitingText,
     queueVerdict, adoptLegacyAnswers, createWaiter,
   };
 });

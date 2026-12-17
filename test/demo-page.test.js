@@ -8,8 +8,9 @@ const path = require('node:path');
 const { createPage } = require('./fake-dom');
 
 const SAM = { id: 'a1b2c3d4-0000-4000-8000-000000000001', username: 'sam', displayName: 'Sam', role: 'user', status: 'pending' };
-const DEMO_LINE = 'Preview: nothing here is saved.';
-const SIGN_IN_LINE = 'GetFlashed uses your Tidal account.';
+const CARD_FOOT = 'Uses your Tidal account. Nothing here is saved.';
+const TITLE = 'Make your own flashcards';
+const INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New accounts are approved by hand.';
 const NEEDED = 'Sign in to use this.';
 
 async function boot(opts = {}) {
@@ -67,27 +68,54 @@ describe('signed out: the demo home', () => {
     assert.equal(page.button('Sign out'), null);
   });
 
-  test('has the sign-in card on home: three links, both lines, Google only when offered', async () => {
+  test('has the sign-in card on home: heading, line, the two buttons and the link, Google and its divider only when offered', async () => {
     const withGoogle = await boot({ options: { google: true } });
     const card = withGoogle.$('.signin-card');
     assert.ok(card);
-    assert.deepEqual(hrefs(card), ['/auth/start?via=password', '/auth/start?via=google', '/auth/start?via=signup']);
-    assert.deepEqual(card.querySelectorAll('a').map(a => a.textContent.trim()), ['Sign in with Tidal', 'Continue with Google', 'Create a Tidal account']);
-    assert.ok(card.textContent.includes(SIGN_IN_LINE));
-    assert.ok(card.textContent.includes(DEMO_LINE));
+    assert.equal(card.querySelector('.signin-title').textContent, TITLE);
+    assert.equal(card.querySelector('.signin-intro').textContent, INTRO);
+    assert.deepEqual(hrefs(card), ['/auth/start?via=google', '/auth/start?via=password', '/auth/start?via=signup']);
+    assert.deepEqual(card.querySelectorAll('a').map(a => a.textContent.trim()), ['Continue with Google', 'Sign in with Tidal', 'Create an account']);
+    assert.ok(card.querySelector('a.google-button .google-mark'), 'the Google G');
+    assert.ok(card.querySelector('.or-divider'), 'the divider');
+    assert.equal(card.querySelector('.or-divider').textContent.trim(), 'or');
+    assert.ok(card.querySelector('a.signin-button.btn-primary').textContent.includes('Sign in with Tidal'));
+    assert.equal(card.querySelector('.signin-switch').textContent.replace(/\s+/g, ' ').trim(), 'New here? Create an account');
+    assert.equal(card.querySelector('.signin-switch a').textContent, 'Create an account');
+    assert.equal(card.querySelector('.signin-foot').textContent, CARD_FOOT);
+    assert.equal(card.querySelectorAll('input').length, 0, 'no username or password boxes: passwords are only typed on Tidal’s page');
+    assert.ok(!withGoogle.hasText('Preview: nothing here is saved.'), 'the monospace preview line is gone');
+    assert.ok(!withGoogle.hasText('Create a Tidal account'));
 
-    const without = await boot({ options: { google: false } });
-    assert.deepEqual(hrefs(without.$('.signin-card')), ['/auth/start?via=password', '/auth/start?via=signup']);
-    assert.ok(!without.hasText('Continue with Google'));
-    assert.ok(without.$('.signin-card').textContent.includes(DEMO_LINE));
+    for (const options of [{ google: false }, null]) {   // null: Tidal's options could not be had
+      const without = await boot({ options });
+      const c = without.$('.signin-card');
+      assert.deepEqual(hrefs(c), ['/auth/start?via=password', '/auth/start?via=signup']);
+      assert.ok(!without.hasText('Continue with Google'));
+      assert.equal(c.querySelector('.google-button'), null);
+      assert.equal(c.querySelector('.or-divider'), null, 'no divider without Google');
+      assert.ok(c.textContent.includes(CARD_FOOT));
+    }
+  });
 
-    const unknown = await boot({ options: null });   // Tidal's options could not be had: no Google
-    assert.deepEqual(hrefs(unknown.$('.signin-card')), ['/auth/start?via=password', '/auth/start?via=signup']);
+  test('on desktop the home top is two columns: the card is the second, and comes first in the page for phones', async () => {
+    const page = await boot();
+    const top = page.$('.demo-top');
+    assert.ok(top);
+    assert.ok(top.querySelector('.demo-top-card .signin-card'));
+    assert.ok(top.querySelector('.demo-top-main .stats-strip'));
+    assert.ok(top.querySelector('.demo-top-main .review-banner'));
+    assert.equal(top.children[0].classList.contains('demo-top-card'), true, 'the card first: top of the phone page');
+    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
+    assert.match(css, /@media \(min-width: 901px\)[^{]*\{[^@]*\.demo-top \{ display: grid; grid-template-columns: minmax\(0, 1fr\) 360px;/);
   });
 
   test('?signin=failed says so on the card, and the address bar is cleaned', async () => {
     const page = await boot({ search: '?signin=failed' });
-    assert.ok(page.$('.signin-card').textContent.includes('Signing in didn’t finish. Try again.'));
+    const card = page.$('.signin-card');
+    assert.ok(card.textContent.includes('Signing in didn’t finish. Try again.'));
+    const kids = card.children.map(c => c.className);
+    assert.ok(kids.findIndex(c => c.includes('auth-error')) > -1 && kids.findIndex(c => c.includes('auth-error')) < kids.findIndex(c => c.includes('signin-button')), 'the message is above the buttons');
     assert.equal(page.location.search, '');
     const cancelled = await boot({ search: '?signin=cancelled' });
     assert.ok(!cancelled.hasText('didn’t finish'));
@@ -323,7 +351,7 @@ describe('signed out: what needs an account', () => {
     const dialog = page.$('.modal');
     assert.ok(dialog.textContent.includes(NEEDED), 'it says to sign in');
     assert.ok(hrefs(dialog).includes('/auth/start?via=password'), 'with the way in');
-    assert.ok(dialog.textContent.includes(SIGN_IN_LINE));
+    assert.ok(dialog.textContent.includes(CARD_FOOT));
     await page.click(dialog.querySelectorAll('button').find(b => b.textContent.trim() === 'Close'));
     assert.equal(page.$('.modal'), null);
   }
