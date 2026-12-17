@@ -36,37 +36,37 @@
   // features as real cards (bold, lists, maths, cloze and reverse). Separate from SAMPLE_DECK above, which is the signed-in
   // "Try a sample deck" import.
   const NOTES = [
-    // Cell biology
-    { front: 'What does the nucleus do?', back: 'It stores the cell’s **DNA** and controls what the cell does.' },
-    { front: 'Which organelle releases most of a cell’s energy?', back: 'The **mitochondria**, by aerobic respiration.' },
-    { template: 'cloze', front: '{{c1::Ribosomes}} build {{c2::proteins}} from amino acids.', back: 'Ribosomes are found in the cytoplasm and on the rough endoplasmic reticulum.' },
-    { front: 'Plant cells have three things that animal cells lack:', back: '- a cell wall\n- chloroplasts\n- a large permanent vacuole' },
-    { front: 'What is the equation for photosynthesis?', back: '$6CO_2 + 6H_2O \\rightarrow C_6H_{12}O_6 + 6O_2$\n\nIt needs light energy.' },
-    { front: 'What is osmosis?', back: 'The net movement of **water** across a partially permeable membrane, from a dilute solution to a more concentrated one.' },
-    // Spanish verbs
-    { template: 'reverse', front: 'hablar', back: 'to speak', tags: ['spanish'] },
-    { template: 'cloze', front: 'Yo {{c1::hablo}} español todos los días.', back: 'I speak Spanish every day.', tags: ['spanish'] },
-    { front: 'What are the present tense forms of **ser** (to be)?', back: '- yo **soy**\n- tú **eres**\n- él, ella **es**\n- nosotros **somos**\n- vosotros **sois**\n- ellos **son**', tags: ['spanish'] },
-    { front: 'When do you use **estar** instead of *ser*?', back: 'For where something is and for states that can change: *estoy cansado* (I am tired).', tags: ['spanish'] },
-    { front: 'How do regular **-ar** verbs end in the present tense?', back: 'Drop -ar and add **-o, -as, -a, -amos, -áis, -an**.', tags: ['spanish'] },
-    // The solar system
+    // The Solar System
     { front: 'Which planet is closest to the Sun?', back: 'Mercury.' },
     { front: 'Which planet is the largest?', back: '**Jupiter**. It has about two and a half times the mass of all the other planets put together.' },
     { template: 'cloze', front: 'Light from the Sun takes about {{c1::eight minutes}} to reach {{c2::Earth}}.', back: 'The Sun is about 150 million km away.' },
     { front: 'Name the four rocky planets.', back: '- Mercury\n- Venus\n- Earth\n- Mars' },
     { front: 'How long does Earth take to orbit the Sun?', back: 'About **365.25 days**, which is why we add a leap day every four years.' },
     { front: 'What is the formula for the force of gravity between two masses?', back: '$F = \\dfrac{G m_1 m_2}{r^2}$' },
+    // World War II
+    { front: 'When did the Second World War begin in Europe?', back: 'On **1 September 1939**, when Germany invaded Poland. Britain and France declared war two days later.' },
+    { template: 'reverse', front: '8 May 1945', back: 'VE Day: Victory in Europe, when Germany’s surrender took effect.' },
+    { template: 'cloze', front: 'The Axis powers were Germany, {{c1::Italy}} and {{c2::Japan}}.', back: 'Britain, the Soviet Union, the United States and others fought against them as the Allies.' },
+    { front: 'What happened on D-Day?', back: 'On **6 June 1944** Allied forces landed on the beaches of Normandy, opening a second front against Germany in western Europe.' },
+    { front: 'How did the war in the Pacific end?', back: '- 6 and 9 August 1945: atomic bombs dropped on Hiroshima and Nagasaki\n- 15 August: Japan announced its surrender\n- 2 September: the surrender was signed' },
+    // Artificial Intelligence
+    { front: 'What is machine learning?', back: 'A way of building software that **learns patterns from data** instead of following rules written by hand.' },
+    { front: 'What is a neural network?', back: 'A model made of layers of simple connected units, whose connection strengths (**weights**) are adjusted during training.' },
+    { template: 'cloze', front: 'In {{c1::supervised}} learning, a model learns from {{c2::labelled}} examples.', back: 'For example, photos that people have already marked as “cat” or “dog”.' },
+    { front: 'Name the three main types of machine learning.', back: '- supervised learning\n- unsupervised learning\n- reinforcement learning' },
+    { front: 'What does gradient descent do?', back: 'It repeatedly adjusts the weights to reduce the error: $w \\leftarrow w - \\eta \\, \\nabla L(w)$, where $\\eta$ is the learning rate.' },
+    { front: 'Who coined the term “artificial intelligence”?', back: 'John McCarthy, in the proposal for the **1956** Dartmouth workshop.' },
   ];
 
   // The sample as three decks, by position in NOTES. `studied` notes start as reviews that came due, so the home page
   // shows due counts as a real user's does; the rest are new.
   const DECKS = [
-    { id: 'demo-deck-1', name: 'Cell biology', description: 'Organelles, photosynthesis and osmosis.',
-      color: '#34c759', notes: [0, 1, 2, 3, 4, 5], studied: [0, 1] },
-    { id: 'demo-deck-2', name: 'Spanish verbs', description: 'The present tense, ser and estar, and a few common verbs.',
-      color: '#007aff', notes: [6, 7, 8, 9, 10], studied: [8, 9] },
-    { id: 'demo-deck-3', name: 'The solar system', description: 'The planets, their order and a little gravity.',
-      color: '#ff9500', notes: [11, 12, 13, 14, 15, 16], studied: [11, 15] },
+    { id: 'demo-deck-1', name: 'The Solar System', description: 'The planets, their order and a little gravity.',
+      color: '#007aff', notes: [0, 1, 2, 3, 4, 5], studied: [0, 4] },
+    { id: 'demo-deck-2', name: 'World War II', description: 'Key dates, the two sides and how the war ended.',
+      color: '#ff9500', notes: [6, 7, 8, 9, 10], studied: [6, 9] },
+    { id: 'demo-deck-3', name: 'Artificial Intelligence', description: 'What machine learning is, how models learn and where the term came from.',
+      color: '#af52de', notes: [11, 12, 13, 14, 15, 16], studied: [11, 14] },
   ];
 
   // The numbers the demo's Stats tiles start from, so the page looks lived in instead of showing zeros. Made up, and only

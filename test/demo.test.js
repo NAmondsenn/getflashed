@@ -46,7 +46,7 @@ describe('the sample decks', () => {
   test('have plain names and no last-studied date until the visitor studies one', async () => {
     const d = make();
     const decks = await get(d, '/api/decks');
-    assert.deepEqual(decks.map(x => x.name), ['Cell biology', 'Spanish verbs', 'The solar system']);
+    assert.deepEqual(decks.map(x => x.name), ['The Solar System', 'World War II', 'Artificial Intelligence']);
     assert.deepEqual(decks.map(x => x.lastStudied), [null, null, null], 'the sample was never studied by the visitor');
     const { cards } = await get(d, `/api/decks/${decks[0].id}/study`);
     await answer(d, cards[0].id, 3);
@@ -191,11 +191,11 @@ describe('studying in the demo', () => {
 
   test('a deck’s cards can be searched, one result per note', async () => {
     const d = make();
-    const r = await get(d, '/api/search?q=hablar');
+    const r = await get(d, '/api/search?q=VE%20Day');
     assert.equal(r.cards.length, 1);
     assert.ok(r.cards[0].deckName);
     assert.deepEqual((await get(d, '/api/search?q=')), { decks: [], cards: [] });
-    assert.equal((await get(d, '/api/search?q=' + encodeURIComponent('cell biology'))).decks.length, 1);
+    assert.equal((await get(d, '/api/search?q=' + encodeURIComponent('world war'))).decks.length, 1);
   });
 });
 

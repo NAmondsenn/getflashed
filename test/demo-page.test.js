@@ -42,14 +42,14 @@ describe('signed out: the demo home', () => {
     assert.deepEqual(page.fetches.map(f => f.url).sort(), ['/api/auth-options', '/api/me']);
     const cards = homeNumbers(page);
     assert.equal(cards.length, 3);
-    assert.match(cards[0], /Cell biology/);
-    assert.match(cards[1], /Spanish verbs/);
-    assert.match(cards[2], /The solar system/);
-    assert.match(cards[0], /Organelles, photosynthesis and osmosis\./);
-    assert.match(cards[1], /The present tense, ser and estar, and a few common verbs\./);
+    assert.match(cards[0], /The Solar System/);
+    assert.match(cards[1], /World War II/);
+    assert.match(cards[2], /Artificial Intelligence/);
+    assert.match(cards[0], /The planets, their order and a little gravity\./);
+    assert.match(cards[1], /Key dates, the two sides and how the war ended\./);
     assert.ok(!/ago|Not studied|Just now/.test(cards.join(' ')), 'no last-studied label on the samples');
     assert.match(cards[0], /7 cards/);   // a cloze with two blanks makes two cards
-    assert.match(cards[1], /6 cards/);   // a reverse note makes two
+    assert.match(cards[1], /7 cards/);   // a reverse note and a two-blank cloze make two each
     assert.match(cards[2], /7 cards/);
     assert.match(cards[0], /\d+ new/);
     assert.match(cards[0], /\d+ due/);
@@ -252,7 +252,7 @@ describe('an approved account leaves the demo', () => {
     const tiles = page.$('.stats-strip').textContent;
     assert.ok(tiles.includes('Start one today') && tiles.includes('None yet') && tiles.includes('0 all-time'));
     assert.ok(!tiles.includes('612') && !tiles.includes('88%'));
-    assert.ok(!page.hasText('Cell biology'), 'none of the sample');
+    assert.ok(!page.hasText('The Solar System'), 'none of the sample');
     assert.equal(page.$('.header-signin'), null);
 
     await page.click('.deck-card');
@@ -273,9 +273,9 @@ describe('signed out: studying the demo', () => {
     const page = await boot();
     await page.click('.deck-card');
     assert.equal(page.location.hash, '#/deck/demo-deck-1');
-    assert.ok(page.hasText('Cell biology'));
-    assert.ok(page.hasText('What does the nucleus do?'), 'its cards are listed');
-    assert.ok(page.hasText('What is osmosis?'));
+    assert.ok(page.hasText('The Solar System'));
+    assert.ok(page.hasText('Which planet is closest to the Sun?'), 'its cards are listed');
+    assert.ok(page.hasText('Name the four rocky planets.'));
     assert.ok(page.$('[data-key="btn-study"]'));
 
     await page.click('[data-key="btn-study"]');
@@ -355,7 +355,7 @@ describe('signed out: studying the demo', () => {
     const page = await boot();
     page.eval('openSearch()');
     await page.settle();
-    page.eval("runSearch('hablar')");
+    page.eval("runSearch('VE Day')");
     await page.settle(20);
     assert.equal(page.eval('state.searchResults.cards.length'), 1);
     noDataCalls(page);
@@ -399,7 +399,7 @@ describe('signed out: what needs an account', () => {
     }
     // The deck is still there, with its cards.
     assert.equal(page.eval('state.decks.length'), 3);
-    assert.ok(page.hasText('What does the nucleus do?'));
+    assert.ok(page.hasText('Which planet is closest to the Sun?'));
     // The keys for them say the same.
     await promptAfter(page, () => page.press('a'));
     noDataCalls(page);
