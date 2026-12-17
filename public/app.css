@@ -397,7 +397,6 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
 .signin-switch { text-align: center; font-size: 13px; color: var(--text-3); }
 .signin-switch a { color: var(--accent); }
 .signin-switch a:hover { color: var(--accent-hover); }
-.signin-foot { text-align: center; font-size: 12px; color: var(--text-3); }
 .waiting-card .signin-title { font-size: 17px; font-weight: 600; letter-spacing: -0.2px; text-align: center; }
 /* The same white Google button as on Tidal's own card, and its "or". */
 .google-button { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 11px 15px; border-radius: var(--r); background: #fff; border: 1px solid rgba(255,255,255,0.13); color: #1f1f1f; font-size: 14px; font-weight: 600; text-decoration: none; }

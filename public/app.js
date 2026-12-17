@@ -2111,7 +2111,6 @@ function signInLinks() {
     ] : []),
     h('a', { cls: 'btn btn-primary signin-button', href: AccountPage.signInHref('password') }, AccountPage.SIGN_IN_LABEL),
     h('p', { cls: 'signin-switch' }, `${AccountPage.NEW_HERE} `, h('a', { href: AccountPage.signInHref('signup') }, AccountPage.CREATE_LABEL)),
-    h('p', { cls: 'signin-foot' }, AccountPage.CARD_FOOT),
   ];
 }
 

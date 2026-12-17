@@ -9,8 +9,8 @@ const { createPage } = require('./fake-dom');
 
 const SAM = { id: 'a1b2c3d4-0000-4000-8000-000000000001', username: 'sam', displayName: 'Sam', role: 'user', status: 'pending' };
 const CARD_FOOT = 'This preview doesn’t save changes.';
-const TITLE = 'Make your flashcards';
-const INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New sign-ups require approval.';
+const TITLE = 'Start making flashcards';
+const INTRO = 'Make flashcards for each subject and study them. Cards you get wrong come back sooner. New sign-ups require approval.';
 const NEEDED = 'Sign in to use this.';
 
 async function boot(opts = {}) {
@@ -91,7 +91,8 @@ describe('signed out: the demo home', () => {
     assert.ok(card.querySelector('a.signin-button.btn-primary').textContent.includes('Sign in with Tidal'));
     assert.equal(card.querySelector('.signin-switch').textContent.replace(/\s+/g, ' ').trim(), 'New here? Create an account');
     assert.equal(card.querySelector('.signin-switch a').textContent, 'Create an account');
-    assert.equal(card.querySelector('.signin-foot').textContent, CARD_FOOT);
+    assert.equal(card.querySelector('.signin-foot'), null);
+    assert.ok(!card.textContent.includes(CARD_FOOT), 'the foot line is gone');
     assert.equal(card.querySelectorAll('input').length, 0, 'no username or password boxes: passwords are only typed on Tidal’s page');
     assert.ok(!withGoogle.hasText('Preview: nothing here is saved.'), 'the monospace preview line is gone');
     assert.ok(!withGoogle.hasText('Create a Tidal account'));
@@ -103,7 +104,7 @@ describe('signed out: the demo home', () => {
       assert.ok(!without.hasText('Continue with Google'));
       assert.equal(c.querySelector('.google-button'), null);
       assert.equal(c.querySelector('.or-divider'), null, 'no divider without Google');
-      assert.ok(c.textContent.includes(CARD_FOOT));
+      assert.ok(!c.textContent.includes(CARD_FOOT), 'the foot line is gone');
     }
   });
 
@@ -364,7 +365,7 @@ describe('signed out: what needs an account', () => {
     const dialog = page.$('.modal');
     assert.ok(dialog.textContent.includes(NEEDED), 'it says to sign in');
     assert.ok(hrefs(dialog).includes('/auth/start?via=password'), 'with the way in');
-    assert.ok(dialog.textContent.includes(CARD_FOOT));
+    assert.ok(!dialog.textContent.includes(CARD_FOOT), 'the foot line is gone');
     await page.click(dialog.querySelectorAll('button').find(b => b.textContent.trim() === 'Close'));
     assert.equal(page.$('.modal'), null);
   }
@@ -405,6 +406,7 @@ describe('signed out: what needs an account', () => {
       await page.click(page.button(label));
       assert.equal(page.location.hash, hash);
       assert.ok(page.hasText(NEEDED), label);
+      assert.ok(!page.hasText(CARD_FOOT), label + ': the foot line is gone');
       assert.ok(hrefs(page.$('main')).includes('/auth/start?via=google'), label);
       assert.ok(page.$('.header'), 'the header is still there');
     }

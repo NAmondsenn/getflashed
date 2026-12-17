@@ -21,13 +21,13 @@ describe('sign-in messages', () => {
   });
 
   test('the sign-in card’s words and links', () => {
-    assert.equal(AccountPage.SIGN_IN_TITLE, 'Make your flashcards');
-    assert.equal(AccountPage.SIGN_IN_INTRO, 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New sign-ups require approval.');
+    assert.equal(AccountPage.SIGN_IN_TITLE, 'Start making flashcards');
+    assert.equal(AccountPage.SIGN_IN_INTRO, 'Make flashcards for each subject and study them. Cards you get wrong come back sooner. New sign-ups require approval.');
     assert.equal(AccountPage.GOOGLE_LABEL, 'Continue with Google');
     assert.equal(AccountPage.SIGN_IN_LABEL, 'Sign in with Tidal');
     assert.equal(AccountPage.NEW_HERE, 'New here?');
     assert.equal(AccountPage.CREATE_LABEL, 'Create an account');
-    assert.equal(AccountPage.CARD_FOOT, 'This preview doesn’t save changes.');
+    assert.equal(AccountPage.CARD_FOOT, undefined, 'the foot line is gone');
     assert.equal(AccountPage.SIGN_IN_NEEDED, 'Sign in to use this.');
     assert.equal(AccountPage.WAIT_POLL_MS, 30000);
     assert.equal(AccountPage.signInHref('password'), '/auth/start?via=password');

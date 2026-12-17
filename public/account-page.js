@@ -9,14 +9,13 @@
 
   // The sign-in card's words. Its buttons are full-page links to /auth/start?via=<via>; the page never fetches them, and
   // there are no password boxes: passwords are only ever typed on Tidal's page.
-  const SIGN_IN_TITLE = 'Make your flashcards';
-  const SIGN_IN_INTRO = 'Spaced repetition that brings each card back just before you’d forget it, with decks for each exam. New sign-ups require approval.';
+  const SIGN_IN_TITLE = 'Start making flashcards';
+  const SIGN_IN_INTRO = 'Make flashcards for each subject and study them. Cards you get wrong come back sooner. New sign-ups require approval.';
   const GOOGLE_LABEL = 'Continue with Google';
   const SIGN_IN_LABEL = 'Sign in with Tidal';
   const NEW_HERE = 'New here?';
   const CREATE_LABEL = 'Create an account';
-  // Said under the card's buttons, and when a feature needs an account.
-  const CARD_FOOT = 'This preview doesn’t save changes.';
+  // Said when a feature needs an account.
   const SIGN_IN_NEEDED = 'Sign in to use this.';
   const WAIT_POLL_MS = 30000;
   const WAIT_CHECK_TIMEOUT_MS = 10000;
@@ -137,7 +136,7 @@
   }
 
   return {
-    SIGN_IN_TITLE, SIGN_IN_INTRO, GOOGLE_LABEL, SIGN_IN_LABEL, NEW_HERE, CREATE_LABEL, CARD_FOOT, SIGN_IN_NEEDED,
+    SIGN_IN_TITLE, SIGN_IN_INTRO, GOOGLE_LABEL, SIGN_IN_LABEL, NEW_HERE, CREATE_LABEL, SIGN_IN_NEEDED,
     WAIT_POLL_MS, WAIT_CHECK_TIMEOUT_MS, RESTORE_SIGN_IN_AGAIN,
     signInHref, signinMessage, waitingText,
     queueVerdict, adoptLegacyAnswers, createWaiter,
