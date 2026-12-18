@@ -950,6 +950,60 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
     } finally { await stop(); }
   });
 
+  test('coursework ticked or unticked in either app is the same in both, an edit in the other keeps it, and it settles', async () => {
+    const { tidal, srv, stop } = await rig();
+    try {
+      const c = await adminOn(srv);
+      const work = (await exam(c, { name: 'Lab report', kind: 'coursework' })).json;
+      await waitFor(() => tidalExam(tidal, work.id), 5000, 'Tidal never adopted the coursework');
+      // Ticked here: Tidal takes the same time with the same stamp.
+      const ticked = (await c('POST', `/api/exams/${work.id}/done`, { done: true })).json;
+      assert.equal(typeof ticked.doneAt, 'number');
+      await waitFor(async () => (await tidalExam(tidal, work.id)).doneAt === ticked.doneAt, 5000, 'the tick never reached Tidal');
+      assert.equal((await tidalExam(tidal, work.id)).updatedAt, ticked.updatedAt);
+      // Unticked in Tidal: the explicit null comes down and clears it here.
+      await settled(10);
+      assert.equal((await tidal.api('PATCH', `/exams/${work.id}`, { done: false })).status, 200);
+      await waitFor(() => examRow(srv, work.id).done_at === null, 5000, 'the untick never came down');
+      assert.equal(examRow(srv, work.id).updated_at, (await tidalExam(tidal, work.id)).updatedAt);
+      // Ticked in Tidal, then renamed here once the tick has arrived: the rename carries the tick, so Tidal stays done.
+      await settled(10);
+      assert.equal((await tidal.api('PATCH', `/exams/${work.id}`, { done: true })).status, 200);
+      const tidalTick = (await tidalExam(tidal, work.id)).doneAt;
+      assert.equal(typeof tidalTick, 'number');
+      await waitFor(() => examRow(srv, work.id).done_at === tidalTick, 5000, 'Tidal’s tick never came down');
+      assert.equal((await c('PUT', `/api/exams/${work.id}`, { name: 'Lab report, final', examAt: work.examAt })).status, 200);
+      await waitFor(async () => (await tidalExam(tidal, work.id)).name === 'Lab report, final', 5000, 'the rename never reached Tidal');
+      assert.equal((await tidalExam(tidal, work.id)).doneAt, tidalTick);
+      // Nothing flips back and forth afterwards.
+      const stamp = examRow(srv, work.id).updated_at;
+      await settled(1000);
+      const theirs = await tidalExam(tidal, work.id);
+      assert.deepEqual([examRow(srv, work.id).updated_at, examRow(srv, work.id).done_at, theirs.updatedAt, theirs.doneAt], [stamp, tidalTick, stamp, tidalTick]);
+    } finally { await stop(); }
+  });
+
+  test('a tick lost here at Tidal’s own stamp (as an older GetFlashed leaves it) comes back from Tidal', async () => {
+    const { tidal, srv, stop } = await rig();
+    try {
+      const c = await adminOn(srv);
+      const work = (await exam(c, { name: 'Essay', kind: 'coursework' })).json;
+      await waitFor(() => tidalExam(tidal, work.id), 5000, 'Tidal never adopted the coursework');
+      await settled(10);
+      assert.equal((await tidal.api('PATCH', `/exams/${work.id}`, { done: true })).status, 200);
+      const done = await tidalExam(tidal, work.id);
+      await waitFor(() => examRow(srv, work.id).done_at === done.doneAt && examRow(srv, work.id).updated_at === done.updatedAt, 5000, 'the tick never came down');
+      // Both hold the same stamp; only the tick goes, so every round from here is a tie.
+      exec(srv, 'UPDATE exams SET done_at = NULL WHERE id = ?', work.id);
+      assert.equal(examRow(srv, work.id).updated_at, done.updatedAt);
+      await waitFor(() => examRow(srv, work.id).done_at === done.doneAt, 5000, 'the tick never came back');
+      await settled(1000);
+      const theirs = await tidalExam(tidal, work.id);
+      assert.deepEqual([examRow(srv, work.id).updated_at, examRow(srv, work.id).done_at, theirs.updatedAt, theirs.doneAt],
+        [done.updatedAt, done.doneAt, done.updatedAt, done.doneAt]);
+    } finally { await stop(); }
+  });
+
   test('a deletion in either app sticks', async () => {
     const { tidal, srv, stop } = await rig();
     try {
