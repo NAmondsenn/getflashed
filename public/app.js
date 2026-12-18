@@ -4231,7 +4231,7 @@ function render() {
 // Lives outside #app, so the page re-rendering doesn't touch it.
 // `reachable` is whether the last ask got an answer: the pill keeps old data through a hiccup, the card must not.
 const tidal = { data: null, syncedAt: 0, open: false, busy: false, requested: false, el: null, reachable: false };
-const TIDAL_SOURCES = { notes: 'Notes', flashcards: 'GetFlashed' };
+const TIDAL_SOURCES = { notes: 'Notes', flashcards: 'GetFlashed', blank: 'Blank' };
 
 function tidalClock(ms) {
   const s = Math.max(0, Math.floor(ms / 1000)), pad = n => String(n).padStart(2, '0');
