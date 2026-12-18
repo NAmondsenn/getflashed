@@ -2956,7 +2956,7 @@ function viewExams() {
 
     // The tick: ringed in the subject's colour where it has one, filled with a white check when done.
     const tick = work ? h('button', { cls: `exam-tick${done ? ' done' : ''}`, type: 'button', 'aria-pressed': String(done),
-      'aria-label': `Mark ${exam.name} as ${done ? 'not done' : 'done'}`, title: done ? 'Mark as not done' : 'Mark as done',
+      'aria-label': `Mark ${exam.name} as ${done ? 'not completed' : 'completed'}`, title: done ? 'Mark as not completed' : 'Mark as completed',
       'data-key': `tick-exam-${exam.id}`,
       style: subject && isDeckColor(subject.color) ? `--tick:${subject.color}` : '',
       onclick: e => { e.stopPropagation(); A.setExamDone(exam.id, !done); } },
@@ -2976,7 +2976,7 @@ function viewExams() {
     );
     // A done card shows "Done" where the countdown was, and the live ticker leaves it alone.
     const countdownEl = done
-      ? h('div', { cls: 'exam-countdown' }, h('div', { cls: 'countdown-main' }, 'Done'))
+      ? h('div', { cls: 'exam-countdown' }, h('div', { cls: 'countdown-main' }, 'Completed'))
       : h('div', { cls: 'exam-countdown', ...countdownAttrs(exam) },
         h('div', { cls: 'countdown-main' }, c.main),
         h('div', { cls: 'countdown-sub'  }, c.sub),

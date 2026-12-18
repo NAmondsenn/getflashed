@@ -54,7 +54,7 @@ describe('the tick on the exams page', () => {
     const { page } = await boot({ exams: EXAMS });
     const tick = tickOf(page, 'Lab report');
     assert.equal(tick.tagName, 'BUTTON');
-    assert.equal(tick.getAttribute('aria-label'), 'Mark Lab report as done');
+    assert.equal(tick.getAttribute('aria-label'), 'Mark Lab report as completed');
     assert.equal(tick.getAttribute('aria-pressed'), 'false');
     assert.match(tick.style.cssText, /--tick:\s*#2fb39a/);
     assert.equal(tick.querySelector('svg'), null, 'no check yet');
@@ -71,10 +71,10 @@ describe('the tick on the exams page', () => {
     assert.deepEqual(sent, [{ id: 'c1', body: { done: true } }]);
     const card = cardOf(page, 'Lab report');
     assert.ok(card.classList.contains('done'));
-    assert.equal(card.querySelector('.exam-countdown').textContent, 'Done');
+    assert.equal(card.querySelector('.exam-countdown').textContent, 'Completed');
     assert.equal(card.querySelector('[data-countdown]'), null, 'the live ticker leaves it alone');
     const tick = tickOf(page, 'Lab report');
-    assert.deepEqual([tick.getAttribute('aria-label'), tick.getAttribute('aria-pressed')], ['Mark Lab report as not done', 'true']);
+    assert.deepEqual([tick.getAttribute('aria-label'), tick.getAttribute('aria-pressed')], ['Mark Lab report as not completed', 'true']);
     assert.ok(tick.querySelector('svg'), 'the white check');
     // The strike-through is on the name alone (see the stylesheet test below), not the Coursework pill beside it.
     assert.equal(card.querySelector('.exam-card-title').textContent, 'Lab report');
