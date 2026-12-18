@@ -2957,6 +2957,7 @@ function viewExams() {
     // The tick: ringed in the subject's colour where it has one, filled with a white check when done.
     const tick = work ? h('button', { cls: `exam-tick${done ? ' done' : ''}`, type: 'button', 'aria-pressed': String(done),
       'aria-label': `Mark ${exam.name} as ${done ? 'not done' : 'done'}`, title: done ? 'Mark as not done' : 'Mark as done',
+      'data-key': `tick-exam-${exam.id}`,
       style: subject && isDeckColor(subject.color) ? `--tick:${subject.color}` : '',
       onclick: e => { e.stopPropagation(); A.setExamDone(exam.id, !done); } },
       done ? h('span', { html: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L 10 17.5 L 19 7" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>` }) : null) : null;

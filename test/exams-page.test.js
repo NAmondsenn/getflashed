@@ -64,6 +64,7 @@ describe('the tick on the exams page', () => {
   test('ticking posts done: true, greys the card, says Done, keeps date order, and does not open the edit form', async () => {
     const { page, sent } = await boot({ exams: EXAMS });
     const before = names(page);
+    assert.ok(tickOf(page, 'Lab report'), 'tick exists');
     await page.click(tickOf(page, 'Lab report'));
     assert.deepEqual(sent, [{ id: 'c1', body: { done: true } }]);
     const card = cardOf(page, 'Lab report');
@@ -77,9 +78,21 @@ describe('the tick on the exams page', () => {
     assert.equal(page.eval('state.modal'), null, 'no edit form opened');
   });
 
+  test('focus stays on the tick after it is pressed, so the new pressed state is announced', async () => {
+    const { page } = await boot({ exams: EXAMS });
+    const tick = tickOf(page, 'Lab report');
+    assert.ok(tick, 'tick exists');
+    tick.focus();
+    await page.click(tick);
+    const after = tickOf(page, 'Lab report');
+    assert.equal(after.getAttribute('aria-pressed'), 'true');
+    assert.equal(page.eval('document.activeElement') === after, true, 'focus is on the redrawn tick, not the body');
+  });
+
   test('ticking a done card posts done: false and the countdown comes back', async () => {
     const { page, sent } = await boot({ exams: EXAMS.map(e => (e.id === 'c1' ? { ...e, doneAt: Date.now() - HOUR } : e)) });
     assert.ok(cardOf(page, 'Lab report').classList.contains('done'));
+    assert.ok(tickOf(page, 'Lab report'), 'tick exists');
     await page.click(tickOf(page, 'Lab report'));
     assert.deepEqual(sent, [{ id: 'c1', body: { done: false } }]);
     const card = cardOf(page, 'Lab report');
@@ -90,6 +103,7 @@ describe('the tick on the exams page', () => {
 
   test('a refused tick shows why and leaves the card as it was', async () => {
     const { page } = await boot({ exams: EXAMS, done: (id, body, json) => json(404, { error: 'That entry is gone.' }) });
+    assert.ok(tickOf(page, 'Lab report'), 'tick exists');
     await page.click(tickOf(page, 'Lab report'));
     assert.ok(!cardOf(page, 'Lab report').classList.contains('done'));
     assert.ok(page.all('.toast').some(t => t.textContent.includes('That entry is gone.')), 'the reason is shown');
