@@ -13,13 +13,13 @@ const { MIN_REVIEWS: MIN_OPTIMIZE_REVIEWS } = require('./lib/fsrs-optimizer.js')
 const { readPackage, AnkiError } = require('./lib/anki.js');
 const webhooks = require('./lib/webhooks.js');
 const { createTidalSync, isColor } = require('./lib/tidal-sync.js');
-const { createTidalClient, isAccount } = require('./lib/tidal-client.js');
+const { createTidalClient, endedReason, isAccount } = require('./lib/tidal-client.js');
 const { FLOW_COOKIE, FLOW_MAX_AGE_S, B64_32, newFlow, readFlow, readCookie } = require('./lib/auth-flow.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 // Secrets come from the environment (or .env, created by `npm run setup`), never
 // from the database, so a copy of data/ on its own can't forge sessions or
-// decrypt stored API keys.
+// decrypt stored secrets.
 try { process.loadEnvFile(path.join(__dirname, '.env')); }
 catch (e) { if (e.code !== 'ENOENT') throw e; }
 
@@ -30,10 +30,6 @@ const BACKUP_DIR        = process.env.BACKUP_DIR ? path.resolve(__dirname, proce
 const BACKUP_KEEP       = Number.isFinite(parseInt(process.env.BACKUP_KEEP, 10)) ? parseInt(process.env.BACKUP_KEEP, 10) : 14;
 const SESSION_SECRET    = process.env.SESSION_SECRET || '';
 const DATA_KEY_HEX      = process.env.DATA_KEY || '';
-const ANTHROPIC_MODEL   = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5';
-const OPENAI_MODEL      = process.env.OPENAI_MODEL    || 'gpt-4o-mini';
-const ANTHROPIC_API_URL = (process.env.ANTHROPIC_API_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
-const OPENAI_API_URL    = (process.env.OPENAI_API_URL    || 'https://api.openai.com').replace(/\/+$/, '');
 // Picture space: MEDIA_QUOTA_MB is the admin's, MEDIA_QUOTA_USER_MB every other account's. New pictures are refused for
 // everyone but the admin while the data disk has less than MIN_FREE_DISK_MB free (pictures live in data.db).
 const sizeSetting = (name, fallback) => Number.isFinite(parseFloat(process.env[name])) ? parseFloat(process.env[name]) : fallback;
@@ -57,7 +53,6 @@ const TIDAL_PUBLIC_URL  = httpUrl(process.env.TIDAL_PUBLIC_URL || '');
 const TIDAL_APP_KEY     = process.env.TIDAL_APP_KEY || '';
 const TIDAL_ADMIN_ACCOUNT_ID = process.env.TIDAL_ADMIN_ACCOUNT_ID || '';
 const REMINDER_CHECK_MS = Number(process.env.REMINDER_CHECK_MS) || 60 * 1000;   // the tests shorten it
-const AI_TIMEOUT_MS     = 90 * 1000;
 const DAY_MS            = 86400000;
 const MINUTE_MS         = 60 * 1000;
 // Restoring a backup replaces everything, so it needs a sign-in through Tidal this recent.
@@ -104,7 +99,6 @@ const LIMITS = {
   examName:      200,
   examLocation:  200,
   examNotes:     2000,
-  apiKey:        500,
   generateInput: 120000,
   searchQuery:   200,
   imageBytes:    5 * 1024 * 1024,
@@ -436,6 +430,12 @@ const MIGRATIONS = [
   () => {
     db.exec(`ALTER TABLE exams ADD COLUMN done_at INTEGER;`);
   },
+
+  // 12: the AI key lives in Tidal now, so the keys saved here (and the provider that went with them) are emptied. The
+  //     columns stay, as other dropped columns do, so the previous version still runs on this database.
+  () => {
+    db.exec(`UPDATE users SET api_key_enc = NULL, api_provider = 'anthropic'`);
+  },
 ];
 
 // Thrown by a migration that must not guess; migrate() prints it and exits, with nothing changed.
@@ -461,7 +461,7 @@ function removeLegacySecrets() {
     return hasKeyColumn ? db.prepare('UPDATE users SET api_key_enc = NULL WHERE api_key_enc IS NOT NULL').run().changes : 0;
   })();
   console.warn('Removed legacy secrets from the database; everyone will need to sign in again.'
-    + (clearedKeys ? ` Also removed ${clearedKeys} saved API key(s): revoke them with the provider and add new ones in Settings.` : ''));
+    + (clearedKeys ? ` Also removed ${clearedKeys} saved API key(s): revoke them with the provider; AI keys are kept in Tidal now.` : ''));
 }
 
 function migrate() {
@@ -498,13 +498,14 @@ function grantFor(userId) {
   if (!row?.tidal_grant_enc) return null;
   try { return decryptSecret(row.tidal_grant_enc); } catch { return null; }
 }
+function onTidalEnded(userId, reason) {
+  endAccountSessions(userId);
+  if (reason === 'declined') db.prepare("UPDATE users SET tidal_status = 'declined' WHERE id = ?").run(userId);
+}
 const tidalSync = createTidalSync({
   db, client: tidal, grantFor, nameMax: LIMITS.deckName,
   // Tidal ended this account's grant: its sessions end here too, and a decline is kept as the status.
-  onEnded: (userId, reason) => {
-    endAccountSessions(userId);
-    if (reason === 'declined') db.prepare("UPDATE users SET tidal_status = 'declined' WHERE id = ?").run(userId);
-  },
+  onEnded: (userId, reason) => onTidalEnded(userId, reason),
   everyMs: Number(process.env.TIDAL_SYNC_EVERY_MS) || undefined,
   examLimits: { name: LIMITS.examName, location: LIMITS.examLocation, notes: LIMITS.examNotes },
 });
@@ -1412,7 +1413,7 @@ setTimeout(() => { runDeletedCheck(); setInterval(runDeletedCheck, DELETED_CHECK
 
 // ── Full backup of an account ─────────────────────────────────────────────────
 // Everything in an account as one JSON file: settings, exams, decks, cards with their
-// schedules, the answer history and the images (not the password or the AI key).
+// schedules, the answer history and the images (not the password).
 // Restoring one replaces everything in the account; every record gets a new id, except in
 // the account that syncs with Tidal, where exams and decks keep theirs so Tidal still knows them.
 const BACKUP_FORMAT = 'getflashed-backup';
@@ -2538,11 +2539,9 @@ app.get('/api/exams/:id/prep', requireAuth, (req, res) => {
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 function settingsFor(userId) {
-  const u = db.prepare('SELECT api_key_enc, api_provider, new_per_day, desired_retention, fsrs_params, fsrs_optimized_at FROM users WHERE id = ?').get(userId);
+  const u = db.prepare('SELECT new_per_day, desired_retention, fsrs_params, fsrs_optimized_at FROM users WHERE id = ?').get(userId);
   const { params } = schedulingPrefs(userId);
   return {
-    hasKey:           !!u?.api_key_enc,
-    provider:         u?.api_provider || 'anthropic',
     newPerDay:        u?.new_per_day ?? 20,
     desiredRetention: u?.desired_retention ?? Scheduler.CONFIG.defaultRetention,
     fsrsParams:       params,                         // null = FSRS defaults
@@ -2652,47 +2651,6 @@ app.delete('/api/settings/optimize', requireAuth, (req, res) => {
   recomputeMemory(userId, req.tz);
   optimizeJobs.delete(userId);
   res.json(settingsFor(userId));
-});
-
-// Ask the provider whether a key works before saving it. 'unknown' when it can't be reached.
-async function checkApiKey(provider, key) {
-  const [url, headers] = provider === 'openai'
-    ? [`${OPENAI_API_URL}/v1/models`,    { authorization: `Bearer ${key}` }]
-    : [`${ANTHROPIC_API_URL}/v1/models`, { 'x-api-key': key, 'anthropic-version': '2023-06-01' }];
-  try {
-    const r = await fetch(url, { headers, signal: AbortSignal.timeout(10 * 1000) });
-    if (r.status === 401 || r.status === 403) return 'rejected';
-    return r.ok ? 'ok' : 'unknown';
-  } catch {
-    return 'unknown';
-  }
-}
-
-app.put('/api/settings/api-key', requireAuth, async (req, res) => {
-  const { apiKey, provider } = req.body ?? {};
-  const trimmed = textField(apiKey, 'API key', { max: LIMITS.apiKey });
-  const prov = provider === 'openai' ? 'openai' : 'anthropic';
-  const label = prov === 'openai' ? 'OpenAI' : 'Anthropic';
-  if (prov === 'anthropic' && !trimmed.startsWith('sk-ant-')) {
-    return res.status(400).json({ error: 'Anthropic keys start with "sk-ant-"' });
-  }
-  if (prov === 'openai' && !trimmed.startsWith('sk-')) {
-    return res.status(400).json({ error: 'OpenAI keys start with "sk-"' });
-  }
-  const check = await checkApiKey(prov, trimmed);
-  if (check === 'rejected') fail(400, `${label} didn't accept this key. Check it was copied in full.`);
-  const enc = encryptSecret(trimmed);
-  db.prepare('UPDATE users SET api_key_enc = ?, api_provider = ? WHERE id = ?')
-    .run(enc, prov, req.session.userId);
-  res.json({
-    hasKey: true, provider: prov,
-    ...(check === 'unknown' ? { warning: `Couldn't confirm the key with ${label} right now; it's saved anyway.` } : {}),
-  });
-});
-
-app.delete('/api/settings/api-key', requireAuth, (req, res) => {
-  db.prepare('UPDATE users SET api_key_enc = NULL WHERE id = ?').run(req.session.userId);
-  res.json({ hasKey: false });
 });
 
 // ── Reminders ─────────────────────────────────────────────────────────────────
@@ -2884,38 +2842,48 @@ function extractCards(text) {
     .filter(c => c.front && c.back && c.front.length <= 2000 && c.back.length <= 4000);
 }
 
-// Sends one prompt to the user's AI provider and returns the text of its reply. Failures
-// are HttpErrors with a message meant for the user.
-async function askModel(userId, prompt, { json = false, maxTokens = 8192 } = {}) {
-  const user = db.prepare('SELECT api_key_enc, api_provider FROM users WHERE id = ?').get(userId);
-  if (!user?.api_key_enc) fail(400, 'No API key. Add one in Settings.');
-  let apiKey;
-  try { apiKey = decryptSecret(user.api_key_enc); }
-  catch { fail(400, 'Could not read your saved API key. Re-enter it in Settings.'); }
-  const openai = user.api_provider === 'openai';
-  const [url, headers, body] = openai
-    ? [`${OPENAI_API_URL}/v1/chat/completions`, { authorization: `Bearer ${apiKey}` },
-      { model: OPENAI_MODEL, messages: [{ role: 'user', content: prompt }], ...(json ? { response_format: { type: 'json_object' } } : {}) }]
-    : [`${ANTHROPIC_API_URL}/v1/messages`, { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-      { model: ANTHROPIC_MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] }];
-  let resp;
+// Tidal's own words for a provider failure: only these three are passed on, whatever else a reply says.
+const PROVIDER_MESSAGES = new Set([
+  'Anthropic refused your AI key. Check it in Tidal.',
+  'Anthropic is busy. Try again in a minute.',
+  "Anthropic didn't answer properly.",
+]);
+
+// Sends one prompt to Tidal, which makes the call with the account's own AI key, and returns the text of the reply.
+// Failures are HttpErrors with a message meant for the user. The key never comes here, and nothing Tidal says is passed
+// on except the three provider messages above.
+async function askModel(userId, prompt, { maxTokens = 8192 } = {}) {
+  const grant = grantFor(userId);
+  if (!grant) fail(502, 'Tidal can’t be reached right now.');
+  let r;
   try {
-    resp = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(AI_TIMEOUT_MS) });
+    r = await tidal.ai(grant, { tier: 'fast', maxTokens, content: [{ type: 'text', text: prompt }] });
   } catch (e) {
-    if (e?.name === 'TimeoutError') fail(504, 'The AI provider took too long to respond. Try again.');
-    console.error('AI request failed:', e);
-    fail(502, 'Could not reach the AI provider. Try again.');
+    if (/in time/.test(e?.message)) fail(504, 'The AI provider took too long to respond. Try again.');
+    fail(502, 'Tidal can’t be reached right now.');
   }
-  if (!resp.ok) {
-    const who = openai ? 'OpenAI' : 'Anthropic';
-    console.warn(`${who} API ${resp.status}: ${(await resp.text()).slice(0, 300)}`);
-    fail(502, `${who} API: ${resp.status}`);
+  if (r.status === 200 && typeof r.body?.text === 'string') return r.body.text;
+  // Tidal ended this account's grant: its sessions end here too, as for any other call to Tidal.
+  const ended = endedReason(r.status, r.body);
+  if (ended) {
+    onTidalEnded(userId, ended);
+    fail(401, 'Not authenticated');
   }
-  const data = await resp.json().catch(() => null);
-  // Anthropic may put thinking blocks before the answer, or split it over several text blocks.
-  return (openai
-    ? data?.choices?.[0]?.message?.content
-    : (Array.isArray(data?.content) ? data.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('') : '')) || '';
+  const error = r.body?.error;
+  switch (r.status) {
+    case 401: case 403: fail(502, 'Tidal can’t be reached right now.');   // this app's grant, not the browser's sign-in
+    case 409: if (error === 'no_key') fail(400, 'Add your AI key in Tidal.'); break;
+    case 422:
+      if (error === 'refused') fail(502, "The AI wouldn't answer that.");
+      if (error === 'too_long') fail(502, 'The answer was too long. Try asking for fewer cards.');
+      break;
+    case 429: fail(429, "You've used your AI requests for this hour. Try again later.");
+    case 502: fail(502, PROVIDER_MESSAGES.has(r.body?.message) ? r.body.message : "Anthropic didn't answer properly.");
+    case 503: fail(503, "AI isn't set up on this server.");
+    case 504: fail(504, 'The AI provider took too long to respond. Try again.');
+  }
+  console.warn(`Tidal answered ${r.status} to an AI request.`);
+  fail(502, "Couldn't make that. Try again.");
 }
 
 // A short explanation of why a card's answer is right, to make it easier to remember.
@@ -2967,7 +2935,7 @@ Hard rules for every card:
 Output JSON only, no prose before or after, exactly:
 {"cards":[{"front":"...","back":"..."}, ...]}`;
 
-  const cards = extractCards(await askModel(req.session.userId, prompt, { json: true }));
+  const cards = extractCards(await askModel(req.session.userId, prompt));
   if (!cards.length) fail(502, 'Model returned no valid cards. Try different input.');
   res.json({ cards });
 });

@@ -71,7 +71,7 @@ describe('the sample decks', () => {
     assert.deepEqual(await get(d, '/api/exams'), []);
     const settings = await get(d, '/api/settings');
     assert.equal(settings.newPerDay, 20);
-    assert.equal(settings.hasKey, false);
+    assert.equal('hasKey' in settings, false);
     assert.equal(settings.fsrsParams, null);
   });
 

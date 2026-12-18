@@ -952,6 +952,12 @@ function parseBulk(text, sepKey) {
 }
 
 // ── Actions ────────────────────────────────────────────────────────────────
+// The AI key is kept in Tidal: this is the server's answer when the account has none, and where the key is added.
+const NO_AI_KEY = 'Add your AI key in Tidal.';
+const tidalSettingsHref = () => `${state.tidalUrl.replace(/\/+$/, '')}/settings`;
+const tidalKeyLink = message => message === NO_AI_KEY && state.tidalUrl
+  ? [' ', h('a', { href: tidalSettingsHref(), target: '_blank', rel: 'noopener noreferrer' }, 'Open Tidal settings')] : [];
+
 const A = {
   // Ends this device's session. Signing in is Tidal's: the buttons on the front page are links to /auth/start.
   async logout() {
@@ -962,17 +968,8 @@ const A = {
   async openSettings() {
     try {
       state.settings = await api.get('/api/settings');
-    } catch { state.settings = { hasKey: false, provider: 'anthropic', newPerDay: 20 }; }
+    } catch { state.settings = { newPerDay: 20 }; }
     openModal({ type: 'settings' }, { newPerDay: String(state.settings.newPerDay ?? 20) });
-  },
-  async saveApiKey(provider, apiKey) {
-    try {
-      const r = await api.put('/api/settings/api-key', { provider, apiKey });
-      state.settings = { ...state.settings, ...r };
-      render();
-      toast(r.warning || 'API key saved.', { type: r.warning ? 'info' : 'success' });
-      return true;
-    } catch (e) { toast(e.message, { type: 'error' }); return false; }
   },
   // fields: any of { url, service, time, examReminders }. Returns whether it saved.
   async saveReminders(fields) {
@@ -991,14 +988,6 @@ const A = {
       toast('Test message sent. Check that it arrived.', { type: 'success' });
     } catch (e) { toast(`The test didn’t go through: ${e.message}`, { type: 'error', duration: 9000 }); }
     try { state.settings = await api.get('/api/settings'); render(); } catch {}
-  },
-  async removeApiKey() {
-    if (!(await ui.confirm({ title: 'Remove your API key?', message: 'You can add one again any time.', confirmLabel: 'Remove', danger: true }))) return;
-    try {
-      const r = await api.del('/api/settings/api-key');
-      state.settings = { ...state.settings, ...r };
-      render();
-    } catch (e) { toast(e.message, { type: 'error' }); }
   },
   async saveNewPerDay(n) {
     try {
@@ -1407,14 +1396,12 @@ const A = {
     const s = state.study;
     const card = s?.current;
     if (!card || !s.isFlipped || s.explaining || s.explanations.has(card.id)) return;
-    if (!state.settings?.hasKey) {
-      toast('Add an Anthropic or OpenAI key in Settings to get explanations.', { action: { label: 'Settings', run: () => A.openSettings() } });
-      return;
-    }
     s.explaining = true;
     document.getElementById('study-extras')?.replaceWith(studyExtras(s));
     try { s.explanations.set(card.id, (await api.post(`/api/cards/${card.id}/explain`)).explanation); }
-    catch (e) { toast(e.message, { type: 'error' }); }
+    catch (e) {
+      toast(e.message, { type: 'error', ...(e.message === NO_AI_KEY && state.tidalUrl ? { action: { label: 'Tidal settings', run: () => window.open(tidalSettingsHref(), '_blank', 'noopener') } } : {}) });
+    }
     s.explaining = false;
     if (state.study === s && s.current === card) document.getElementById('study-extras')?.replaceWith(studyExtras(s));
   },
@@ -1516,7 +1503,7 @@ const A = {
 
 // Signed out, these belong to an account (AI, import, settings, editing, exams, deleting): the demo shows the sign-in
 // prompt instead of running them. What is left in A (studying, grading, undo, flipping) works on the demo.
-for (const name of ['openSettings', 'saveApiKey', 'saveReminders', 'testReminder', 'removeApiKey', 'saveNewPerDay', 'saveRetention', 'optimize',
+for (const name of ['openSettings', 'saveReminders', 'testReminder', 'saveNewPerDay', 'saveRetention', 'optimize',
   'resetOptimization', 'signOutOthers', 'deleteMyData', 'generateCards', 'extractFileText', 'createExam', 'updateExam', 'setExamDone', 'deleteExam',
   'createDeck', 'updateDeck', 'deleteDeck', 'createNote', 'saveNote', 'bulkAddCards', 'deleteCards', 'suspendCards', 'buryCards',
   'moveCards', 'resetCards', 'importDeck', 'importAnki', 'importCsv', 'restoreBackup', 'createSampleDeck', 'examPrep', 'explain', 'editCurrentCard']) {
@@ -1920,7 +1907,7 @@ function studyExtras(s) {
     const explanation = s.explanations.get(card.id);
     if (explanation) box.appendChild(renderRich(h('div', { cls: 'explanation', role: 'region', 'aria-label': 'Explanation' }), explanation));
     else box.appendChild(h('button', { cls: 'btn btn-ghost btn-sm explain-btn', disabled: s.explaining, 'data-key': 'study-explain',
-      title: 'Ask your AI provider why this is the answer (X)', onclick: () => A.explain() },
+      title: 'Ask the AI why this is the answer (X)', onclick: () => A.explain() },
       h('span', { html: I.sparkles }), s.explaining ? 'Explaining…' : 'Explain this answer'));
   }
   return box;
@@ -1934,7 +1921,7 @@ async function loadHome() {
     reviewSync.load(state.user.id);   // send any answers saved while offline last time
     const [decks, stats, exams, settings] = await Promise.all([
       api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'),
-      api.get('/api/settings').catch(() => ({ hasKey: false, provider: 'anthropic', newPerDay: 20 })),
+      api.get('/api/settings').catch(() => ({ newPerDay: 20 })),
     ]);
     Object.assign(state, { decks, stats, exams, settings });
     state.view = 'home';
@@ -3626,8 +3613,7 @@ function viewModal() {
     ));
 
   } else if (modal.type === 'settings') {
-    const s = state.settings || { hasKey: false, provider: 'anthropic', newPerDay: 20 };
-    modal.provider = modal.provider || s.provider || 'anthropic';
+    const s = state.settings || { newPerDay: 20 };
     box.appendChild(title('Settings'));
 
     // Studying
@@ -3675,38 +3661,12 @@ function viewModal() {
       ),
     ));
 
-    // AI card generation
-    const provRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'AI provider' });
-    const keyIn = h('input', { cls: 'form-input', type: 'password', autocomplete: 'off', 'aria-label': 'API key',
-      placeholder: modal.provider === 'anthropic' ? 'sk-ant-...' : 'sk-...' });
-    [['anthropic', 'Anthropic (Claude)'], ['openai', 'OpenAI (GPT)']].forEach(([k, label]) => {
-      provRow.appendChild(h('button', { cls: `bulk-sep-option${k === modal.provider ? ' active' : ''}`, role: 'radio',
-        'aria-checked': String(k === modal.provider), onclick: () => { modal.provider = k; render(); } }, label));
-    });
-    const saveKey = async () => {
-      const k = keyIn.value.trim();
-      if (!k) { keyIn.focus(); return; }
-      if (await A.saveApiKey(modal.provider, k)) keyIn.value = '';
-    };
-    keyIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveKey(); } });
+    // AI card generation: the key is kept in Tidal.
     box.appendChild(h('h3', { cls: 'settings-section-label' }, 'AI card generation'));
     box.appendChild(h('div', { cls: 'form-group' },
-      h('div', { cls: 'form-label' }, 'Provider'),
-      provRow,
-      h('div', { cls: 'form-hint' },
-        'Get a key from ',
-        h('a', { href: 'https://console.anthropic.com/settings/keys', target: '_blank', rel: 'noopener noreferrer' }, 'console.anthropic.com'),
-        ' or ',
-        h('a', { href: 'https://platform.openai.com/api-keys', target: '_blank', rel: 'noopener noreferrer' }, 'platform.openai.com'),
-        '.'),
-    ));
-    box.appendChild(field(s.hasKey ? 'Replace API key' : 'API key', keyIn,
-      s.hasKey
-        ? 'A key is saved (encrypted). Enter a new one to replace it, or remove it.'
-        : 'Stored encrypted on your server and only used when you generate cards.'));
-    box.appendChild(h('div', { cls: 'settings-row-actions' },
-      s.hasKey ? h('button', { cls: 'btn btn-danger', onclick: () => A.removeApiKey() }, 'Remove key') : null,
-      h('button', { cls: 'btn btn-primary', onclick: saveKey }, 'Save key'),
+      h('p', { cls: 'form-hint', style: 'margin: 0 0 8px;' }, 'Uses the AI key in your Tidal account.'),
+      state.tidalUrl ? h('div', { cls: 'settings-row-actions' },
+        h('a', { cls: 'btn btn-ghost', href: tidalSettingsHref(), target: '_blank', rel: 'noopener noreferrer' }, 'Open Tidal settings')) : null,
     ));
 
     // Reminders. What's typed is kept on the dialog (not its draft), so it survives
@@ -3882,17 +3842,6 @@ function viewModal() {
 
 function buildGenerateModal(modal, box, title, close) {
   const d = modal.draft;
-  if (!state.settings?.hasKey) {
-    box.appendChild(title('Generate with AI'));
-    box.appendChild(h('p', { cls: 'dialog-message' },
-      'You need to add an API key first. Open Settings, paste an Anthropic or OpenAI key, then come back here.'));
-    box.appendChild(h('div', { cls: 'form-actions' },
-      h('button', { cls: 'btn btn-ghost',   onclick: close }, 'Cancel'),
-      h('button', { cls: 'btn btn-primary', onclick: () => A.openSettings() }, 'Open Settings'),
-    ));
-    return;
-  }
-
   if (modal.step === 'input') {
     const modeRow = h('div', { cls: 'bulk-sep-select', role: 'radiogroup', 'aria-label': 'Source' });
     [['notes', 'From notes'], ['topic', 'From topic']].forEach(([k, label]) => {
@@ -3989,7 +3938,7 @@ function buildGenerateModal(modal, box, title, close) {
     modal.submit = submit;
 
     box.appendChild(title('Generate with AI'));
-    if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error));
+    if (modal.error) box.appendChild(h('div', { cls: 'auth-error', role: 'alert' }, modal.error, ...tidalKeyLink(modal.error)));
     box.appendChild(h('div', { cls: 'form-group' }, h('div', { cls: 'form-label' }, 'Source'), modeRow));
     box.appendChild(field(modal.mode === 'topic' ? 'Topic' : 'Notes', input));
     if (modal.mode === 'notes') box.appendChild(h('div', { cls: 'drop-wrap' }, dropZone, fileInput, fileStatus, pageRange));

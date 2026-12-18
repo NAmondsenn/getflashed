@@ -110,7 +110,6 @@ describe('hardened server', () => {
 
   test('a malformed AI request no longer crashes the server', async () => {
     const deck = (await A('POST', '/api/decks', { name: 'AI' })).json;
-    await A('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-test-not-real', provider: 'anthropic' });
     const r = await A('POST', `/api/decks/${deck.id}/generate`, { input: { toString: 1 } });
     assert.equal(r.status, 400);
     assert.equal(srv.proc.exitCode, null, 'server process should still be running');

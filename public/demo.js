@@ -225,7 +225,7 @@
         if (pathname === '/api/stats') return stats(t);
         if (pathname === '/api/exams') return [];
         if (pathname === '/api/settings') {
-          return { hasKey: false, provider: 'anthropic', newPerDay: NEW_PER_DAY, desiredRetention: Scheduler.CONFIG.defaultRetention, fsrsParams: null };
+          return { newPerDay: NEW_PER_DAY, desiredRetention: Scheduler.CONFIG.defaultRetention, fsrsParams: null };
         }
         if (pathname === '/api/study') return queue(null, t);
         if (pathname === '/api/search') return search(params.get('q') || '');

@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-const { ROOT, startServer, client, signedIn, tempDir, startMockProvider } = require('./helpers');
+const { ROOT, startServer, client, signedIn, tempDir } = require('./helpers');
 const { startFakeTidal } = require('./fake-tidal');
 
 const OLD_COMMIT = '31c3190';
@@ -50,7 +50,7 @@ function fingerprints(dir) {
   });
 }
 // A fingerprint of `users` over the columns the old version has, in the old order.
-const oldUserColumns = dir => columns(dir).filter(c => !['tidal_account_id', 'display_name', 'tidal_status', 'tidal_role', 'tidal_grant_enc', 'tidal_checked_at', 'active_at', 'tidal_deleted_at'].includes(c));
+const oldUserColumns = dir => columns(dir).filter(c => !['api_key_enc', 'api_provider', 'tidal_account_id', 'display_name', 'tidal_status', 'tidal_role', 'tidal_grant_enc', 'tidal_checked_at', 'active_at', 'tidal_deleted_at'].includes(c));
 const usersFingerprint = (dir, cols) => withDb(dir, db => fingerprint(db, 'users', cols.join(', ')));
 
 // A start that should be refused: resolves to the error, and a server that did start is stopped so a failing run still ends.
@@ -80,8 +80,8 @@ describe('start-up settings', () => {
 describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is not in this checkout` }, () => {
   // The old server on `dir`: one owner, with a deck, two cards, an answer, an exam, a setting and a saved AI key.
   async function seedOwner(old, dir) {
-    const mock = await startMockProvider();
-    const srv = await startServer({ ...FIXED, ANTHROPIC_API_URL: mock.url }, dir, { root: old });
+    // The old version checks a key with its provider before saving: a closed port, so it can only save it with a warning.
+    const srv = await startServer({ ...FIXED, ANTHROPIC_API_URL: 'http://127.0.0.1:9', OPENAI_API_URL: 'http://127.0.0.1:9' }, dir, { root: old });
     try {
       const c = client(srv.base);
       assert.equal((await c('POST', '/api/auth/register', { username: 'owner', password: PASSWORD })).status, 200);
@@ -92,7 +92,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
       assert.equal((await c('POST', '/api/exams', { name: 'Final', examAt: Date.now() + 20 * 86400000 })).status, 200);
       assert.equal((await c('PUT', '/api/settings', { newPerDay: 7 })).status, 200);
       assert.equal((await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' })).status, 200);
-    } finally { await srv.stop(); await mock.close(); }
+    } finally { await srv.stop(); }
   }
 
   test('one existing user becomes the admin’s account, and nothing else changes', async () => {
@@ -108,7 +108,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
     try {
       const srv = await startServer(FIXED, dir, { tidal });
       await srv.stop();
-      assert.equal(version(dir), 11);
+      assert.equal(version(dir), 12);
       withDb(dir, db => {
         const rows = db.prepare('SELECT username, tidal_account_id FROM users').all();
         assert.equal(rows.length, 1);
@@ -142,7 +142,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
         assert.equal((await c('POST', '/api/auth/login', { username: 'owner', password: PASSWORD })).status, 200);
         assert.equal((await c('GET', '/api/decks')).json.length, 1);
         const settings = (await c('GET', '/api/settings')).json;
-        assert.equal(settings.hasKey, true);
+        assert.equal(settings.hasKey, false);   // migration 12 emptied the saved key
         assert.equal(settings.newPerDay, 7);
 
         // A row the way the new server makes them: its hash can never match, so the old login refuses it.
@@ -161,8 +161,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
     const before = fingerprints(dir);
     const oldCols = oldUserColumns(dir).filter(c => c !== 'username');
     const usersBefore = usersFingerprint(dir, oldCols);
-    const mock = await startMockProvider();
-    const srv = await startServer({ ...FIXED, ANTHROPIC_API_URL: mock.url }, dir);
+    const srv = await startServer(FIXED, dir);
     try {
       // No sync round may write while this runs: the check is of what the migration left.
       srv.tidal.failFor.add(srv.tidal.admin.id);
@@ -171,17 +170,18 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
       assert.equal(decks.length, 1);
       assert.equal((await c('GET', '/api/stats')).json.totalReviews, 1);
       const settings = (await c('GET', '/api/settings')).json;
-      assert.equal(settings.hasKey, true);
+      assert.equal('hasKey' in settings, false);
       assert.equal(settings.newPerDay, 7);
       assert.equal((await c('GET', '/api/exams')).json.length, 1);
       assert.equal((await c('GET', '/api/me')).json.account.id, srv.tidal.admin.id);
-      // The saved AI key still opens: the call reaches the provider with it.
+      // The saved AI key is gone (it lives in Tidal now): explain asks Tidal, and nothing of the old key goes with it.
       const [card] = (await c('GET', `/api/decks/${decks[0].id}/cards`)).json;
       const explained = await c('POST', `/api/cards/${card.id}/explain`, {});
       assert.equal(explained.status, 200, explained.text);
-      assert.equal(mock.received.length, 1);
-      assert.equal(mock.received[0].headers['x-api-key'], 'sk-ant-good-key');
-    } finally { await srv.stop(); await mock.close(); }
+      assert.equal(srv.tidal.aiSeen.length, 1);
+      assert.doesNotMatch(JSON.stringify(srv.tidal.aiSeen[0]), /sk-ant-good-key/);
+      withDb(dir, db => assert.equal(db.prepare('SELECT COUNT(*) AS n FROM users WHERE api_key_enc IS NOT NULL').get().n, 0));
+    } finally { await srv.stop(); }
     const after = fingerprints(dir);
     for (const t of KEPT_TABLES) assert.equal(after[t], before[t], `${t} changed`);
     assert.equal(usersFingerprint(dir, oldCols), usersBefore, 'users changed on an old column');
@@ -222,7 +222,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
     const dir = await twoUsers();
     const srv = await startServer({ ...FIXED, TIDAL_SYNC_USER: 'second' }, dir);
     await srv.stop();
-    assert.equal(version(dir), 11);
+    assert.equal(version(dir), 12);
     withDb(dir, db => {
       const rows = db.prepare('SELECT username, tidal_account_id FROM users ORDER BY id').all();
       assert.equal(rows[0].tidal_account_id, null);
@@ -239,10 +239,10 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
   });
 });
 
-test('a new database starts empty at the latest version (11)', async () => {
+test('a new database starts empty at the latest version (12)', async () => {
   const srv = await startServer();
   await srv.stop();
-  assert.equal(version(srv.dataDir), 11);
+  assert.equal(version(srv.dataDir), 12);
   assert.equal(withDb(srv.dataDir, db => db.prepare('SELECT COUNT(*) AS n FROM users').get().n), 0);
 });
 
@@ -273,7 +273,7 @@ describe('migration 10 on a copy of the real database', () => {
     const tidal = await startFakeTidal();
     try {
       await (await startServer(FIXED, dir, { tidal })).stop();
-      assert.equal(version(dir), 11);
+      assert.equal(version(dir), 12);
       const after = fingerprints(dir);
       for (const t of KEPT_TABLES) assert.equal(after[t], before[t], `${t} changed`);
       withDb(dir, db => {
