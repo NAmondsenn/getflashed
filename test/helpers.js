@@ -55,6 +55,8 @@ async function startServer(env = {}, dataDir = tempDir(), { tidal = null, root =
       DATA_KEY: crypto.randomBytes(32).toString('hex'),
       TIDAL_URL: tidal.url, TIDAL_PUBLIC_URL: tidal.url, TIDAL_APP_KEY: tidal.key,
       TIDAL_ADMIN_ACCOUNT_ID: tidal.admin.id,
+      // An older version (root: old) still reads these: a closed port, so it can never reach a real API.
+      ANTHROPIC_API_URL: 'http://127.0.0.1:9', OPENAI_API_URL: 'http://127.0.0.1:9',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

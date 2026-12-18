@@ -491,7 +491,8 @@ function migrate() {
 }
 removeLegacySecrets();
 migrate();
-const tidal = createTidalClient({ url: TIDAL_URL, key: TIDAL_APP_KEY });
+// TIDAL_AI_WAIT_MS is for tests only: how long an AI call may wait (95 000 ms by default, under Cloudflare's 100 s).
+const tidal = createTidalClient({ url: TIDAL_URL, key: TIDAL_APP_KEY, aiTimeoutMs: Number(process.env.TIDAL_AI_WAIT_MS) || undefined });
 // The grant a user's sessions carry to Tidal, or null (none kept, or one that can't be read: the status check logs that).
 function grantFor(userId) {
   const row = db.prepare('SELECT tidal_grant_enc FROM users WHERE id = ?').get(userId);
@@ -2859,24 +2860,28 @@ async function askModel(userId, prompt, { maxTokens = 8192 } = {}) {
   try {
     r = await tidal.ai(grant, { tier: 'fast', maxTokens, content: [{ type: 'text', text: prompt }] });
   } catch (e) {
-    if (/in time/.test(e?.message)) fail(504, 'The AI provider took too long to respond. Try again.');
+    const slow = /in time/.test(e?.message);
+    console.warn(`Tidal AI request failed: ${slow ? 'no answer in time' : 'could not be reached'}.`);
+    if (slow) fail(504, 'The AI provider took too long to respond. Try again.');
     fail(502, 'Tidal can’t be reached right now.');
   }
   if (r.status === 200 && typeof r.body?.text === 'string') return r.body.text;
   // Tidal ended this account's grant: its sessions end here too, as for any other call to Tidal.
+  // Only if the account still holds the grant this call sent (it may have signed in again meanwhile).
   const ended = endedReason(r.status, r.body);
-  if (ended) {
+  if (ended && grantFor(userId) === grant) {
+    console.log(`Account ${userId}: Tidal ended its access (${ended}); its sessions are signed out.`);
     onTidalEnded(userId, ended);
     fail(401, 'Not authenticated');
   }
   const error = r.body?.error;
   switch (r.status) {
-    case 401: case 403: fail(502, 'Tidal can’t be reached right now.');   // this app's grant, not the browser's sign-in
-    case 409: if (error === 'no_key') fail(400, 'Add your AI key in Tidal.'); break;
+    case 401: case 403: fail(502, 'Tidal can’t be reached right now.');   // this app's grant (or an ended one already replaced), not the browser's sign-in
+    case 409: if (error === 'no_key') fail(400, 'Add your AI key in Tidal.'); break;   // any other 409 falls to the plain message below
     case 422:
       if (error === 'refused') fail(502, "The AI wouldn't answer that.");
       if (error === 'too_long') fail(502, 'The answer was too long. Try asking for fewer cards.');
-      break;
+      break;   // anything else of a 422 falls to the plain message below
     case 429: fail(429, "You've used your AI requests for this hour. Try again later.");
     case 502: fail(502, PROVIDER_MESSAGES.has(r.body?.message) ? r.body.message : "Anthropic didn't answer properly.");
     case 503: fail(503, "AI isn't set up on this server.");

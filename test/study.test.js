@@ -674,7 +674,38 @@ describe('AI through Tidal', () => {
     srv.tidal.endGrants(account.id, 'revoked');
     const r = await explainOf(c, card);
     assert.equal(r.status, 401);
+    const last = srv.tidal.calls.at(-1);
+    assert.equal(last.route, 'ai');
+    assert.equal(last.status, 403);
     assert.equal((await c('GET', '/api/decks')).status, 401);
+  });
+
+  test('an ended grant that the account has already replaced does not sign it out', async () => {
+    const account = srv.tidal.addAccount();
+    const c = await signedIn(srv.base, visitor(), account);
+    const { card } = await clozeCard(c);
+    // While the call is out, the account signs in again (a new grant); then Tidal reports the old one ended.
+    srv.tidal.aiHandler = async () => {
+      await signedIn(srv.base, visitor(), account);
+      return { status: 403, body: { error: 'grant_ended', reason: 'revoked' } };
+    };
+    const r = await explainOf(c, card);
+    assert.equal(r.status, 502);
+    assert.equal((await c('GET', '/api/decks')).status, 200);
+  });
+
+  test('an AI call Tidal never answers gives the timeout copy', async () => {
+    const tidal = await startFakeTidal();
+    const slow = await startServer({ TIDAL_AI_WAIT_MS: '300' }, tempDir(), { tidal });
+    try {
+      const c = await signedIn(slow.base, visitor());
+      const { card } = await clozeCard(c);
+      tidal.aiHandler = () => new Promise(() => {});
+      const r = await explainOf(c, card);
+      assert.equal(r.status, 504);
+      assert.equal(r.json.error, 'The AI provider took too long to respond. Try again.');
+      assert.match(slow.output(), /Tidal AI request failed: no answer in time\./);
+    } finally { await slow.stop(); await tidal.close(); }
   });
 
   test('Tidal down is "Tidal can’t be reached right now."', async () => {

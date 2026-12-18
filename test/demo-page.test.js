@@ -237,7 +237,7 @@ describe('an approved account leaves the demo', () => {
         if (url === '/api/decks') return json(200, [deck]);
         if (url === '/api/stats') return json(200, stats);
         if (url === '/api/exams') return json(200, []);
-        if (url === '/api/settings') return json(200, { hasKey: false, provider: 'anthropic', newPerDay: 20 });
+        if (url === '/api/settings') return json(200, { newPerDay: 20 });
         if (url === '/api/decks/d1/study') return json(200, { cards: [card], counts: {}, truncated: false, nextDue: null });
         if (url === '/api/decks/d1/cards') return json(200, [card]);
         if (url === '/api/cards/c1/review') { answers.push(JSON.parse(opts.body)); return new Promise(() => {}); }   // never answers: it stays queued
