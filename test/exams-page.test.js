@@ -2,6 +2,8 @@
 // Runs public/app.js whole in a vm with the small browser stand-in (test/fake-dom.js).
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { createPage } = require('./fake-dom');
 
 const USER = { id: 'a1b2c3d4-0000-4000-8000-000000000001', username: 'sam', displayName: 'Sam', role: 'user', status: 'approved' };
@@ -74,6 +76,10 @@ describe('the tick on the exams page', () => {
     const tick = tickOf(page, 'Lab report');
     assert.deepEqual([tick.getAttribute('aria-label'), tick.getAttribute('aria-pressed')], ['Mark Lab report as not done', 'true']);
     assert.ok(tick.querySelector('svg'), 'the white check');
+    // The strike-through is on the name alone (see the stylesheet test below), not the Coursework pill beside it.
+    assert.equal(card.querySelector('.exam-card-title').textContent, 'Lab report');
+    assert.equal(card.querySelector('.exam-card-title .exam-kind'), null);
+    assert.equal(card.querySelector('.exam-card-name .exam-kind').textContent, 'Coursework');
     assert.deepEqual(names(page), before, 'still in date order among the upcoming');
     assert.equal(page.eval('state.modal'), null, 'no edit form opened');
   });
@@ -107,6 +113,13 @@ describe('the tick on the exams page', () => {
     await page.click(tickOf(page, 'Lab report'));
     assert.ok(!cardOf(page, 'Lab report').classList.contains('done'));
     assert.ok(page.all('.toast').some(t => t.textContent.includes('That entry is gone.')), 'the reason is shown');
+  });
+
+  test('the stylesheet strikes through a done card\'s name and not the whole heading with its pill', () => {
+    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const struck = [...css.matchAll(/([^{}]+)\{[^}]*line-through[^}]*\}/g)].map(m => m[1].trim());
+    assert.ok(struck.includes('.exam-card.done .exam-card-title'), 'the name is struck');
+    assert.ok(!struck.some(sel => sel.includes('exam-card-name')), 'the heading (and so the pill) is not');
   });
 });
 

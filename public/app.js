@@ -2963,7 +2963,7 @@ function viewExams() {
       done ? h('span', { html: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L 10 17.5 L 19 7" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>` }) : null) : null;
     const left = h('div', { cls: 'exam-card-left' },
       h('div', { cls: 'exam-card-head' }, tick,
-        h('h3', { cls: 'exam-card-name' }, exam.name, work ? h('span', { cls: 'exam-kind' }, 'Coursework') : null)),
+        h('h3', { cls: 'exam-card-name' }, h('span', { cls: 'exam-card-title' }, exam.name), work ? h('span', { cls: 'exam-kind' }, 'Coursework') : null)),
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
       perDay ? h('div', { cls: 'exam-card-pace' }, paceText({ perDay, examAt: exam.examAt }) + (paced.length > 1 ? `, across ${plural(paced.length, 'deck')}` : '')) : null,

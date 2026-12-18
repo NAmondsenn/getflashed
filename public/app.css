@@ -525,7 +525,8 @@ a.menu-item { text-decoration: none; }
 .exam-card.urgent-3 { border-color: rgba(74,143,98,0.22); }
 .exam-card.past     { opacity: 0.55; }
 .exam-card.done     { opacity: 0.55; }
-.exam-card.done .exam-card-name { text-decoration: line-through; text-decoration-color: var(--text-3); }
+/* The name alone: struck on the heading, the line would run through the Coursework pill too. */
+.exam-card.done .exam-card-title { text-decoration: line-through; text-decoration-color: var(--text-3); }
 .exam-card.done .countdown-main { color: var(--text-3); }
 .exam-card-head { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
 .exam-card-head .exam-card-name { min-width: 0; }
