@@ -44,7 +44,9 @@ function fingerprint(db, table, cols = '*') {
 function fingerprints(dir) {
   return withDb(dir, db => {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'auth_sessions' ORDER BY name").all().map(t => t.name);
-    return Object.fromEntries(tables.map(t => [t, fingerprint(db, t)]));
+    // Columns a later migration added (11: exams.done_at) are left out: these tests are about what migration 10 changes.
+    const cols = t => db.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name).filter(c => !(t === 'exams' && c === 'done_at')).join(', ');
+    return Object.fromEntries(tables.map(t => [t, fingerprint(db, t, cols(t))]));
   });
 }
 // A fingerprint of `users` over the columns the old version has, in the old order.
@@ -106,7 +108,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
     try {
       const srv = await startServer(FIXED, dir, { tidal });
       await srv.stop();
-      assert.equal(version(dir), 10);
+      assert.equal(version(dir), 11);
       withDb(dir, db => {
         const rows = db.prepare('SELECT username, tidal_account_id FROM users').all();
         assert.equal(rows.length, 1);
@@ -220,7 +222,7 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
     const dir = await twoUsers();
     const srv = await startServer({ ...FIXED, TIDAL_SYNC_USER: 'second' }, dir);
     await srv.stop();
-    assert.equal(version(dir), 10);
+    assert.equal(version(dir), 11);
     withDb(dir, db => {
       const rows = db.prepare('SELECT username, tidal_account_id FROM users ORDER BY id').all();
       assert.equal(rows[0].tidal_account_id, null);
@@ -237,10 +239,10 @@ describe('migration 10', { skip: oldAvailable ? false : `commit ${OLD_COMMIT} is
   });
 });
 
-test('a new database starts empty at version 10', async () => {
+test('a new database starts empty at the latest version (11)', async () => {
   const srv = await startServer();
   await srv.stop();
-  assert.equal(version(srv.dataDir), 10);
+  assert.equal(version(srv.dataDir), 11);
   assert.equal(withDb(srv.dataDir, db => db.prepare('SELECT COUNT(*) AS n FROM users').get().n), 0);
 });
 
@@ -271,7 +273,7 @@ describe('migration 10 on a copy of the real database', () => {
     const tidal = await startFakeTidal();
     try {
       await (await startServer(FIXED, dir, { tidal })).stop();
-      assert.equal(version(dir), 10);
+      assert.equal(version(dir), 11);
       const after = fingerprints(dir);
       for (const t of KEPT_TABLES) assert.equal(after[t], before[t], `${t} changed`);
       withDb(dir, db => {

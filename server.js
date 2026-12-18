@@ -429,6 +429,13 @@ const MIGRATIONS = [
     }
     db.prepare('UPDATE users SET tidal_account_id = ? WHERE id = ?').run(TIDAL_ADMIN_ACCOUNT_ID, admin.id);
   },
+
+  // 11: coursework can be marked done. done_at is when it was ticked (null: not done); only coursework has one. A
+  //     new nullable column with no default, so the previous version's inserts still fit. It rides the sync with Tidal
+  //     like any other edit, and a done piece gets no day-before reminder or calendar alert.
+  () => {
+    db.exec(`ALTER TABLE exams ADD COLUMN done_at INTEGER;`);
+  },
 ];
 
 // Thrown by a migration that must not guess; migrate() prints it and exits, with nothing changed.
@@ -1049,6 +1056,7 @@ const mapExam = e => ({
   kind:        e.kind ?? 'exam',
   subjectDeckId: e.subject_deck_id ?? null,
   updatedAt:   e.updated_at ?? e.created_at,
+  doneAt:      e.done_at ?? null,
 });
 
 const mapCard = c => ({
@@ -1509,6 +1517,8 @@ function restoreAccount(userId, data) {
       examAt: num(e.examAt, `${what}’s date`, { min: 0 }),
       durationMin: kind === 'coursework' ? null : num(e.durationMin, `${what}’s duration`, { min: 0, max: 24 * 60, int: true, nullable: true }),
       subjectDeckId: topLevel.has(deckIds.get(e.subjectDeckId)) ? deckIds.get(e.subjectDeckId) : null,
+      // Only coursework is ever done; an older backup has no such field.
+      doneAt: kind === 'coursework' ? num(e.doneAt, `${what}’s done time`, { min: 1, nullable: true }) : null,
       createdAt,
       // From the backup, so the newest edit still wins against Tidal. An old backup has none: its createdAt stands in.
       // An exam that wasn't here a moment ago may have been deleted since, and Tidal remembers that:
@@ -1598,9 +1608,9 @@ function restoreAccount(userId, data) {
     db.prepare('DELETE FROM media WHERE user_id = ?').run(userId);
     db.prepare('UPDATE users SET new_per_day = ?, desired_retention = ?, fsrs_params = ?, fsrs_optimized_at = ? WHERE id = ?')
       .run(settings.newPerDay, settings.retention, settings.params, settings.optimizedAt, userId);
-    const addExam = db.prepare(`INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at, kind, subject_deck_id, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    for (const e of exams) addExam.run(e.id, userId, e.name, e.location, e.notes, e.examAt, e.durationMin, e.createdAt, e.kind, e.subjectDeckId, e.updatedAt);
+    const addExam = db.prepare(`INSERT INTO exams (id, user_id, name, location, notes, exam_at, duration_min, created_at, kind, subject_deck_id, updated_at, done_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const e of exams) addExam.run(e.id, userId, e.name, e.location, e.notes, e.examAt, e.durationMin, e.createdAt, e.kind, e.subjectDeckId, e.updatedAt, e.doneAt);
     const addDeck = db.prepare(`INSERT INTO decks (id, user_id, name, description, created_at, last_studied, exam_id, speech_front, speech_back)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     for (const d of decks) addDeck.run(d.id, userId, d.name, d.description, d.createdAt, d.lastStudied, d.examId, d.speechFront, d.speechBack);
@@ -2411,6 +2421,23 @@ app.post('/api/exams', requireAuth, (req, res) => {
     kind: v.kind, updated_at: now, subject_deck_id: v.subjectDeckId }));
 });
 
+// Ticks coursework off, or puts it back. Counts as an edit, so the sync carries it and the newest edit wins. Ticking one that
+// is already done keeps the first time.
+app.post('/api/exams/:id/done', requireAuth, (req, res) => {
+  const userId = req.session.userId;
+  const existing = db.prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+  if (!existing) return res.status(404).json({ error: 'Exam not found' });
+  if (existing.kind !== 'coursework') return res.status(400).json({ error: 'Only coursework can be marked done' });
+  const done = req.body?.done;
+  if (typeof done !== 'boolean') return res.status(400).json({ error: 'Done must be true or false' });
+  const now = Date.now();
+  const stamp = Math.max(now, (existing.updated_at ?? existing.created_at) + 1);
+  const doneAt = done ? existing.done_at ?? now : null;
+  db.prepare('UPDATE exams SET done_at = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(doneAt, stamp, existing.id, userId);
+  tidalSync.examsChanged(userId);
+  res.json(mapExam({ ...existing, done_at: doneAt, updated_at: stamp }));
+});
+
 app.put('/api/exams/:id', requireAuth, (req, res) => {
   const userId = req.session.userId;
   const existing = db.prepare('SELECT * FROM exams WHERE id = ? AND user_id = ?').get(req.params.id, userId);
@@ -2422,9 +2449,10 @@ app.put('/api/exams/:id', requireAuth, (req, res) => {
   db.transaction(() => {
     db.prepare(`
       UPDATE exams SET name = ?, location = ?, notes = ?, duration_min = ?, kind = ?, subject_deck_id = ?, updated_at = ?,
+        done_at = CASE WHEN ? = 'exam' THEN NULL ELSE done_at END,
         reminded_at = CASE WHEN exam_at = ? THEN reminded_at END, exam_at = ?
       WHERE id = ? AND user_id = ?
-    `).run(v.name, v.location, v.notes, v.durationMin, v.kind, v.subjectDeckId, stamp, v.examAt, v.examAt, existing.id, userId);
+    `).run(v.name, v.location, v.notes, v.durationMin, v.kind, v.subjectDeckId, stamp, v.kind, v.examAt, v.examAt, existing.id, userId);
     // Coursework can't be linked to decks, so turning an exam into coursework lets go of them.
     if (v.kind === 'coursework') db.prepare('UPDATE decks SET exam_id = NULL WHERE exam_id = ? AND user_id = ?').run(existing.id, userId);
   })();
@@ -2473,7 +2501,8 @@ app.get('/api/exams/:id/calendar.ics', requireAuth, (req, res) => {
     ...(e.location ? [`LOCATION:${escape(e.location)}`] : []),
     ...(description ? [`DESCRIPTION:${escape(description)}`] : []),
     ...(PUBLIC_URL ? [`URL:${PUBLIC_URL}/#/exams`] : []),
-    'BEGIN:VALARM', 'TRIGGER:-P1D', 'ACTION:DISPLAY', `DESCRIPTION:${escape(`${e.name} tomorrow`)}`, 'END:VALARM',
+    // Coursework that is done keeps its event, with no alert.
+    ...(e.done_at == null ? ['BEGIN:VALARM', 'TRIGGER:-P1D', 'ACTION:DISPLAY', `DESCRIPTION:${escape(`${e.name} tomorrow`)}`, 'END:VALARM'] : []),
     'END:VEVENT', 'END:VCALENDAR',
   ];
   const filename = (e.name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 60) || 'exam') + '.ics';
@@ -2713,7 +2742,7 @@ async function sendReminder(userId, content) {
 function dailyMessage(userId, now, tz) {
   const decks = deckSummaries(userId, now, tz);
   const due = decks.reduce((n, d) => n + d.dueCount, 0), fresh = decks.reduce((n, d) => n + d.newCount, 0);
-  const exams = db.prepare('SELECT * FROM exams WHERE user_id = ? AND exam_at > ? AND exam_at < ? ORDER BY exam_at').all(userId, now, now + 14 * DAY_MS);
+  const exams = db.prepare('SELECT * FROM exams WHERE user_id = ? AND done_at IS NULL AND exam_at > ? AND exam_at < ? ORDER BY exam_at').all(userId, now, now + 14 * DAY_MS);
   if (!due && !fresh && !exams.length) return null;
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const parts = [due ? count(due, 'review') : null, fresh ? count(fresh, 'new card') : null].filter(Boolean);
@@ -2752,7 +2781,7 @@ async function checkReminders(now = Date.now()) {
       if (daily) messages.push(daily);
       if (u.reminder_exams) {
         const tomorrow = localDate(now + DAY_MS, tz);
-        for (const e of db.prepare('SELECT * FROM exams WHERE user_id = ? AND reminded_at IS NULL AND exam_at > ?').all(u.id, now)) {
+        for (const e of db.prepare('SELECT * FROM exams WHERE user_id = ? AND reminded_at IS NULL AND done_at IS NULL AND exam_at > ?').all(u.id, now)) {
           if (localDate(e.exam_at, tz) !== tomorrow) continue;
           db.prepare('UPDATE exams SET reminded_at = ? WHERE id = ?').run(now, e.id);
           const at = new Date(e.exam_at).toLocaleTimeString('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit' });

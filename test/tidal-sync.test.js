@@ -73,6 +73,22 @@ describe('cleanExamActions', () => {
     assert.deepEqual(out.remove, ['gone', 'gone2']);
     assert.equal(out.dropped, 4 + 2);
   });
+
+  test('doneAt is taken only when the key is there; a bad one drops the action; an exam is never done', () => {
+    const out = cleanExamActions({
+      create: [
+        exam({ id: 'none', kind: 'coursework' }),
+        exam({ id: 'null', kind: 'coursework', doneAt: null }),
+        exam({ id: 'set', kind: 'coursework', doneAt: 12345 }),
+        exam({ id: 'ex', kind: 'exam', doneAt: 12345 }),
+        exam({ id: 'ex-none', kind: 'exam' }),
+        ...[0, -5, 'soon', Infinity, NaN, true, {}].map((doneAt, i) => exam({ id: `bad${i}`, kind: 'coursework', doneAt })),
+      ],
+    }, {});
+    const by = Object.fromEntries(out.create.map(e => [e.id, [e.hasDone, e.doneAt]]));
+    assert.deepEqual(by, { none: [false, null], null: [true, null], set: [true, 12345], ex: [true, null], 'ex-none': [true, null] });
+    assert.equal(out.dropped, 7);
+  });
 });
 
 // ── A small database with just the columns the sync reads and writes ──
@@ -83,7 +99,7 @@ function makeDb() {
     CREATE TABLE decks (id TEXT PRIMARY KEY, user_id INTEGER, name TEXT, description TEXT DEFAULT '', created_at INTEGER, color TEXT, updated_at INTEGER, parent_id TEXT);
     CREATE TABLE cards (id INTEGER PRIMARY KEY, deck_id TEXT);
     CREATE TABLE exams (id TEXT PRIMARY KEY, user_id INTEGER, kind TEXT, name TEXT, location TEXT, notes TEXT, exam_at INTEGER, duration_min INTEGER,
-      created_at INTEGER, updated_at INTEGER, subject_deck_id TEXT, reminded_at INTEGER);
+      created_at INTEGER, updated_at INTEGER, subject_deck_id TEXT, reminded_at INTEGER, done_at INTEGER);
     CREATE TABLE exam_tombstones (id TEXT PRIMARY KEY, user_id INTEGER, deleted_at INTEGER);
   `);
   return db;

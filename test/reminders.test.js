@@ -264,4 +264,20 @@ describe('calendar files', () => {
       assert.equal((await other('GET', `/api/exams/${exam.id}/calendar.ics`)).status, 404);
     } finally { await srv.stop(); }
   });
+
+  test('done coursework has its event but no alert, and gets it back when unticked', async () => {
+    const srv = await startServer();
+    try {
+      const c = await signedIn(srv.base, visitor());
+      const cw = (await c('POST', '/api/exams', { name: 'Essay', kind: 'coursework', examAt: Date.now() + 5 * 86_400_000 })).json;
+      const ics = async () => (await c('GET', `/api/exams/${cw.id}/calendar.ics`)).text;
+      assert.match(await ics(), /BEGIN:VALARM/);
+      await c('POST', `/api/exams/${cw.id}/done`, { done: true });
+      const done = await ics();
+      assert.match(done, /BEGIN:VEVENT[\s\S]*SUMMARY:Essay[\s\S]*END:VEVENT/);
+      assert.doesNotMatch(done, /VALARM/);
+      await c('POST', `/api/exams/${cw.id}/done`, { done: false });
+      assert.match(await ics(), /BEGIN:VALARM/);
+    } finally { await srv.stop(); }
+  });
 });

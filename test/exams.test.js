@@ -140,6 +140,70 @@ describe('exams and coursework on the server', () => {
     assert.match(prep.json.error, /no exam prep/);
   });
 
+  test('coursework can be marked done and undone, exams cannot', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const cw = (await exam(c, { name: 'Essay', kind: 'coursework' })).json;
+    assert.equal(cw.doneAt, null);
+    const done = await c('POST', `/api/exams/${cw.id}/done`, { done: true });
+    assert.equal(done.status, 200, done.text);
+    assert.equal(done.json.id, cw.id);
+    assert.equal(typeof done.json.doneAt, 'number');
+    assert.ok(done.json.updatedAt > cw.updatedAt);
+    assert.equal((await c('GET', '/api/exams')).json.find(e => e.id === cw.id).doneAt, done.json.doneAt);
+
+    // Done again keeps the first time, but still counts as an edit so the sync carries it.
+    const ahead = Date.now() + 3_600_000;
+    exec(srv, 'UPDATE exams SET updated_at = ? WHERE id = ?', ahead, cw.id);
+    const again = await c('POST', `/api/exams/${cw.id}/done`, { done: true });
+    assert.equal(again.json.doneAt, done.json.doneAt);
+    assert.equal(again.json.updatedAt, ahead + 1);
+
+    const undone = await c('POST', `/api/exams/${cw.id}/done`, { done: false });
+    assert.equal(undone.status, 200);
+    assert.equal(undone.json.doneAt, null);
+    assert.ok(undone.json.updatedAt > again.json.updatedAt);
+
+    const real = (await exam(c, { name: 'Final' })).json;
+    const refused = await c('POST', `/api/exams/${real.id}/done`, { done: true });
+    assert.deepEqual([refused.status, refused.json.error], [400, 'Only coursework can be marked done']);
+    for (const bad of [{}, { done: 'yes' }, { done: 1 }, { done: null }]) {
+      const r = await c('POST', `/api/exams/${cw.id}/done`, bad);
+      assert.deepEqual([r.status, r.json.error], [400, 'Done must be true or false'], JSON.stringify(bad));
+    }
+    assert.equal(examRow(srv, real.id).done_at, null);
+  });
+
+  test('editing keeps done, and turning coursework into an exam clears it', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const cw = (await exam(c, { name: 'Essay', kind: 'coursework' })).json;
+    const { doneAt } = (await c('POST', `/api/exams/${cw.id}/done`, { done: true })).json;
+    assert.equal((await c('PUT', `/api/exams/${cw.id}`, { name: 'Essay 2', examAt: cw.examAt + DAY })).status, 200);
+    assert.equal(examRow(srv, cw.id).done_at, doneAt);
+    assert.equal((await c('PUT', `/api/exams/${cw.id}`, { name: 'Essay 2', examAt: cw.examAt, kind: 'coursework' })).status, 200);
+    assert.equal(examRow(srv, cw.id).done_at, doneAt);
+    assert.equal((await c('PUT', `/api/exams/${cw.id}`, { name: 'Essay 2', examAt: cw.examAt, kind: 'exam' })).status, 200);
+    assert.equal(examRow(srv, cw.id).done_at, null);
+    // And back to coursework it stays open: nothing is remembered.
+    await c('PUT', `/api/exams/${cw.id}`, { name: 'Essay 2', examAt: cw.examAt, kind: 'coursework' });
+    assert.equal((await c('GET', '/api/exams')).json.find(e => e.id === cw.id).doneAt, null);
+  });
+
+  test('another account’s or a missing exam can’t be marked done', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const cw = (await exam(c, { name: 'Essay', kind: 'coursework' })).json;
+    const other = await signedIn(srv.base, visitor());
+    for (const id of [cw.id, 'missing']) {
+      const r = await other('POST', `/api/exams/${id}/done`, { done: true });
+      assert.deepEqual([r.status, r.json.error], [404, 'Exam not found'], id);
+    }
+    assert.equal(examRow(srv, cw.id).done_at, null);
+  });
+
+  test('migration 11 adds done_at, and old inserts still fit', async () => {
+    assert.ok(query(srv, 'PRAGMA table_info(exams)').some(c => c.name === 'done_at'));
+    assert.equal(query(srv, 'PRAGMA user_version')[0].user_version, 11);
+  });
+
   test('migration 9 leaves a table that old inserts still fit', async () => {
     const cols = query(srv, 'PRAGMA table_info(exams)').map(c => c.name);
     for (const name of ['kind', 'updated_at', 'subject_deck_id']) assert.ok(cols.includes(name), name);
@@ -163,6 +227,28 @@ describe('reminders for coursework', () => {
       assert.ok(due, titles.join(' | '));
       assert.match(due.body, /^Essay is due tomorrow at \d\d:\d\d\.$/);
       assert.ok(titles.includes('Exam tomorrow: Final'));
+    } finally { await srv.stop(); await hook.close(); }
+  });
+
+  test('done coursework gets no reminder and is left out of the daily message; open coursework still does', async () => {
+    const hook = await startHookServer();
+    const srv = await startServer({ ALLOW_PRIVATE_WEBHOOKS: 'true', REMINDER_CHECK_MS: '100', PUBLIC_URL: 'https://cards.example/' });
+    try {
+      const c = await signedIn(srv.base, visitor(), srv.tidal.admin);
+      await exam(c, { name: 'Essay', kind: 'coursework', examAt: Date.now() + DAY });
+      const report = (await exam(c, { name: 'Report', kind: 'coursework', examAt: Date.now() + DAY })).json;
+      assert.equal((await c('POST', `/api/exams/${report.id}/done`, { done: true })).status, 200);
+      await exam(c, { name: 'Final', examAt: Date.now() + DAY, location: 'Hall B' });
+      await c('PUT', '/api/settings/reminders', { url: `${hook.url}/hook`, service: 'ntfy', time: '00:00', examReminders: true });
+      exec(srv, "UPDATE users SET reminder_last_day = '2000-01-01'");
+      await waitFor(() => hook.received.length >= 3);
+      await new Promise(r => setTimeout(r, 500));
+      const titles = hook.received.map(r => r.headers.title);
+      assert.ok(titles.includes('Due tomorrow: Essay'), titles.join(' | '));
+      assert.ok(titles.includes('Exam tomorrow: Final'));
+      assert.equal(hook.received.length, 3, titles.join(' | '));
+      assert.ok(hook.received.every(r => !/Report/.test(r.headers.title + r.body)));
+      assert.equal(examRow(srv, report.id).reminded_at, null);
     } finally { await srv.stop(); await hook.close(); }
   });
 });
@@ -232,7 +318,7 @@ describe('syncing exams with a scripted Tidal', () => {
       await waitFor(() => sentItem(made.id));
       assert.deepEqual(sentItem(made.id), {
         id: made.id, kind: 'exam', name: 'Final', subjectItemId: top.id, at: made.examAt, location: 'Hall B',
-        notes: 'n', durationMin: 90, createdAt: made.createdAt, updatedAt: made.updatedAt,
+        notes: 'n', durationMin: 90, createdAt: made.createdAt, updatedAt: made.updatedAt, doneAt: null,
       });
       // The subject round always goes first, so the deck is known to Tidal before the exam.
       const order = fake.calls.map(x => x.route);
@@ -505,6 +591,73 @@ describe('syncing exams with a scripted Tidal', () => {
       const theirs = (await b('GET', '/api/exams')).json;
       assert.deepEqual(theirs.map(e => [e.id, e.name]), [[examB.id, 'Theirs']]);
       assert.doesNotMatch(srv.output(), /Party|Valid|Theirs|Rewritten|Taken over/);
+    } finally { await srv.stop(); }
+  });
+
+  test('a tick is sent to Tidal, and comes back in step', async () => {
+    const c = await fresh();
+    try {
+      const cw = (await exam(c, { name: 'Essay', kind: 'coursework' })).json;
+      await waitFor(() => sentItem(cw.id));
+      assert.equal(sentItem(cw.id).doneAt, null);
+      const { doneAt, updatedAt } = (await c('POST', `/api/exams/${cw.id}/done`, { done: true })).json;
+      await waitFor(() => sentItem(cw.id)?.doneAt === doneAt, 4000, 'the tick was never sent');
+      assert.equal(sentItem(cw.id).updatedAt, updatedAt);
+    } finally { await srv.stop(); }
+  });
+
+  test('Tidal’s doneAt is taken when it is there, kept when the key is missing, and cleared by null', async () => {
+    const c = await fresh();
+    try {
+      const cw = (await exam(c, { name: 'Essay', kind: 'coursework' })).json;
+      await waitFor(() => sentItem(cw.id));
+      const { doneAt } = (await c('POST', `/api/exams/${cw.id}/done`, { done: true })).json;
+      await waitFor(() => sentItem(cw.id)?.doneAt === doneAt);
+      const next = () => examRow(srv, cw.id).updated_at + 5000;
+      const send = async (over, until) => {
+        once(() => ({ update: [item({ id: cw.id, kind: 'coursework', name: 'Essay', at: cw.examAt, createdAt: cw.createdAt, updatedAt: next(), ...over })] }));
+        await waitFor(until, 4000, `not applied: ${JSON.stringify(over)}`);
+      };
+      // No doneAt key (an older GetFlashed or Tidal): the tick stays.
+      await send({ name: 'Renamed' }, () => examRow(srv, cw.id).name === 'Renamed');
+      assert.equal(examRow(srv, cw.id).done_at, doneAt);
+      await send({ name: 'Cleared', doneAt: null }, () => examRow(srv, cw.id).name === 'Cleared');
+      assert.equal(examRow(srv, cw.id).done_at, null);
+      await send({ name: 'Ticked', doneAt: 5555 }, () => examRow(srv, cw.id).name === 'Ticked');
+      assert.equal(examRow(srv, cw.id).done_at, 5555);
+      assert.equal((await c('GET', '/api/exams')).json.find(e => e.id === cw.id).doneAt, 5555);
+      // An exam never ends up done, whatever Tidal says.
+      await send({ kind: 'exam', name: 'Now an exam', doneAt: 7000 }, () => examRow(srv, cw.id).name === 'Now an exam');
+      assert.deepEqual([examRow(srv, cw.id).kind, examRow(srv, cw.id).done_at], ['exam', null]);
+      // A bad one drops the whole action.
+      const before = examRow(srv, cw.id);
+      for (const bad of [-1, 0, 'soon', '5', true, {}]) {
+        once(() => ({ update: [item({ id: cw.id, kind: 'coursework', name: 'Bad', at: cw.examAt, updatedAt: next(), doneAt: bad })] }));
+        await new Promise(r => setTimeout(r, 450));
+      }
+      assert.deepEqual(examRow(srv, cw.id), before);
+      assert.match(srv.output(), /dropped 1 action/);
+    } finally { await srv.stop(); }
+  });
+
+  test('a coursework created by Tidal carries its doneAt; an exam never does', async () => {
+    const c = await fresh();
+    try {
+      once(() => ({
+        create: [
+          item({ id: 'tidal-done', kind: 'coursework', name: 'Done essay', doneAt: 4242, updatedAt: 3000 }),
+          item({ id: 'tidal-open', kind: 'coursework', name: 'Open essay', updatedAt: 3000 }),
+          item({ id: 'tidal-nullish', kind: 'coursework', name: 'Null essay', doneAt: null, updatedAt: 3000 }),
+          item({ id: 'tidal-exam', kind: 'exam', name: 'Odd exam', doneAt: 4242, updatedAt: 3000 }),
+        ],
+      }));
+      await waitFor(async () => (await c('GET', '/api/exams')).json.length === 4);
+      const byId = Object.fromEntries((await c('GET', '/api/exams')).json.map(e => [e.id, e.doneAt]));
+      assert.deepEqual(byId, { 'tidal-done': 4242, 'tidal-open': null, 'tidal-nullish': null, 'tidal-exam': null });
+      // A repeated create without the key (an upsert) keeps the tick.
+      once(() => ({ create: [item({ id: 'tidal-done', kind: 'coursework', name: 'Done essay v2', updatedAt: 3500 })] }));
+      await waitFor(() => examRow(srv, 'tidal-done').name === 'Done essay v2');
+      assert.equal(examRow(srv, 'tidal-done').done_at, 4242);
     } finally { await srv.stop(); }
   });
 
