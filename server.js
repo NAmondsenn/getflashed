@@ -14,6 +14,7 @@ const { readPackage, AnkiError } = require('./lib/anki.js');
 const webhooks = require('./lib/webhooks.js');
 const { createTidalSync, isColor } = require('./lib/tidal-sync.js');
 const { createTidalClient, isAccount } = require('./lib/tidal-client.js');
+const { tidalGuard } = require('./lib/tidal-inbound.js');
 const { FLOW_COOKIE, FLOW_MAX_AGE_S, B64_32, newFlow, readFlow, readCookie } = require('./lib/auth-flow.js');
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -605,6 +606,14 @@ const sessionMiddleware = session({
 // The limiters are defined further down, hence the wrappers.
 app.get('/auth/start', (req, res, next) => authStartLimiter(req, res, next), authStart);
 app.get('/auth/callback', (req, res, next) => authCallbackLimiter(req, res, next), sessionMiddleware, authCallback);
+
+// Calls Tidal makes to this app (Tidal passes cards from other study apps on). They are not page requests: no
+// session, cookies or same-origin check apply, so they sit before the session middleware and the /api rules, and the
+// guard (local network only, the app's own Tidal key) is the whole of their authority.
+// Declared here, handled below once the card helpers exist.
+const tidalInbound = express.Router();
+tidalInbound.use(tidalGuard(() => TIDAL_APP_KEY), express.json({ limit: '1mb' }));
+app.use('/internal/tidal', tidalInbound);
 
 // Cloudflare keeps scripts and styles in browsers for four hours whatever the server says, so after a deploy a
 // page could still run the old scripts against the new server. The page itself isn't kept, so it links every
@@ -1793,6 +1802,32 @@ app.post('/api/decks/:id/notes', requireAuth, (req, res) => {
   const note = requireValidNote(noteInput(req.body));
   const cards = cardsById(db.transaction(() => createNote(req.params.id, note))());
   res.json({ noteId: cards[0].note_id, cards: cards.map(mapCard) });
+});
+
+// Adds basic cards to one of the account's decks, as the page does. Tidal checked the key; the account is whose
+// cards these are, so the deck must be theirs.
+const INBOUND_CARDS = 50, INBOUND_FRONT = 1000, INBOUND_BACK = 4000;
+tidalInbound.post('/cards', (req, res) => {
+  const accountId = req.get('x-tidal-account');
+  const user = accountId && db.prepare('SELECT id FROM users WHERE tidal_account_id = ?').get(accountId);
+  if (!user) return res.status(404).json({ error: 'Account not found.' });
+  const { deckId, cards } = req.body ?? {};
+  if (typeof deckId !== 'string' || !ownedDeck(deckId, user.id)) return res.status(404).json({ error: 'Deck not found.' });
+  if (!Array.isArray(cards) || cards.length < 1 || cards.length > INBOUND_CARDS) {
+    return res.status(400).json({ error: `Send 1 to ${INBOUND_CARDS} cards.` });
+  }
+  const notes = cards.map((c, i) => {
+    const ok = c && typeof c === 'object' && typeof c.front === 'string' && typeof c.back === 'string'
+      && c.front.trim() && c.back.trim() && c.front.trim().length <= INBOUND_FRONT && c.back.trim().length <= INBOUND_BACK;
+    if (!ok) fail(400, `Card ${i + 1} needs a front up to ${INBOUND_FRONT} characters and a back up to ${INBOUND_BACK}.`);
+    return requireValidNote(noteInput({ template: 'basic', front: c.front, back: c.back }, `Card ${i + 1}`));
+  });
+  const now = Date.now();
+  db.transaction(() => {
+    const stmt = insertCard();
+    for (const n of notes) createNote(deckId, n, now, stmt);
+  })();
+  res.status(201).json({ added: notes.length });
 });
 
 app.put('/api/notes/:noteId', requireAuth, (req, res) => {
