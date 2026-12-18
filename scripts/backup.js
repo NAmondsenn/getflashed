@@ -27,7 +27,8 @@ db.prepare('VACUUM INTO ?').run(file);
 db.close();
 
 // A database the server hasn't upgraded yet still holds the old version's secrets;
-// keep them out of backups (the server removes them from data.db on its next start).
+// keep them out of backups (the server removes them from data.db on its next start). That includes any AI key an older
+// version saved: keys live in Tidal now, and the column is left empty.
 const copy = new Database(file);
 const has = name => copy.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
 if (has('config')) copy.prepare("DELETE FROM config WHERE key IN ('session_secret', 'enc_key')").run();

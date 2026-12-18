@@ -201,7 +201,7 @@ describe('exams and coursework on the server', () => {
 
   test('migration 11 adds done_at, and old inserts still fit', async () => {
     assert.ok(query(srv, 'PRAGMA table_info(exams)').some(c => c.name === 'done_at'));
-    assert.equal(query(srv, 'PRAGMA user_version')[0].user_version, 11);
+    assert.equal(query(srv, 'PRAGMA user_version')[0].user_version, 12);
   });
 
   test('migration 9 leaves a table that old inserts still fit', async () => {

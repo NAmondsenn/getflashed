@@ -19,7 +19,7 @@ if (!additions.length) {
 
 const header = existing ? '' : [
   '# GetFlashed secrets. Keep this file private and out of git and shared backups.',
-  '# Losing DATA_KEY means saved API keys must be re-entered; changing SESSION_SECRET signs everyone out.',
+  '# Losing DATA_KEY means saved reminder addresses and Tidal grants must be re-entered; changing SESSION_SECRET signs everyone out.',
   '# Optional settings are documented in .env.example.',
   '',
 ].join('\n');

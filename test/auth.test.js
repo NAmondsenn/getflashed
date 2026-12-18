@@ -426,7 +426,7 @@ describe('a waiting account', () => {
     for (const [method, url, body] of [
       ['GET', '/api/decks'], ['POST', '/api/decks', { name: 'Nope' }], ['GET', '/api/study'], ['GET', '/api/stats'], ['GET', '/api/exams'],
       ['POST', '/api/exams', { name: 'Nope', examAt: Date.now() + 1e9 }], ['GET', '/api/settings'], ['PUT', '/api/settings', { newPerDay: 3 }],
-      ['PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good', provider: 'anthropic' }], ['GET', '/api/account/export'],
+      ['GET', '/api/account/export'],
       ['POST', '/api/account/restore', { confirm: 'RESTORE', backup: { format: 'getflashed-backup', version: 1 } }],
       ['DELETE', '/api/account', { confirm: 'DELETE' }], ['POST', '/api/account/sign-out-others'], ['GET', '/api/search?q=a'],
       ['GET', '/api/tidal'], ['POST', '/api/decks/import', {}], ['POST', '/api/cards/x/explain', {}],
@@ -585,7 +585,7 @@ describe('the Tidal client', () => {
     const slow = createTidalClient({ url: srv.tidal.url, key: srv.tidal.key, timeoutMs: 300 });
     try {
       const started = Date.now();
-      await assert.rejects(slow.token('c', 'v'), /did not answer in time/);
+      await assert.rejects(slow.token('c', 'v'), { code: 'tidal_timeout' });
       assert.ok(Date.now() - started < 3000);
       assert.match((await slow.account('g'.repeat(43))).error, /did not answer in time/);
     } finally { srv.tidal.answer = null; }
@@ -628,7 +628,6 @@ describe('Delete my GetFlashed data', () => {
     const up = await fetch(c.base + '/api/media', { method: 'POST', body: PNG, headers: { 'content-type': 'image/png', cookie: c.cookie(), 'cf-connecting-ip': '198.51.100.99' } });
     assert.equal(up.status, 200);
     assert.equal((await c('PUT', '/api/settings', { newPerDay: 3, desiredRetention: 0.85 })).status, 200);
-    assert.equal((await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' })).status, 200);
     assert.equal((await c('PUT', '/api/settings/reminders', { url: 'https://ntfy.sh/a-topic', service: 'ntfy', time: '07:30' })).status, 200);
   }
 
@@ -660,8 +659,6 @@ describe('Delete my GetFlashed data', () => {
     assert.equal(count(srv, 'cards', 'deck_id IN (SELECT id FROM decks WHERE user_id = ?)', row.id), 0);
     assert.equal(count(srv, 'exam_tombstones', 'user_id = ?', row.id), 0);
     const settings = (await c('GET', '/api/settings')).json;
-    assert.equal(settings.hasKey, false);
-    assert.equal(settings.provider, 'anthropic');
     assert.equal(settings.newPerDay, 20);
     assert.equal(settings.desiredRetention, 0.9);
     assert.equal(settings.fsrsParams, null);
@@ -675,7 +672,6 @@ describe('Delete my GetFlashed data', () => {
     assert.ok(userRow(srv, mine.id).tidal_grant_enc);
     // Another account is untouched.
     for (const t of tables) assert.equal(count(srv, t, 'user_id = ?', rowOther.id), othersBefore[t], `another account’s ${t}`);
-    assert.equal((await other('GET', '/api/settings')).json.hasKey, true);
     // Tidal is told no deletion: the data goes, the subjects stay where they are (the ordinary rounds still run).
     const told = srv.tidal.calls.slice(callsBefore).filter(x => x.accountId === mine.id && x.body && (x.route === 'subjects' || x.route === 'exams'));
     assert.equal(told.filter(x => x.body.deleted.length > 0).length, 0);

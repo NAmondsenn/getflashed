@@ -15,7 +15,7 @@ npm start          # http://127.0.0.1:3000
 
 There are no passwords in GetFlashed: everyone signs in through Tidal (see *Signing in*).
 
-`npm test` runs the test suite: unit tests for the scheduler, optimiser, CSV reader and webhooks, plus integration tests that each start a real server on a throwaway database (the AI providers and reminder services are faked, so no keys or network are needed).
+`npm test` runs the test suite: unit tests for the scheduler, optimiser, CSV reader and webhooks, plus integration tests that each start a real server on a throwaway database (Tidal, which makes the AI calls, and the reminder services are faked, so no keys or network are needed).
 
 Two groups of tests skip themselves when what they need isn't there. The 7 tests of syncing with the real Tidal need Tidal's source at `../tidal`, or wherever `TIDAL_SRC` points. One more test, which upgrades a copy of the real database, needs Tidal too and `../bench/data/getflashed/data.db`, the copy that `copy-live.sh` in the study-bench repo makes (real data, never committed). Everything else runs without them.
 
@@ -24,7 +24,7 @@ Two groups of tests skip themselves when what they need isn't there. The 7 tests
 If you have a database written by the old version (before May 2026), put it at `data/data.db` before the first start. `data/` is git-ignored, so none comes with the code. On first start the server:
 
 - **removes the session secret and encryption key** that the old version stored inside the database, plus the old sessions;
-- **deletes the saved AI API key**, because it was readable by anyone with a copy of the database. Revoke it in the Anthropic console, create a new one, and add it in Settings;
+- **deletes the saved AI API key**, because it was readable by anyone with a copy of the database. Revoke it in the Anthropic console, create a new one, and add it in Tidal;
 - saves a copy of the database to `data/backups/pre-migration-…db`, then upgrades it to the current schema. Decks, cards, exams and review history are kept; every card becomes a basic note, and reviewed cards get an FSRS memory state from their history.
 
 Old passwords no longer work, because nobody signs in with one any more. The upgrade ties the one existing account to the admin's Tidal account (`TIDAL_ADMIN_ACCOUNT_ID`), so the admin signs in through Tidal and finds everything as it was (see *Linking to Tidal*).
@@ -72,7 +72,7 @@ A deck can sit inside another (*Sub-deck* on a deck page, or *Inside* when editi
 - **Quiz** (on a deck page): multiple choice, picking each answer from four (the others come from the deck's other cards). It's practice, so it doesn't change the schedule.
 - **Type answers** (the *Type* button while studying, or **T**): type each answer before revealing it, and see letter by letter how it compares (case and accents don't count). The grade it earned is highlighted.
 - **Read aloud** (or **R** for the current side): reads each side as it appears, using the browser's voices. Set the language of a deck's fronts and backs in its Edit dialog; sub-decks use their parent's.
-- **Explain this answer** (or **X**, after revealing a card): asks your AI provider for a short explanation of why the answer is right.
+- **Explain this answer** (or **X**, after revealing a card): asks the AI for a short explanation of why the answer is right.
 - Answers are saved in the background. If the connection drops, they wait in the browser and are sent once it's back.
 - While studying, **Z** undoes the last answer and **E** edits the current card. Press **?** anywhere for all keyboard shortcuts.
 - Deleting decks, cards or exams can be undone for a few seconds from the message that appears.
@@ -83,7 +83,7 @@ The **Stats** page (header, or **g s**) shows a year of daily activity, your cur
 
 ## Generating cards with AI
 
-*Generate with AI* on a deck page turns notes, a topic, or a PDF, Word or text file into cards you review before adding. For a PDF you can pick a page range (one chapter, say). Generated cards that look like ones already in the deck (or each other) are marked and left unticked. Add an Anthropic or OpenAI key in Settings first.
+*Generate with AI* on a deck page turns notes, a topic, or a PDF, Word or text file into cards you review before adding. For a PDF you can pick a page range (one chapter, say). Generated cards that look like ones already in the deck (or each other) are marked and left unticked. It uses the Anthropic key saved in your Tidal account (Tidal's Settings page); without one it says "Add your AI key in Tidal.". GetFlashed keeps no AI key, address or model setting of its own.
 
 ## Importing and backing up
 
@@ -123,8 +123,6 @@ Set these in `.env` (see `.env.example`) or as environment variables.
 | `MIN_FREE_DISK_MB` | `1024` | New pictures are refused for every account but the admin while the data disk has less than this free (pictures are kept in `data.db`). |
 | `PUBLIC_URL` | *(unset)* | The address you reach the app at, e.g. `https://cards.example.com`. Reminders and calendar files link to it. |
 | `ALLOW_PRIVATE_WEBHOOKS` | *(unset)* | `true` lets the admin's reminders go to addresses on private networks, such as an ntfy server on your homelab. No other account can, whatever this is set to ("Reminders can’t go to addresses on a private network."): the server makes those requests itself. |
-| `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-haiku-4-5` / `gpt-4o-mini` | Models used by "Generate with AI" and "Explain this answer". |
-| `ANTHROPIC_API_URL` / `OPENAI_API_URL` | the providers' official URLs | Only needed for a proxy (the tests point these at a fake). |
 | `TIDAL_URL` | *(required)* | Where Tidal answers this server, e.g. `http://127.0.0.1:8790`: used for the server's own calls (checking an account, syncing). An http(s) address. |
 | `TIDAL_PUBLIC_URL` | *(required)* | Tidal's public address, where the browser is sent to sign in, e.g. `https://tidal.example.com`. An http(s) address. |
 | `TIDAL_APP_KEY` | *(required)* | GetFlashed's key in Tidal (Tidal's `TIDAL_FLASHCARDS_KEY`), 32 characters or more. |
@@ -167,9 +165,9 @@ You need Node 22.13 or newer (24 recommended), the code in a folder the service 
 ## Backups
 
 - **Automatic:** while the server runs, it writes one complete copy of the database per day to `data/backups/daily-YYYY-MM-DD.db` and keeps the last 14.
-- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up. It leaves out saved AI keys and sign-in sessions.
+- **On demand:** `npm run backup` writes `data/backups/manual-….db`. It's safe to run while the server is up. It leaves out sign-in sessions (and any AI key an older version saved).
 - **Your account as one file:** Settings → *Download a full backup* (see *Importing and backing up*). It's independent of the server, so it can be restored into a fresh install.
-- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then, and keep it private. Backups hold your cards and the old password hashes (which no longer match anything), and the reminder address encrypted with `DATA_KEY`, which isn't in them. The daily copies are complete, so they also hold saved AI keys, encrypted the same way, and sign-in sessions.
+- **Off the machine:** copy the `backups` folder somewhere else (cloud storage, another disk) now and then, and keep it private. Backups hold your cards and the old password hashes (which no longer match anything), and the reminder address encrypted with `DATA_KEY`, which isn't in them. The daily copies are complete, so they also hold sign-in sessions.
 - **Restoring the database:** stop the server, replace `data/data.db` with a backup file (and delete `data.db-wal` and `data.db-shm` if present), then start it again.
 
 Don't copy `data/data.db` by itself while the server is running. Recent changes live in `data.db-wal` until they're merged, so a lone `data.db` can be missing them. The backup files above are always complete.

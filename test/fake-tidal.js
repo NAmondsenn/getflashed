@@ -31,6 +31,7 @@ function routeOf(method, route) {
   if (route === '/timer' && (method === 'GET' || method === 'POST')) return 'timer';
   if (/^\/reconcile\/(notes|flashcards)$/.test(route) && method === 'POST') return 'subjects';
   if (route === '/exams/flashcards' && method === 'POST') return 'exams';
+  if (route === '/ai' && method === 'POST') return 'ai';
   return null;
 }
 
@@ -54,6 +55,10 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
     google: false,
     optionCalls: [],
     failFor: new Set(),
+    // POST /internal/ai: what each call carried ({ accountId, body, headers }), and an optional `aiHandler(body, { accountId })`
+    // that may answer instead: return { status, body } (or { text } for a 200), or nothing for the default answer.
+    aiSeen: [],
+    aiHandler: null,
     answer: null,
     // The clock, so a test can run a code out without waiting a minute.
     now: () => Date.now(),
@@ -198,7 +203,7 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
 
     // From here the request is one the fake was sent and answered for: it is recorded, and the switches act.
     const name = routeOf(req.method, route);
-    const record = { route: name, accountId: null, grant: grant ?? null, body: null, status: undefined };
+    const record = { route: name, accountId: null, grant: grant ?? null, body: null, status: undefined, headers: req.headers };
     if (name) {
       fake.calls.push(record);
       record.accountId = old ? fake.admin.id : (grants.get(grant)?.accountId ?? null);
@@ -242,6 +247,8 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
       return reply(200, { accounts: accounts.map((d) => ({ id: d.id, deletedAt: d.deletedAt })) });
     }
 
+    if (name === 'ai') return ai(reply, grant, raw, record);
+
     // The app a per-account route is for is checked before the grant, so one app's key never looks at another's grants.
     let wanted;
     let body;
@@ -269,6 +276,24 @@ async function startFakeTidal({ key = APP_KEY, syncKey = SYNC_KEY, forward = nul
     if (!checked.account) return reply(checked.status, checked.body);
     if (bodyError) return reply(bodyError.status, { error: bodyError.message });
     return study(req, res, reply, route, url, raw, record, checked.account.id, body);
+  }
+
+  // Tidal's POST /internal/ai: the grant is checked first, then the body; an explain prompt gets an answer that quotes its
+  // question, anything else two fixed cards (as JSON text).
+  async function ai(reply, grant, raw, record) {
+    const checked = checkGrant(grant);
+    if (!checked.account) return reply(checked.status, checked.body);
+    let body;
+    try { body = parseBody(raw) ?? {}; } catch (err) { return reply(400, { error: 'bad_request', message: err.message }); }
+    fake.aiSeen.push({ accountId: checked.account.id, body, headers: record.headers });
+    const custom = await fake.aiHandler?.(body, { accountId: checked.account.id });
+    if (custom) return reply(custom.status ?? 200, custom.body ?? { text: custom.text });
+    const prompt = body.content?.[0]?.text ?? '';
+    if (prompt.includes('Explain the answer')) {
+      const question = prompt.match(/Question:\n"""\n([\s\S]*?)\n"""/)?.[1] ?? '';
+      return reply(200, { text: `**Because** of how "${question}" works.` });
+    }
+    return reply(200, { text: JSON.stringify({ cards: [{ front: 'Mitochondria', back: 'Makes ATP.' }, { front: 'Ribosome', back: 'Makes proteins.' }] }) });
   }
 
   // The timer, reconcile and exams routes, on the study data of `accountId`.

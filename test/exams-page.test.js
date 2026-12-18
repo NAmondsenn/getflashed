@@ -23,7 +23,7 @@ async function boot({ exams, hash = '#/exams', done = null }) {
       if (url === '/api/decks') return json(200, [subject]);
       if (url === '/api/stats') return json(200, stats);
       if (url === '/api/exams') return json(200, rows);
-      if (url === '/api/settings') return json(200, { hasKey: false, provider: 'anthropic', newPerDay: 20 });
+      if (url === '/api/settings') return json(200, { newPerDay: 20 });
       const m = /^\/api\/exams\/([^/]+)\/done$/.exec(url);
       if (m && opts.method === 'POST') {
         const body = JSON.parse(opts.body);

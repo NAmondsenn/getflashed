@@ -1,5 +1,5 @@
 // Studying, stats and data-integrity behaviour, against a real server.
-const { test, describe, before, after } = require('node:test');
+const { test, describe, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,7 +7,8 @@ const crypto = require('node:crypto');
 const Database = require('better-sqlite3');
 const bcrypt = require('bcryptjs');
 const S = require('../public/scheduler.js');
-const { startServer, signedIn, startMockProvider, tempDir } = require('./helpers');
+const { startServer, signedIn, tempDir } = require('./helpers');
+const { startFakeTidal } = require('./fake-tidal');
 
 const TZ = 'Europe/London';
 let ipCounter = 0;
@@ -571,82 +572,197 @@ describe('account', () => {
   });
 });
 
-describe('AI provider', () => {
-  let srv, mock;
-  before(async () => {
-    mock = await startMockProvider();
-    srv = await startServer({ ANTHROPIC_API_URL: mock.url, OPENAI_API_URL: mock.url });
-  });
-  after(async () => { await srv.stop(); await mock.close(); });
+describe('AI through Tidal', () => {
+  let srv;
+  before(async () => { srv = await startServer(); });
+  after(async () => { await srv.stop(); });
+  afterEach(() => { srv.tidal.aiHandler = null; });
 
-  test('keys are checked with the provider before saving', async () => {
-    const c = await signedIn(srv.base, visitor());
-    const bad = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-bad-key', provider: 'anthropic' });
-    assert.equal(bad.status, 400);
-    assert.match(bad.json.error, /didn't accept/);
-    assert.equal((await c('GET', '/api/settings')).json.hasKey, false);
-    const good = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
-    assert.equal(good.status, 200);
-    assert.equal(good.json.warning, undefined);
-  });
-
-  test('generation works end to end', async () => {
-    const c = await signedIn(srv.base, visitor());
-    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
-    const deck = (await c('POST', '/api/decks', { name: 'Cells' })).json;
-    const r = await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'notes', input: 'Mitochondria make ATP.', count: 2 });
-    assert.equal(r.status, 200, r.text);
-    assert.equal(r.json.cards.length, 2);
-  });
-
-  test('"Explain this answer" asks the model about the card as it is studied', async () => {
-    const c = await signedIn(srv.base, visitor());
+  async function clozeCard(c) {
     const deck = (await c('POST', '/api/decks', { name: 'Geography' })).json;
     const note = (await c('POST', `/api/decks/${deck.id}/notes`, { template: 'cloze', front: 'The {{c1::Nile}} is in Africa' })).json;
-    assert.equal((await c('POST', `/api/cards/${note.cards[0].id}/explain`)).status, 400);   // no key yet
-    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
-    const r = await c('POST', `/api/cards/${note.cards[0].id}/explain`);
+    return { deck, card: note.cards[0] };
+  }
+  const explainOf = (c, card) => c('POST', `/api/cards/${card.id}/explain`);
+
+  test('explain asks Tidal with tier fast and maxTokens 2000, and returns its text', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const { card } = await clozeCard(c);
+    const before = srv.tidal.aiSeen.length;
+    const r = await explainOf(c, card);
     assert.equal(r.status, 200, r.text);
     assert.equal(r.json.explanation, '**Because** of how "The […] is in Africa" works.');   // the cloze is hidden in the question
+    const seen = srv.tidal.aiSeen.slice(before);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].accountId, c.account.id);
+    assert.deepEqual(Object.keys(seen[0].body).sort(), ['content', 'maxTokens', 'tier']);
+    assert.equal(seen[0].body.tier, 'fast');
+    assert.equal(seen[0].body.maxTokens, 2000);
+    assert.equal(seen[0].body.content.length, 1);
+    assert.equal(seen[0].body.content[0].type, 'text');
+    assert.match(seen[0].body.content[0].text, /Explain the answer/);
+    assert.equal(seen[0].headers.authorization, `Bearer ${srv.tidal.key}`);
     const other = await signedIn(srv.base, visitor());
-    assert.equal((await other('POST', `/api/cards/${note.cards[0].id}/explain`)).status, 404);
+    assert.equal((await explainOf(other, card)).status, 404);
   });
 
-  test('the request is the plain one, and the answer is read past a thinking block or in parts', async () => {
+  test("generate makes cards from Tidal's JSON answer", async () => {
     const c = await signedIn(srv.base, visitor());
-    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' });
-    const deck = (await c('POST', '/api/decks', { name: 'Rivers' })).json;
-    const note = (await c('POST', `/api/decks/${deck.id}/notes`, { template: 'cloze', front: 'The {{c1::Nile}} is in Africa' })).json;
-    const explain = () => c('POST', `/api/cards/${note.cards[0].id}/explain`);
-    mock.handler = () => ({ json: { content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: 'Because ' }, { type: 'text', text: 'rivers.' }] } });
-    try {
-      const r = await explain();
-      assert.equal(r.status, 200, r.text);
-      assert.equal(r.json.explanation, 'Because rivers.');
-    } finally { mock.handler = null; }
-    const anthropic = mock.received.at(-1);
-    assert.equal(anthropic.url, '/v1/messages');
-    assert.deepEqual(Object.keys(anthropic.body).sort(), ['max_tokens', 'messages', 'model']);
-    assert.equal(anthropic.body.model, 'claude-haiku-4-5');
-    assert.equal(anthropic.body.max_tokens, 700);
-    assert.equal(typeof anthropic.body.messages[0].content, 'string');   // a plain string, not blocks
-
-    await c('PUT', '/api/settings/api-key', { apiKey: 'sk-good-key', provider: 'openai' });
-    assert.equal((await explain()).status, 200);
-    const openai = mock.received.at(-1);
-    assert.equal(openai.url, '/v1/chat/completions');
-    assert.deepEqual(Object.keys(openai.body).sort(), ['messages', 'model']);
-    assert.equal(typeof openai.body.messages[0].content, 'string');
+    const deck = (await c('POST', '/api/decks', { name: 'Cells' })).json;
+    const before = srv.tidal.aiSeen.length;
+    const r = await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'notes', input: 'Mitochondria make ATP.', count: 2 });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.json.cards, [{ front: 'Mitochondria', back: 'Makes ATP.' }, { front: 'Ribosome', back: 'Makes proteins.' }]);
+    const seen = srv.tidal.aiSeen.slice(before);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].body.tier, 'fast');
+    assert.equal(seen[0].body.maxTokens, 12000);
+    assert.deepEqual(seen[0].body.content.map(p => p.type), ['text']);   // text only: no pictures are sent
   });
 
-  test('an unreachable provider still lets you save, with a warning', async () => {
-    const offline = await startServer();   // providers point at a closed port
+  test('every answer of Tidal has its own words, and nothing else of Tidal reaches the page', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const { card } = await clozeCard(c);
+    const cases = [
+      [{ status: 409, body: { error: 'no_key' } }, 400, 'Add your AI key in Tidal.'],
+      [{ status: 422, body: { error: 'refused' } }, 502, "The AI wouldn't answer that."],
+      [{ status: 422, body: { error: 'too_long' } }, 502, 'The explanation was too long. Try again.'],
+      [{ status: 429, body: { error: 'busy' } }, 429, "You've used your AI requests for this hour. Try again later."],
+      [{ status: 502, body: { error: 'provider', message: 'Anthropic refused your AI key. Check it in Tidal.' } }, 502, 'Anthropic refused your AI key. Check it in Tidal.'],
+      [{ status: 502, body: { error: 'provider', message: 'Anthropic is busy. Try again in a minute.' } }, 502, 'Anthropic is busy. Try again in a minute.'],
+      [{ status: 502, body: { error: 'provider', message: 'sk-ant-secret something else' } }, 502, "Anthropic didn't answer properly."],
+      [{ status: 502, body: { error: 'provider' } }, 502, "Anthropic didn't answer properly."],
+      [{ status: 404, body: { error: 'not_found' } }, 503, "AI isn't set up on this server."],
+      [{ status: 503, body: { error: 'not_set_up' } }, 503, "AI isn't set up on this server."],
+      [{ status: 504, body: { error: 'timeout' } }, 504, 'The AI provider took too long to respond. Try again.'],
+      [{ status: 400, body: { error: 'bad_request', message: 'text must not be empty' } }, 502, "Couldn't make that. Try again."],
+      [{ status: 413, body: { error: 'too_large' } }, 502, "Couldn't make that. Try again."],
+      [{ status: 401, body: { error: 'unknown_grant' } }, 502, 'Tidal can’t be reached right now.'],
+      [{ status: 403, body: { error: 'grant_ended', reason: 'pending' } }, 502, 'Tidal can’t be reached right now.'],
+      [{ status: 500, body: { error: 'x' } }, 502, "Couldn't make that. Try again."],
+    ];
+    for (const [answer, status, message] of cases) {
+      srv.tidal.aiHandler = () => answer;
+      const r = await explainOf(c, card);
+      assert.equal(r.status, status, `${answer.status} ${JSON.stringify(answer.body)} -> ${r.text}`);
+      assert.equal(r.json.error, message, `${answer.status}`);
+    }
+    assert.equal((await c('GET', '/api/me')).status, 200, 'a bare 401 or a pending 403 must not sign anyone out');
+  });
+
+  test('too_long has its own words for explain and for generate', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const { deck, card } = await clozeCard(c);
+    srv.tidal.aiHandler = () => ({ status: 422, body: { error: 'too_long' } });
+    const e = await explainOf(c, card);
+    assert.equal(e.status, 502);
+    assert.equal(e.json.error, 'The explanation was too long. Try again.');
+    const g = await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'topic', input: 'Cells' });
+    assert.equal(g.status, 502);
+    assert.equal(g.json.error, 'The answer was too long. Try asking for fewer cards.');
+  });
+
+  test('Tidal 409 gives 400 "Add your AI key in Tidal." for generate too', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const deck = (await c('POST', '/api/decks', { name: 'No key' })).json;
+    srv.tidal.aiHandler = () => ({ status: 409, body: { error: 'no_key' } });
+    const r = await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'topic', input: 'Cells' });
+    assert.equal(r.status, 400);
+    assert.equal(r.json.error, 'Add your AI key in Tidal.');
+  });
+
+  test('an empty answer or one with no cards is reported, not passed on', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const { deck, card } = await clozeCard(c);
+    srv.tidal.aiHandler = () => ({ text: '   ' });
+    assert.equal((await explainOf(c, card)).json.error, 'The AI provider sent back an empty answer. Try again.');
+    srv.tidal.aiHandler = () => ({ text: 'no json here' });
+    assert.equal((await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'topic', input: 'Cells' })).json.error, 'Model returned no valid cards. Try different input.');
+  });
+
+  test('Tidal ending the grant signs the account out, as its other calls do', async () => {
+    const account = srv.tidal.addAccount();
+    const c = await signedIn(srv.base, visitor(), account);
+    const { card } = await clozeCard(c);
+    srv.tidal.endGrants(account.id, 'revoked');
+    const r = await explainOf(c, card);
+    assert.equal(r.status, 401);
+    const last = srv.tidal.calls.at(-1);
+    assert.equal(last.route, 'ai');
+    assert.equal(last.status, 403);
+    assert.equal((await c('GET', '/api/decks')).status, 401);
+  });
+
+  test('an ended grant that the account has already replaced does not sign it out', async () => {
+    const account = srv.tidal.addAccount();
+    const c = await signedIn(srv.base, visitor(), account);
+    const { card } = await clozeCard(c);
+    // While the call is out, the account signs in again (a new grant); then Tidal reports the old one ended.
+    srv.tidal.aiHandler = async () => {
+      await signedIn(srv.base, visitor(), account);
+      return { status: 403, body: { error: 'grant_ended', reason: 'revoked' } };
+    };
+    const r = await explainOf(c, card);
+    assert.equal(r.status, 502);
+    assert.equal((await c('GET', '/api/decks')).status, 200);
+  });
+
+  test('an AI call Tidal never answers gives the timeout copy', async () => {
+    const tidal = await startFakeTidal();
+    const slow = await startServer({ TIDAL_AI_WAIT_MS: '300' }, tempDir(), { tidal });
     try {
-      const c = await signedIn(offline.base, visitor());
-      const r = await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-whatever', provider: 'anthropic' });
-      assert.equal(r.status, 200);
-      assert.match(r.json.warning, /Couldn't confirm/);
-    } finally { await offline.stop(); }
+      const c = await signedIn(slow.base, visitor());
+      const { card } = await clozeCard(c);
+      tidal.aiHandler = () => new Promise(() => {});
+      const r = await explainOf(c, card);
+      assert.equal(r.status, 504);
+      assert.equal(r.json.error, 'The AI provider took too long to respond. Try again.');
+      assert.match(slow.output(), /Tidal AI request failed: no answer in time\./);
+    } finally { await slow.stop(); await tidal.close(); }
+  });
+
+  test('Tidal down is "Tidal can’t be reached right now."', async () => {
+    const tidal = await startFakeTidal();
+    const gone = await startServer({}, tempDir(), { tidal });
+    try {
+      const g = await signedIn(gone.base, visitor());
+      const { card: gc } = await clozeCard(g);
+      await tidal.close();
+      const r = await explainOf(g, gc);
+      assert.equal(r.status, 502);
+      assert.equal(r.json.error, 'Tidal can’t be reached right now.');
+    } finally { await gone.stop(); }
+  });
+
+  test('PUT and DELETE /api/settings/api-key are gone (404)', async () => {
+    const c = await signedIn(srv.base, visitor());
+    assert.equal((await c('PUT', '/api/settings/api-key', { apiKey: 'sk-ant-good-key', provider: 'anthropic' })).status, 404);
+    assert.equal((await c('DELETE', '/api/settings/api-key')).status, 404);
+  });
+
+  test('GET /api/settings has no hasKey or provider', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const settings = (await c('GET', '/api/settings')).json;
+    assert.equal('hasKey' in settings, false);
+    assert.equal('provider' in settings, false);
+    assert.equal(settings.newPerDay, 20);
+  });
+
+  test('migration 12 empties api_key_enc and api_provider, and leaves the columns', async () => {
+    const dir = tempDir();
+    const first = await startServer({}, dir);
+    await signedIn(first.base, visitor());
+    await first.stop();
+    const db = new Database(path.join(dir, 'data.db'));
+    db.pragma('user_version = 11');
+    db.prepare("UPDATE users SET api_key_enc = 'saved-key', api_provider = 'openai'").run();
+    db.close();
+    const second = await startServer({}, dir);
+    await second.stop();
+    const check = new Database(path.join(dir, 'data.db'), { readonly: true });
+    assert.equal(check.pragma('user_version', { simple: true }), 12);
+    assert.deepEqual(check.prepare('SELECT api_key_enc, api_provider FROM users').all(), [{ api_key_enc: null, api_provider: 'anthropic' }]);
+    check.close();
   });
 });
 
