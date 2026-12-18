@@ -1,0 +1,112 @@
+// The Exams / Coursework page: the tick on coursework, a done card, and the home banner skipping done coursework.
+// Runs public/app.js whole in a vm with the small browser stand-in (test/fake-dom.js).
+const { test, describe } = require('node:test');
+const assert = require('node:assert/strict');
+const { createPage } = require('./fake-dom');
+
+const USER = { id: 'a1b2c3d4-0000-4000-8000-000000000001', username: 'sam', displayName: 'Sam', role: 'user', status: 'approved' };
+const HOUR = 3600000, DAY = 24 * HOUR;
+const stats = { totalCards: 0, newCards: 0, newToday: 0, learningNow: 0, dueNow: 0, reviewsToday: 0, totalReviews: 0, accuracy: null, streak: 0, sparkline: [0] };
+const subject = { id: 'd1', name: 'Networks', description: '', createdAt: 1, lastStudied: null, parentId: null, color: '#2fb39a', speechFront: '', speechBack: '',
+  examId: null, effectiveExamId: null, cardCount: 0, suspendedCount: 0, newCount: 0, newLimit: 20, newTotal: 0, learningCount: 0, reviewCount: 0, dueCount: 0, examPace: null };
+const exam = (id, name, kind, inDays, extra = {}) => ({ id, name, kind, examAt: Date.now() + inDays * DAY, durationMin: kind === 'exam' ? 90 : null, location: null,
+  notes: null, subjectDeckId: null, doneAt: null, ...extra });
+
+async function boot({ exams, hash = '#/exams', done = null }) {
+  const sent = [];
+  const rows = exams.map(e => ({ ...e })).sort((a, b) => a.examAt - b.examAt);   // the server sends them in date order
+  const page = createPage({
+    me: { account: USER }, hash,
+    fetchOther: (url, opts, json) => {
+      if (url === '/api/decks') return json(200, [subject]);
+      if (url === '/api/stats') return json(200, stats);
+      if (url === '/api/exams') return json(200, rows);
+      if (url === '/api/settings') return json(200, { hasKey: false, provider: 'anthropic', newPerDay: 20 });
+      const m = /^\/api\/exams\/([^/]+)\/done$/.exec(url);
+      if (m && opts.method === 'POST') {
+        const body = JSON.parse(opts.body);
+        sent.push({ id: m[1], body });
+        if (done) return done(m[1], body, json);
+        const row = rows.find(r => r.id === m[1]);
+        row.doneAt = body.done ? Date.now() : null;
+        return json(200, { ...row });
+      }
+      return json(404, { error: 'Not found' });
+    },
+  });
+  await page.settle(30);
+  return { page, sent };
+}
+const cardOf = (page, name) => page.$$('.exam-card').find(c => c.querySelector('.exam-card-name').textContent.startsWith(name));
+const tickOf = (page, name) => cardOf(page, name).querySelector('.exam-tick');
+const names = page => page.$$('.exam-card').map(c => c.querySelector('.exam-card-name').textContent.replace(/Coursework$/, ''));
+
+const EXAMS = [
+  exam('e1', 'Networks exam', 'exam', 2),
+  exam('c1', 'Lab report', 'coursework', 5, { subjectDeckId: 'd1' }),
+  exam('c2', 'Essay', 'coursework', 9),
+];
+
+describe('the tick on the exams page', () => {
+  test('coursework has a tick button named for it, not pressed, ringed in its subject colour; an exam has none', async () => {
+    const { page } = await boot({ exams: EXAMS });
+    const tick = tickOf(page, 'Lab report');
+    assert.equal(tick.tagName, 'BUTTON');
+    assert.equal(tick.getAttribute('aria-label'), 'Mark Lab report as done');
+    assert.equal(tick.getAttribute('aria-pressed'), 'false');
+    assert.match(tick.style.cssText, /--tick:\s*#2fb39a/);
+    assert.equal(tick.querySelector('svg'), null, 'no check yet');
+    assert.equal(tickOf(page, 'Essay').style.cssText, '', 'no subject, no colour: the neutral grey from the stylesheet');
+    assert.equal(tickOf(page, 'Networks exam'), null, 'an exam has no tick');
+    assert.ok(!cardOf(page, 'Lab report').classList.contains('done'));
+  });
+
+  test('ticking posts done: true, greys the card, says Done, keeps date order, and does not open the edit form', async () => {
+    const { page, sent } = await boot({ exams: EXAMS });
+    const before = names(page);
+    await page.click(tickOf(page, 'Lab report'));
+    assert.deepEqual(sent, [{ id: 'c1', body: { done: true } }]);
+    const card = cardOf(page, 'Lab report');
+    assert.ok(card.classList.contains('done'));
+    assert.equal(card.querySelector('.exam-countdown').textContent, 'Done');
+    assert.equal(card.querySelector('[data-countdown]'), null, 'the live ticker leaves it alone');
+    const tick = tickOf(page, 'Lab report');
+    assert.deepEqual([tick.getAttribute('aria-label'), tick.getAttribute('aria-pressed')], ['Mark Lab report as not done', 'true']);
+    assert.ok(tick.querySelector('svg'), 'the white check');
+    assert.deepEqual(names(page), before, 'still in date order among the upcoming');
+    assert.equal(page.eval('state.modal'), null, 'no edit form opened');
+  });
+
+  test('ticking a done card posts done: false and the countdown comes back', async () => {
+    const { page, sent } = await boot({ exams: EXAMS.map(e => (e.id === 'c1' ? { ...e, doneAt: Date.now() - HOUR } : e)) });
+    assert.ok(cardOf(page, 'Lab report').classList.contains('done'));
+    await page.click(tickOf(page, 'Lab report'));
+    assert.deepEqual(sent, [{ id: 'c1', body: { done: false } }]);
+    const card = cardOf(page, 'Lab report');
+    assert.ok(!card.classList.contains('done'));
+    assert.ok(card.querySelector('[data-countdown]'));
+    assert.equal(tickOf(page, 'Lab report').getAttribute('aria-pressed'), 'false');
+  });
+
+  test('a refused tick shows why and leaves the card as it was', async () => {
+    const { page } = await boot({ exams: EXAMS, done: (id, body, json) => json(404, { error: 'That entry is gone.' }) });
+    await page.click(tickOf(page, 'Lab report'));
+    assert.ok(!cardOf(page, 'Lab report').classList.contains('done'));
+    assert.ok(page.all('.toast').some(t => t.textContent.includes('That entry is gone.')), 'the reason is shown');
+  });
+});
+
+describe('the home banner', () => {
+  test('names the next exam or coursework that is not done', async () => {
+    const { page } = await boot({ exams: EXAMS, hash: '' });
+    assert.match(page.$('.exam-banner-name').textContent, /Networks exam/);
+    const again = await boot({ exams: [exam('c1', 'Lab report', 'coursework', 1, { doneAt: Date.now() }), exam('e1', 'Networks exam', 'exam', 9),
+      exam('c2', 'Essay', 'coursework', 3)], hash: '' });
+    assert.match(again.page.$('.exam-banner-name').textContent, /Next: Essay/);
+  });
+
+  test('has no banner when everything left is done', async () => {
+    const { page } = await boot({ exams: [exam('c1', 'Lab report', 'coursework', 1, { doneAt: Date.now() })], hash: '' });
+    assert.equal(page.$('.exam-banner'), null);
+  });
+});

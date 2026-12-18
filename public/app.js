@@ -169,10 +169,10 @@ function fmtCountdown(start, end) {
 const examCountdown = ex => fmtCountdown(ex.examAt, examEnd(ex));
 const countdownAttrs = ex => ({ 'data-countdown': String(ex.examAt), 'data-end': String(examEnd(ex)) });
 function urgencyClass(u) { return u === 1 ? 'urgent-1' : u === 2 ? 'urgent-2' : u === 3 ? 'urgent-3' : ''; }
-// The next exam that hasn't finished yet (one in progress counts).
+// The next exam that hasn't finished yet (one in progress counts). Coursework ticked off as done is skipped.
 function nextUpcomingExam() {
   const t = Date.now();
-  return state.exams.find(e => examEnd(e) > t) || null;
+  return state.exams.find(e => examEnd(e) > t && !e.doneAt) || null;
 }
 function startCountdownTicker() {
   if (countdownTicker) return;
@@ -1113,6 +1113,15 @@ const A = {
       render();
     } catch (err) { toast(err.message, { type: 'error' }); }
   },
+  // Tick coursework off, or put it back. The server keeps the mark and shares it with Tidal.
+  async setExamDone(id, done) {
+    try {
+      const updated = await api.post(`/api/exams/${id}/done`, { done });
+      const i = state.exams.findIndex(e => e.id === id);
+      if (i >= 0) state.exams[i] = updated;
+      if (state.view === 'exams') render();
+    } catch (err) { toast(err.message, { type: 'error' }); }
+  },
   deleteExam(id) {
     const index = state.exams.findIndex(e => e.id === id);
     if (index < 0) return;
@@ -1508,7 +1517,7 @@ const A = {
 // Signed out, these belong to an account (AI, import, settings, editing, exams, deleting): the demo shows the sign-in
 // prompt instead of running them. What is left in A (studying, grading, undo, flipping) works on the demo.
 for (const name of ['openSettings', 'saveApiKey', 'saveReminders', 'testReminder', 'removeApiKey', 'saveNewPerDay', 'saveRetention', 'optimize',
-  'resetOptimization', 'signOutOthers', 'deleteMyData', 'generateCards', 'extractFileText', 'createExam', 'updateExam', 'deleteExam',
+  'resetOptimization', 'signOutOthers', 'deleteMyData', 'generateCards', 'extractFileText', 'createExam', 'updateExam', 'setExamDone', 'deleteExam',
   'createDeck', 'updateDeck', 'deleteDeck', 'createNote', 'saveNote', 'bulkAddCards', 'deleteCards', 'suspendCards', 'buryCards',
   'moveCards', 'resetCards', 'importDeck', 'importAnki', 'importCsv', 'restoreBackup', 'createSampleDeck', 'examPrep', 'explain', 'editCurrentCard']) {
   const real = A[name];
@@ -2927,7 +2936,8 @@ function viewExams() {
 
   const renderExamCard = exam => {
     const c = examCountdown(exam);
-    const cls = `exam-card${c.past ? ' past' : c.urgency ? ' ' + urgencyClass(c.urgency) : ''}`;
+    const done = isCoursework(exam) && !!exam.doneAt;
+    const cls = `exam-card${done ? ' done' : c.past ? ' past' : c.urgency ? ' ' + urgencyClass(c.urgency) : ''}`;
     const decks = state.decks.filter(d => d.examId === exam.id);
     const work = isCoursework(exam);
     const subject = subjectDeckOf(exam.subjectDeckId);
@@ -2944,22 +2954,32 @@ function viewExams() {
     const paced = studying.filter(d => d.examPace?.examId === exam.id);
     const perDay = paced.reduce((n, d) => n + d.examPace.perDay, 0);
 
+    // The tick: ringed in the subject's colour where it has one, filled with a white check when done.
+    const tick = work ? h('button', { cls: `exam-tick${done ? ' done' : ''}`, type: 'button', 'aria-pressed': String(done),
+      'aria-label': `Mark ${exam.name} as ${done ? 'not done' : 'done'}`, title: done ? 'Mark as not done' : 'Mark as done',
+      style: subject && isDeckColor(subject.color) ? `--tick:${subject.color}` : '',
+      onclick: e => { e.stopPropagation(); A.setExamDone(exam.id, !done); } },
+      done ? h('span', { html: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L 10 17.5 L 19 7" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>` }) : null) : null;
     const left = h('div', { cls: 'exam-card-left' },
-      h('h3', { cls: 'exam-card-name' }, exam.name, work ? h('span', { cls: 'exam-kind' }, 'Coursework') : null),
+      h('div', { cls: 'exam-card-head' }, tick,
+        h('h3', { cls: 'exam-card-name' }, exam.name, work ? h('span', { cls: 'exam-kind' }, 'Coursework') : null)),
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
       exam.notes ? h('div', { cls: 'exam-card-notes' }, exam.notes) : null,
       perDay ? h('div', { cls: 'exam-card-pace' }, paceText({ perDay, examAt: exam.examAt }) + (paced.length > 1 ? `, across ${plural(paced.length, 'deck')}` : '')) : null,
-      c.past ? null : h('div', { cls: 'exam-card-buttons' },
+      c.past || done ? null : h('div', { cls: 'exam-card-buttons' },
         prepOpen(exam) && studying.some(d => d.cardCount > 0)
           ? h('button', { cls: 'btn btn-ghost btn-sm', title: 'The cards you’re least likely to remember on the day, weakest first. Doesn’t change your schedule.',
             onclick: () => A.examPrep(exam.id) }, h('span', { html: I.play }), 'Exam prep') : null,
         h('a', { cls: 'btn btn-ghost btn-sm', href: `/api/exams/${exam.id}/calendar.ics`, download: '', title: 'Download it for your calendar app, with an alert the day before' },
           h('span', { html: I.calendar }), 'Add to calendar')),
     );
-    const countdownEl = h('div', { cls: 'exam-countdown', ...countdownAttrs(exam) },
-      h('div', { cls: 'countdown-main' }, c.main),
-      h('div', { cls: 'countdown-sub'  }, c.sub),
-    );
+    // A done card shows "Done" where the countdown was, and the live ticker leaves it alone.
+    const countdownEl = done
+      ? h('div', { cls: 'exam-countdown' }, h('div', { cls: 'countdown-main' }, 'Done'))
+      : h('div', { cls: 'exam-countdown', ...countdownAttrs(exam) },
+        h('div', { cls: 'countdown-main' }, c.main),
+        h('div', { cls: 'countdown-sub'  }, c.sub),
+      );
     const actions = h('div', { cls: 'exam-card-actions' },
       h('button', { cls: 'btn btn-icon', 'aria-label': `Edit ${exam.name}`, title: 'Edit', 'data-key': `edit-exam-${exam.id}`,
         onclick: async () => {
