@@ -2853,14 +2853,14 @@ const PROVIDER_MESSAGES = new Set([
 // Sends one prompt to Tidal, which makes the call with the account's own AI key, and returns the text of the reply.
 // Failures are HttpErrors with a message meant for the user. The key never comes here, and nothing Tidal says is passed
 // on except the three provider messages above.
-async function askModel(userId, prompt, { maxTokens = 8192 } = {}) {
+async function askModel(userId, prompt, { maxTokens = 12000, tooLong = 'The answer was too long. Try asking for fewer cards.' } = {}) {
   const grant = grantFor(userId);
   if (!grant) fail(502, 'Tidal can’t be reached right now.');
   let r;
   try {
     r = await tidal.ai(grant, { tier: 'fast', maxTokens, content: [{ type: 'text', text: prompt }] });
   } catch (e) {
-    const slow = /in time/.test(e?.message);
+    const slow = e?.code === 'tidal_timeout';
     console.warn(`Tidal AI request failed: ${slow ? 'no answer in time' : 'could not be reached'}.`);
     if (slow) fail(504, 'The AI provider took too long to respond. Try again.');
     fail(502, 'Tidal can’t be reached right now.');
@@ -2880,10 +2880,11 @@ async function askModel(userId, prompt, { maxTokens = 8192 } = {}) {
     case 409: if (error === 'no_key') fail(400, 'Add your AI key in Tidal.'); break;   // any other 409 falls to the plain message below
     case 422:
       if (error === 'refused') fail(502, "The AI wouldn't answer that.");
-      if (error === 'too_long') fail(502, 'The answer was too long. Try asking for fewer cards.');
+      if (error === 'too_long') fail(502, tooLong);
       break;   // anything else of a 422 falls to the plain message below
     case 429: fail(429, "You've used your AI requests for this hour. Try again later.");
     case 502: fail(502, PROVIDER_MESSAGES.has(r.body?.message) ? r.body.message : "Anthropic didn't answer properly.");
+    case 404:   // an older Tidal without the AI route
     case 503: fail(503, "AI isn't set up on this server.");
     case 504: fail(504, 'The AI provider took too long to respond. Try again.');
   }
@@ -2911,7 +2912,7 @@ ${plain(faces.answer)}${faces.extra ? `\n\n${plain(faces.extra)}` : ''}
 """
 
 Explain the answer in at most 120 words so it's easier to understand and remember: the idea behind it, and a memorable link or example if one helps. If the answer looks wrong or incomplete, say so briefly first. Write to the student directly. Markdown is fine (bold, short lists); use $...$ for maths. No preamble or sign-off.`;
-  const explanation = (await askModel(req.session.userId, prompt, { maxTokens: 700 })).trim();
+  const explanation = (await askModel(req.session.userId, prompt, { maxTokens: 2000, tooLong: 'The explanation was too long. Try again.' })).trim();
   if (!explanation) fail(502, 'The AI provider sent back an empty answer. Try again.');
   res.json({ explanation: explanation.slice(0, 4000) });
 });

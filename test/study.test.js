@@ -585,7 +585,7 @@ describe('AI through Tidal', () => {
   }
   const explainOf = (c, card) => c('POST', `/api/cards/${card.id}/explain`);
 
-  test('explain asks Tidal with tier fast and maxTokens 700, and returns its text', async () => {
+  test('explain asks Tidal with tier fast and maxTokens 2000, and returns its text', async () => {
     const c = await signedIn(srv.base, visitor());
     const { card } = await clozeCard(c);
     const before = srv.tidal.aiSeen.length;
@@ -597,7 +597,7 @@ describe('AI through Tidal', () => {
     assert.equal(seen[0].accountId, c.account.id);
     assert.deepEqual(Object.keys(seen[0].body).sort(), ['content', 'maxTokens', 'tier']);
     assert.equal(seen[0].body.tier, 'fast');
-    assert.equal(seen[0].body.maxTokens, 700);
+    assert.equal(seen[0].body.maxTokens, 2000);
     assert.equal(seen[0].body.content.length, 1);
     assert.equal(seen[0].body.content[0].type, 'text');
     assert.match(seen[0].body.content[0].text, /Explain the answer/);
@@ -616,7 +616,7 @@ describe('AI through Tidal', () => {
     const seen = srv.tidal.aiSeen.slice(before);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].body.tier, 'fast');
-    assert.equal(seen[0].body.maxTokens, 8192);
+    assert.equal(seen[0].body.maxTokens, 12000);
     assert.deepEqual(seen[0].body.content.map(p => p.type), ['text']);   // text only: no pictures are sent
   });
 
@@ -626,12 +626,13 @@ describe('AI through Tidal', () => {
     const cases = [
       [{ status: 409, body: { error: 'no_key' } }, 400, 'Add your AI key in Tidal.'],
       [{ status: 422, body: { error: 'refused' } }, 502, "The AI wouldn't answer that."],
-      [{ status: 422, body: { error: 'too_long' } }, 502, 'The answer was too long. Try asking for fewer cards.'],
+      [{ status: 422, body: { error: 'too_long' } }, 502, 'The explanation was too long. Try again.'],
       [{ status: 429, body: { error: 'busy' } }, 429, "You've used your AI requests for this hour. Try again later."],
       [{ status: 502, body: { error: 'provider', message: 'Anthropic refused your AI key. Check it in Tidal.' } }, 502, 'Anthropic refused your AI key. Check it in Tidal.'],
       [{ status: 502, body: { error: 'provider', message: 'Anthropic is busy. Try again in a minute.' } }, 502, 'Anthropic is busy. Try again in a minute.'],
       [{ status: 502, body: { error: 'provider', message: 'sk-ant-secret something else' } }, 502, "Anthropic didn't answer properly."],
       [{ status: 502, body: { error: 'provider' } }, 502, "Anthropic didn't answer properly."],
+      [{ status: 404, body: { error: 'not_found' } }, 503, "AI isn't set up on this server."],
       [{ status: 503, body: { error: 'not_set_up' } }, 503, "AI isn't set up on this server."],
       [{ status: 504, body: { error: 'timeout' } }, 504, 'The AI provider took too long to respond. Try again.'],
       [{ status: 400, body: { error: 'bad_request', message: 'text must not be empty' } }, 502, "Couldn't make that. Try again."],
@@ -647,6 +648,18 @@ describe('AI through Tidal', () => {
       assert.equal(r.json.error, message, `${answer.status}`);
     }
     assert.equal((await c('GET', '/api/me')).status, 200, 'a bare 401 or a pending 403 must not sign anyone out');
+  });
+
+  test('too_long has its own words for explain and for generate', async () => {
+    const c = await signedIn(srv.base, visitor());
+    const { deck, card } = await clozeCard(c);
+    srv.tidal.aiHandler = () => ({ status: 422, body: { error: 'too_long' } });
+    const e = await explainOf(c, card);
+    assert.equal(e.status, 502);
+    assert.equal(e.json.error, 'The explanation was too long. Try again.');
+    const g = await c('POST', `/api/decks/${deck.id}/generate`, { mode: 'topic', input: 'Cells' });
+    assert.equal(g.status, 502);
+    assert.equal(g.json.error, 'The answer was too long. Try asking for fewer cards.');
   });
 
   test('Tidal 409 gives 400 "Add your AI key in Tidal." for generate too', async () => {

@@ -585,7 +585,7 @@ describe('the Tidal client', () => {
     const slow = createTidalClient({ url: srv.tidal.url, key: srv.tidal.key, timeoutMs: 300 });
     try {
       const started = Date.now();
-      await assert.rejects(slow.token('c', 'v'), /did not answer in time/);
+      await assert.rejects(slow.token('c', 'v'), { code: 'tidal_timeout' });
       assert.ok(Date.now() - started < 3000);
       assert.match((await slow.account('g'.repeat(43))).error, /did not answer in time/);
     } finally { srv.tidal.answer = null; }
