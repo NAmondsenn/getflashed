@@ -453,10 +453,14 @@ describe('signed out: what needs an account', () => {
     assert.equal(badges.length, 3);
     assert.match(badges[0].textContent, /The Solar System test/);
     assert.ok(!page.$('.coming-card'), 'signed out, the side column is still the sign-in card');
+    // Pinned, so the test does not depend on today's date: every example exam 12 days out (prep opens at 7), then 3 days out.
+    page.eval('state.exams.forEach(e => { e.examAt = Date.now() + 12 * 86400000; }); render();');
     await page.click('.deck-row-name');
     await page.click(page.button('More'));
-    const items = page.$$('.menu button, .menu a').map(m => m.textContent);
-    assert.ok(items.length > 0 && items.every(t => !/Exam prep/.test(t)), 'the test is 12 days away, so prep is not open yet');
+    const items = () => page.$$('.menu button, .menu a').map(m => m.textContent);
+    assert.ok(items().length > 0 && items().every(t => !/Exam prep/.test(t)), '12 days out, prep is not open yet');
+    page.eval('state.exams.forEach(e => { e.examAt = Date.now() + 3 * 86400000; }); render();');
+    assert.ok(items().some(t => /Exam prep/.test(t)), '3 days out, prep is open');
     noDataCalls(page);
   });
 
@@ -702,7 +706,7 @@ describe('the results screen in look A', () => {
 
 const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
 describe('the deck page: two actions, a More menu, whole-line card rows', () => {
-  const openDeck = async () => { const page = await boot(); await page.click('.deck-row-name'); return page; };
+  const openDeck = async () => { const page = await boot(); await page.click('.deck-row-name'); await page.settle(20); return page; };
   const lines = n => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n');
   // Puts one more card on the open deck, as the card list would load it, and draws the page again.
   async function addCard(page, front, back) {
@@ -896,4 +900,18 @@ describe('the deck page, signed in', () => {
     await page.click(undo);
     assert.equal(page.eval('state.decks.length'), 1, 'Undo brings it back');
   });
+});
+
+describe('signed-out Stats and Exams say their data is made up', () => {
+  for (const [tab, title] of [['#/stats', 'Stats'], ['#/exams', 'Exams / Coursework']]) {
+    test(`${title} shows the Example · made-up data eyebrow above its title`, async () => {
+      const page = await boot();
+      await page.click(page.$(`.tabs a[href="${tab}"]`));
+      await page.settle(20);
+      const main = page.$('main');
+      const eyebrow = main.querySelector('.eyebrow');
+      assert.equal(eyebrow.textContent, 'Example · made-up data');
+      assert.ok(main.children.indexOf(eyebrow) < main.children.indexOf(main.querySelector('.page-title')), 'above the title');
+    });
+  }
 });

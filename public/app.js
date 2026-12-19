@@ -531,10 +531,12 @@ async function route() {
   // Leaving a session: counts and the deck's cards are reloaded once its answers are saved.
   if (state.study) { state.study = null; reviewSync.flush(3000).then(async () => {
     await refreshCounts();
-    // The hero's card was the first of the old queue: ask again now the answers are in.
-    if (state.view !== 'home') return;
+    // The hero's card was the first of the old queue: ask again now the answers are in, wherever we ended up.
+    const epoch = authEpoch;
     const homeStudy = await loadHomeStudy();
-    if (state.view === 'home' && !state.study) { state.homeStudy = homeStudy; render(); }
+    if (epoch !== authEpoch || state.study) return;
+    state.homeStudy = homeStudy;
+    if (state.view === 'home') render();
   }); }
   if ((m = path.match(/^\/deck\/([\w-]+)$/))) return showDeck(m[1]);
   state.activeDeck = null;
@@ -2243,9 +2245,11 @@ function buildHeader() {
 // One menu at a time: state.menuOpen is false, or the name of the open menu ('header' or 'deck').
 function menuItem(icon, label, run, extra = {}) {
   return h('button', { cls: `menu-item${extra.cls ? ' ' + extra.cls : ''}`, role: 'menuitem', tabindex: '-1', 'data-key': extra.key, onclick: e => {
+      const which = state.menuOpen;
       state.menuOpen = false;
-      // The item goes when the menu closes, so a dialog opened from it must hand focus back to the menu's own button.
-      (e.currentTarget || e.target)?.closest?.('.menu-wrap')?.querySelector('.menu-button')?.focus();
+      render();
+      // The item is gone with the menu, so a dialog opened from it must hand focus back to the menu's own button.
+      if (which) document.querySelector(`.menu-button[data-menu="${which}"]`)?.focus();
       run();
     } },
     h('span', { html: icon }), label);
@@ -2374,7 +2378,8 @@ function homeStats(s, nums) {
 
 // The hero: the green panel with the tilted card, and the numbers beside it.
 function homeHero(s, nums) {
-  const hs = state.homeStudy;
+  const hs0 = state.homeStudy;
+  const hs = hs0 && deckById(hs0.deckId) && !hiddenIds().has(hs0.deckId) ? hs0 : null;
   const deck = hs ? deckById(hs.deckId) : null;
   const subject = deck ? (ancestorsOf(deck)[0] ?? deck) : null;
   const front = hs ? plainText(hs.front).slice(0, 400) : '';
@@ -2382,7 +2387,7 @@ function homeHero(s, nums) {
   const done = nums.toGo === 0;
   const panel = done ? null : h('div', { cls: 'hero-panel' },
     h('span', { cls: 'hero-card-back', 'aria-hidden': 'true' }),
-    h('button', { cls: 'hero-card', type: 'button', 'aria-label': front ? `Study all decks, starting with: ${front}` : 'Study all decks', onclick: start },
+    h('button', { cls: 'hero-card', type: 'button', 'aria-label': front ? `${deck ? deck.name + '. ' : ''}Study all decks, starting with: ${front}` : 'Study all decks', onclick: start },
       deck ? h('span', { cls: 'hero-card-deck' }, h('span', { cls: 'sq', style: subject && isDeckColor(subject.color) ? `background:${subject.color}` : '' }), h('span', { cls: 'hero-card-deck-name' }, deck.name)) : null,
       front ? h('span', { cls: 'hero-card-front' }, front) : null,
       h('span', { cls: 'hero-card-lines', 'aria-hidden': 'true' }, h('i'), h('i'))));
@@ -2417,7 +2422,7 @@ function comingUpCard() {
             h('span', { cls: 'coming-when' }, c.live ? `Ends ${fmtTime(examEnd(ex))}` : (isCoursework(ex) ? 'Due ' : '') + fmtExamWhen(ex.examAt))),
           h('span', { cls: `coming-count u${c.urgency}`, ...countdownAttrs(ex) }, h('span', { cls: 'countdown-main' }, c.main))));
       }))
-      : h('div', { cls: 'coming-empty' }, h('p', {}, 'No exams yet'), h('a', { href: '#/exams' }, 'Go to Exams')));
+      : h('div', { cls: 'coming-empty' }, h('p', {}, state.exams.length ? 'Nothing coming up' : 'No exams yet'), h('a', { href: '#/exams' }, 'Go to Exams')));
 }
 
 // One deck on the home page: colour square, name, description, counts, a bar of how much has been studied and a button.
@@ -3012,6 +3017,7 @@ function viewExams() {
   const main = h('main', { cls: 'main', id: 'main' });
   const newExam = () => openModal({ type: 'exam', editId: null }, { kind: 'exam', name: '', subject: '', when: defaultExamInput(), dur: '', loc: '', notes: '' });
 
+  if (state.demo) main.appendChild(h('div', { cls: 'eyebrow demo-eyebrow' }, 'Example · made-up data'));
   main.appendChild(h('div', { cls: 'page-title' },
     h('div', {},
       h('h1', {}, 'Exams / Coursework'),
@@ -3336,6 +3342,7 @@ function viewStats() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
   const main = h('main', { cls: 'main stats-page', id: 'main' });
+  if (state.demo) main.appendChild(h('div', { cls: 'eyebrow demo-eyebrow' }, 'Example · made-up data'));
   main.appendChild(h('div', { cls: 'page-title' }, h('h1', {}, 'Stats'), h('p', {}, 'How your studying is going')));
   const st = state.statsDetail;
   if (state.statsError) {

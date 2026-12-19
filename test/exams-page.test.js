@@ -163,7 +163,7 @@ describe('the home “Coming up” card', () => {
   test('says so, with a link to Exams, when everything left is done', async () => {
     const { page } = await boot({ exams: [exam('c1', 'Lab report', 'coursework', 1, { doneAt: Date.now() })], hash: '' });
     assert.equal(page.$$('.coming-item').length, 0);
-    assert.match(page.$('.coming-card').textContent, /No exams yet/);
+    assert.match(page.$('.coming-card').textContent, /Nothing coming up/);
     assert.equal(page.$('.coming-card a').getAttribute('href'), '#/exams');
   });
 });

@@ -18,7 +18,7 @@ const mkCard = (extra = {}) => ({ id: 'c1', deckId: 'd1', noteId: 'n1', template
 const exam = (id, name, inDays, extra = {}) => ({ id, name, kind: 'exam', examAt: Date.now() + inDays * DAY, durationMin: 90, location: null, notes: null, subjectDeckId: null, doneAt: null, ...extra });
 
 // A signed-in page on a made-up server. `study` is the body of /api/study, or a function giving the whole response.
-async function signedIn({ decks, stats = mkStats(), exams = [], study = { cards: [], counts: {}, truncated: false, nextDue: null } } = {}) {
+async function signedIn({ decks, stats = mkStats(), exams = [], cards = [], study = { cards: [], counts: {}, truncated: false, nextDue: null } } = {}) {
   const calls = [];
   const page = createPage({
     me: { account: USER },
@@ -28,6 +28,7 @@ async function signedIn({ decks, stats = mkStats(), exams = [], study = { cards:
       if (url === '/api/stats') return json(200, stats);
       if (url === '/api/exams') return json(200, exams);
       if (url === '/api/settings') return json(200, { newPerDay: 20 });
+      if (/^\/api\/decks\/[\w-]+\/cards$/.test(url)) return json(200, cards);
       if (url === '/api/study' || /^\/api\/decks\/[\w-]+\/study$/.test(url)) return typeof study === 'function' ? study(url, json) : json(200, study);
       return json(404, { error: 'Not found' });
     },
@@ -268,7 +269,7 @@ describe('signed in', () => {
   test('the hero card is named for what it does and carries the question', async () => {
     const page = await signedIn({ decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }),
       study: { cards: [mkCard()], counts: {}, truncated: false, nextDue: null } });
-    assert.equal(page.$('.hero-card').getAttribute('aria-label'), 'Study all decks, starting with: What is the capital of France?');
+    assert.equal(page.$('.hero-card').getAttribute('aria-label'), 'French. Study all decks, starting with: What is the capital of France?');
   });
 
   test('the hero shows the question the study screen shows: a cloze is blanked, a reversed card shows its back', async () => {
@@ -399,5 +400,64 @@ describe('the stylesheet', () => {
     const home = css.slice(css.indexOf('/* ── Home ──'), css.indexOf('.deck-color {'));
     assert.ok(home.length > 1000);
     assert.deepEqual(home.match(/#[0-9a-fA-F]{3,8}\b/g), null);
+  });
+});
+
+describe('final fixes: signed-in menus, the hero after a session, labels', () => {
+  const card = (id, front, deckId = 'd1') => mkCard({ id, front, deckId, noteId: 'n' + id });
+  test('Export from the deck menu closes the menu and leaves focus on the More button', async () => {
+    const page = await signedIn({ decks: [mkDeck('d1', 'French')], cards: [mkCard()] });
+    await page.click('.deck-row-name');
+    await page.settle(30);
+    await page.click('[data-key="btn-deck-menu"]');
+    assert.ok(page.$('.menu'));
+    await page.click(page.$$('.menu-item').find(b => b.textContent.trim() === 'Export'));
+    assert.equal(page.$('.menu'), null, 'the menu is not drawn open after Export');
+    assert.equal(page.document.activeElement.getAttribute('data-key'), 'btn-deck-menu');
+  });
+
+  test('the hero asks again after a session, wherever you ended up: a deck page, then home, shows a fresh question', async () => {
+    let n = 0;
+    const page = await signedIn({ decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }), study: (url, json) => json(200, { cards: [card('c' + ++n, `Question ${n}?`)], counts: {}, truncated: false, nextDue: null }) });
+    assert.match(page.$('.hero-card-front').textContent, /Question 1\?/);
+    await page.click('.hero-card');
+    page.eval("location.hash = '#/deck/d1'");
+    await page.settle(40);
+    assert.equal(page.eval('state.view'), 'deck');
+    page.eval("location.hash = '#/'");
+    await page.settle(40);
+    assert.equal(page.eval('state.view'), 'home');
+    const asked = n;
+    assert.ok(asked >= 3, 'the hero fetched again after the session');
+    assert.ok(page.$('.hero-card-front').textContent.includes(`Question ${asked}?`), page.$('.hero-card-front').textContent);
+  });
+
+  test('a deleted deck’s question is not shown in the hero', async () => {
+    const page = await signedIn({ stats: mkStats({ newToday: 1 }), decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 }), mkDeck('d2', 'Spanish', { newCount: 1, newTotal: 1 })],
+      study: { cards: [card('c1', 'Bonjour?', 'd1')], counts: {}, truncated: false, nextDue: null } });
+    assert.match(page.$('.hero-card-front').textContent, /Bonjour/);
+    page.eval("A.deleteDeck('d1'); render();");
+    await page.settle(10);
+    assert.equal(page.$('.hero-card-front'), null);
+    assert.ok(!page.$('.hero-card').getAttribute('aria-label').includes('Bonjour'));
+  });
+
+  test('the hero card’s accessible name starts with its deck name, so it contains the visible label', async () => {
+    const page = await signedIn({ decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }), study: { cards: [card('c1', 'Bonjour?')], counts: {}, truncated: false, nextDue: null } });
+    assert.equal(page.$('.hero-card').getAttribute('aria-label'), 'French. Study all decks, starting with: Bonjour?');
+  });
+
+  test('Coming up says "Nothing coming up" when exams exist but none are ahead', async () => {
+    const some = await signedIn({ decks: [mkDeck('d1', 'French')], exams: [exam('e1', 'Old', -3), exam('c1', 'Lab', 1, { kind: 'coursework', doneAt: Date.now() })] });
+    assert.match(norm(some.$('.coming-card')), /Coming up Nothing coming up Go to Exams/);
+  });
+
+  test('phone CSS: menu items 44px, toasts above the tab bar, hero eyebrow hidden, no sideways maths, no dead rules', () => {
+    assert.match(css, /@media \(max-width: 640px\) \{ \.menu-item \{ min-height: 2\.75rem; \} \}/);
+    assert.match(css, /\.toasts \{ bottom: calc\(5\.5rem \+ env\(safe-area-inset-bottom\)\); \}/);
+    assert.match(css, /\.hero-text \.eyebrow \{ display: none; \}/);
+    assert.match(css, /\.card-face \.katex \{ display: inline-block; max-width: 100%; overflow-x: auto;/);
+    assert.match(css, /animation-iteration-count: 1 !important/);
+    for (const dead of ['.header-username', '.stat-cell-value.amber', '.btn-label', '.btn-disabled']) assert.ok(!css.includes(dead), dead);
   });
 });
