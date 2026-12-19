@@ -2487,7 +2487,7 @@ function subdeckItem(deck) {
 function viewHome() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
-  const main = h('main', { cls: 'main', id: 'main' });
+  const main = h('main', { cls: 'main is-home', id: 'main' });
   const decks = state.decks;
 
   if (decks.length === 0) {
@@ -2517,19 +2517,21 @@ function viewHome() {
   main.appendChild(state.demo
     ? h('div', { cls: 'home-head' }, h('div', { cls: 'eyebrow home-eyebrow' }, 'Example · made-up data'), h('h1', {}, 'GetFlashed'))
     : h('h1', { cls: 'visually-hidden' }, 'GetFlashed'));
-  main.appendChild(h('div', { cls: 'home-top' },
-    homeHero(s, nums),
-    h('div', { cls: 'home-side' }, state.demo ? (state.waiting ? waitingCard(state.waiting) : signInCard()) : comingUpCard())));
-  main.appendChild(h('div', { cls: 'home-stats-wrap' }, ...homeStats(s, nums)));
-
   const list = h('ul', { cls: 'deck-list' });
   for (const deck of topDecks()) list.appendChild(deckRow(deck));
-  main.appendChild(h('section', { cls: 'decks-card', 'aria-labelledby': 'decks-title' },
-    h('div', { cls: 'decks-card-head' },
-      h('h2', { id: 'decks-title' }, 'Your decks'),
-      h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-new-deck', onclick: () => openDeckModal(null) },
-        h('span', { html: I.plus }), 'New deck')),
-    list));
+  // Two columns on wide screens (the hero over the numbers, the side card over the decks); one flow below that.
+  main.appendChild(h('div', { cls: 'home-layout' },
+    h('div', { cls: 'home-col home-col-a' },
+      homeHero(s, nums),
+      h('div', { cls: 'home-stats-wrap' }, ...homeStats(s, nums))),
+    h('div', { cls: 'home-col home-col-b' },
+      h('div', { cls: 'home-side' }, state.demo ? (state.waiting ? waitingCard(state.waiting) : signInCard()) : comingUpCard()),
+      h('section', { cls: 'decks-card', 'aria-labelledby': 'decks-title' },
+        h('div', { cls: 'decks-card-head' },
+          h('h2', { id: 'decks-title' }, 'Your decks'),
+          h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-new-deck', onclick: () => openDeckModal(null) },
+            h('span', { html: I.plus }), 'New deck')),
+        list))));
   wrap.appendChild(main);
   return wrap;
 }
@@ -3218,7 +3220,7 @@ const charts = {
     const cuts = [q(0.25), q(0.5), q(0.75)];
     const level = v => !v ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4;
     const left = 30, top = 18, gap = 2;
-    const cell = Math.max(6, Math.min(14, Math.floor((width - left) / weeks) - gap));
+    const cell = Math.max(6, Math.min(24, Math.floor((width - left) / weeks) - gap));
     const svg = svgEl('svg', { width: left + weeks * (cell + gap), height: top + 7 * (cell + gap), class: 'viz-svg', role: 'img',
       'aria-label': `Answers per day over the last ${weeks} weeks. The table below has the numbers.` });
     ['Mon', 'Wed', 'Fri'].forEach((label, i) => svg.appendChild(svgEl('text', { x: 0, y: top + (i * 2) * (cell + gap) + cell - 2, class: 'viz-axis-label' }, label)));

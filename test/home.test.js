@@ -179,12 +179,15 @@ describe('the demo home (signed out)', () => {
     assert.equal(page.eval('state.study.deckId'), page.eval('state.decks[1].id'));
   });
 
-  test('is in the order hero, side card, stats, decks (the phone order)', async () => {
+  test('is in two columns: hero over the numbers, side card over the decks (the grid puts the phone order back)', async () => {
     const page = await demo();
     const main = page.$('main');
     const order = main.children.map(c => c.className.split(' ')[0]);
-    assert.deepEqual(order, ['home-head', 'home-top', 'home-stats-wrap', 'decks-card']);
-    assert.deepEqual(page.$('.home-top').children.map(c => c.className.split(' ')[0]), ['home-hero', 'home-side']);
+    assert.deepEqual(order, ['home-head', 'home-layout']);
+    const cols = page.$('.home-layout').children;
+    assert.deepEqual(cols.map(c => c.className.split(' ')[1]), ['home-col-a', 'home-col-b']);
+    assert.deepEqual(cols[0].children.map(c => c.className.split(' ')[0]), ['home-hero', 'home-stats-wrap']);
+    assert.deepEqual(cols[1].children.map(c => c.className.split(' ')[0]), ['home-side', 'decks-card']);
   });
 });
 

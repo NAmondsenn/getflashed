@@ -113,13 +113,15 @@ describe('signed out: the demo home', () => {
 
   test('on desktop the home top is two columns: the card is the second, and comes first in the page for phones', async () => {
     const page = await boot();
-    const top = page.$('.home-top');
+    const top = page.$('.home-layout');
     assert.ok(top);
     assert.ok(top.querySelector('.home-side .signin-card'));
     assert.ok(top.querySelector('.home-hero'));
-    assert.equal(top.children[0].classList.contains('home-hero'), true, 'the hero first, then the card: the phone order');
+    const flow = [...top.querySelectorAll('.home-hero, .home-side, .home-stats-wrap, .decks-card')].map(c => c.className.split(' ')[0]);
+    assert.deepEqual(flow, ['home-hero', 'home-stats-wrap', 'home-side', 'decks-card'], 'two columns in the source: hero over the numbers, card over the decks');
     const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
-    assert.match(css, /@media \(min-width: 1001px\) \{ \.home-top \{ grid-template-columns: minmax\(0, 1fr\) 23.5rem; \} \}/);
+    assert.match(css, /@media \(min-width: 1001px\) \{\s*\.home-layout \{ grid-template-columns: minmax\(0, 1fr\) 23.5rem;/);
+    assert.match(css, /@media \(min-width: 1600px\) \{\s*\.home-layout \{ grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
   });
 
   test('?signin=failed says so on the card, and the address bar is cleaned', async () => {
@@ -524,7 +526,7 @@ describe('the home cards’ look', () => {
   test('the interface scales with one root size on wide screens, in rem, so nothing that measures the page sees a zoom', () => {
     assert.match(css, /^html \{ font-size: clamp\(100%, [^;]*120%\); \}/m);
     assert.ok(!/(^|[^-\w])zoom\s*:/.test(css), 'no CSS zoom');
-    assert.match(rule('.main'), /max-width: 70rem/);
+    assert.match(rule('.main'), /max-width: 100rem/);
   });
 });
 
