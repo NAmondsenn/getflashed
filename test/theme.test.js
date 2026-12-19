@@ -63,3 +63,15 @@ test('old colours and removed tokens are gone', () => {
   }
   assert.ok(!/var\(--ink/.test(css) && !/--ink/.test(css), '--ink');
 });
+
+test('current and pressed ghost buttons are told apart by the soft green', () => {
+  const m = css.match(/\.btn\.current, \.btn\[aria-pressed="true"\] \{([^}]*)\}/);
+  assert.ok(m, 'rule covers .current and aria-pressed');
+  assert.match(m[1], /background: var\(--accent-soft\)/);
+  assert.match(m[1], /color: var\(--accent-soft-text\)/);
+});
+
+test('the suggested grade ring is visible on every grade, including Good', () => {
+  assert.match(css, /\.rating-3\.suggested \{[^}]*var\(--accent\)/);
+  assert.match(css, /\.rating-btn\.suggested \{[^}]*currentColor/);
+});
