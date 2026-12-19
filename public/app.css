@@ -363,7 +363,7 @@ body {
 .study-header { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; width: 100%; max-width: 73.75rem; margin: 0 auto; padding: 1rem 2rem; }
 .study-header .back-btn { flex: none; gap: 0.375rem; font-size: 0.9375rem; font-weight: 600; color: var(--text); white-space: nowrap; }
 .study-session { flex: 1 1 17.5rem; min-width: 0; display: flex; align-items: center; gap: 0.875rem; }
-.study-session-name { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.875rem; font-weight: 600; }
+.study-session-name { max-width: 12rem; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 0.875rem; font-weight: 600; line-height: 1.3; }
 .study-count { flex: none; font-size: 0.875rem; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .study-count b { color: var(--text); font-weight: 700; }
 .study-mode-badge { flex: none; font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.6px; color: var(--accent-soft-text); background: var(--accent-soft); padding: 0.1875rem 0.5625rem; border-radius: 0.25rem; font-weight: 600; }
@@ -378,10 +378,13 @@ body {
 .study-tool:disabled { opacity: 0.45; cursor: default; }
 
 /* The content lines up with the card; the extras' own parts sit in this column, grades before the explain button. */
-.study-content { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 3rem 2rem 4rem; gap: 1.75rem; }
+.study-content { --study-gap: 1.75rem; flex: 1; display: flex; flex-direction: column; align-items: center; padding: 3rem 2rem 4rem; gap: var(--study-gap); }
 .study-content > * { width: 100%; max-width: 45rem; min-width: 0; }
-.study-content > .card-hint, .study-content > .explain-btn { width: auto; }
+.study-content > .card-hint { width: auto; }
 .study-extras { display: contents; }
+/* display: contents frees the extras from the column, so they get the card's width themselves. */
+.study-extras > * { width: 100%; max-width: 45rem; margin-inline: auto; }
+.study-extras > .explain-btn { width: auto; }
 .study-content .explain-btn, .study-content .explanation { order: 2; }
 
 .card-flip-container { perspective: 68.75rem; cursor: pointer; }
@@ -401,9 +404,9 @@ body {
 .card-face:hover { border-color: var(--border-hover); }
 .card-face-back { transform: rotateY(180deg); }
 .card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.25rem 0.75rem; font-size: 0.8125rem; font-weight: 600; color: var(--text-2); }
-.card-meta-deck { display: flex; align-items: center; gap: 0.5rem; min-width: 0; max-width: 100%; }
-.card-meta-deck .sq { flex: none; width: 0.625rem; height: 0.625rem; border-radius: 0.1875rem; background: var(--surface-3); }
-.card-meta-deck-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-meta-deck { display: flex; align-items: flex-start; gap: 0.5rem; min-width: 0; max-width: 100%; }
+.card-meta-deck .sq { flex: none; margin-top: 0.25rem; width: 0.625rem; height: 0.625rem; border-radius: 0.1875rem; background: var(--surface-3); }
+.card-meta-deck-name { min-width: 0; overflow-wrap: anywhere; line-height: 1.3; }
 .card-meta-status { font-weight: 500; color: var(--text-3); }
 /* The side's name is for screen readers; the card itself says it by what it shows. */
 .card-face-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -412,7 +415,8 @@ body {
 .card-face-back .card-face-text { font-size: 1.25rem; font-weight: 400; line-height: 1.6; letter-spacing: 0; }
 .card-face .katex-display { overflow-x: auto; overflow-y: hidden; text-align: left; }
 
-.study-content > .card-hint:has(~ .rating-buttons) { order: 1; height: 0; align-items: flex-start; }   /* sits in the grades' hidden place, so the grades come right under the card once it turns */
+.study-content > .card-hint { order: 1; margin-block: calc(var(--study-gap) * -0.4); }   /* a quiz's hint goes under the options, so the options sit right under the card */
+.study-content > .card-hint:has(~ .rating-buttons) { order: 1; height: 0; align-items: flex-start; margin-block: 0 calc(var(--study-gap) * -1); }   /* sits in the grades' hidden place, so the grades come right under the card once it turns */
 .card-hint { font-size: 0.7812rem; color: var(--text-3); display: flex; align-items: center; gap: 0.3125rem; transition: opacity 0.2s; }
 kbd { background: var(--surface-2); border: 1px solid var(--border-hover); border-radius: 0.25rem; padding: 1px 0.375rem; font-family: var(--mono); font-size: 0.6875rem; color: var(--text-2); }
 
@@ -1041,6 +1045,8 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .study-prompt-btn:hover:not(:disabled) { background: var(--border-hover); }
 .study-prompt-btn:disabled { opacity: .5; cursor: default; }
 .study-prompt-btn.is-primary { background: var(--accent); color: var(--on-accent); }
+.btn.explain-btn { height: 2.5rem; padding: 0 1rem; background: transparent; color: var(--text-2); font-size: 0.875rem; }
+.btn.explain-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
 .study-prompt-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
 /* While studying the single-deck card never offers itself fixed over the card or the grades (a many-decks session has its own row). */
 body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
@@ -1062,10 +1068,10 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
   .study-header-right { gap: 0.25rem; }
   .study-tool { width: 2.75rem; height: 2.75rem; padding: 0; border-radius: var(--r); }
   .tool-label { display: none; }
-  .study-content { padding: 0.75rem 1rem 1rem; gap: 1rem; }
+  .study-content { --study-gap: 1rem; padding: 0.75rem 1rem 1rem; }
   /* While studying there is no bar, and a fixed pill could sit over the grades of a long card: it follows the page's end instead,
      in the bottom of the first screen when the card is short, below the buttons when it is long. */
-  .study-view { min-height: calc(100vh - 4.5rem); }
+  .study-view { min-height: calc(100vh - 4.5rem); min-height: calc(100svh - 4.5rem); }
   body:has(.study-view) .tidal { position: static; align-items: flex-end; padding: 0.5rem 1rem calc(1rem + env(safe-area-inset-bottom)); }
   .card-face { min-height: 12rem; padding: 1.125rem 1.25rem 1.25rem; gap: 0.875rem; }
   .card-face-text, .card-face-question { font-size: 1.375rem; }

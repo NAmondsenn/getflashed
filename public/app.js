@@ -1927,7 +1927,7 @@ function studyExtras(s) {
     if (explanation) box.appendChild(renderRich(h('div', { cls: 'explanation', role: 'region', 'aria-label': 'Explanation' }), explanation));
     else box.appendChild(h('button', { cls: 'btn btn-ghost btn-sm explain-btn', disabled: s.explaining, 'data-key': 'study-explain',
       title: 'Ask the AI why this is the answer (X)', onclick: () => A.explain() },
-      h('span', { html: I.sparkles }), s.explaining ? 'Explaining…' : 'Explain this answer'));
+      s.explaining ? 'Explaining…' : 'Explain this answer'));
   }
   return box;
 }
@@ -2820,13 +2820,13 @@ function viewStudy() {
   const swapped = !cloze && ((card.template === 'reverse' && card.ord === 1) !== !!s.reverse);
   const questionLabel = cloze ? `Cloze ${card.ord + 1}` : swapped ? 'Back' : 'Front';
   const answerLabel   = cloze ? 'Answer' : swapped ? 'Front' : 'Back';
-  const remaining = new Set([card.id, ...s.queue.map(c => c.id)]).size;
   const pct = s.total ? (s.done / s.total) * 100 : 0;
   const answeredAt = Date.now();
 
   const wrap = h('div', { cls: 'study-view fade-in' });
   const count = Math.min(s.done + 1, Math.max(s.total, 1));
-  const tool = (key, label, aria, icon, extra = {}) => h('button', { cls: `study-tool${extra.current ? ' current' : ''}`, type: 'button', 'aria-label': aria, title: extra.title ?? aria,
+  // The accessible name is the visible label (WCAG 2.5.3); the longer words and the key go in the tooltip.
+  const tool = (key, label, tip, icon, extra = {}) => h('button', { cls: `study-tool${extra.current ? ' current' : ''}`, type: 'button', 'aria-label': label, title: tip,
     'data-key': key, disabled: extra.disabled, onclick: extra.onclick, ...(extra.pressed != null ? { 'aria-pressed': String(extra.pressed) } : {}) },
     h('span', { html: icon }), h('span', { cls: 'tool-label' }, label));
   wrap.appendChild(h('header', { cls: 'study-header' },

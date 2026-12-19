@@ -539,7 +539,8 @@ describe('the study screen in look A', () => {
     assert.equal(byKey['study-edit'].textContent.trim(), 'Edit');
     assert.equal(byKey['study-undo'].textContent.trim(), 'Undo');
     for (const t of tools) {
-      assert.ok(t.getAttribute('aria-label'), `${t.getAttribute('data-key')} has an aria-label`);
+      assert.equal(t.getAttribute('aria-label'), t.textContent.trim(), 'the accessible name is the visible label');
+      assert.ok(t.getAttribute('title').length > t.textContent.trim().length, 'the longer words are the tooltip');
       assert.ok(t.querySelector('.tool-label'), 'and a label that phones hide');
     }
     await page.click(byKey['study-typing']);
@@ -614,6 +615,19 @@ describe('the study screen in look A', () => {
     assert.match(block('.study-prompt-select'), /background: var\(--surface-2\)/);
     assert.match(block('.study-prompt-select'), /border-radius: var\(--r\)/);
     assert.match(block('.study-prompt-btn'), /border-radius: var\(--r\)/);
+  });
+
+  test('the extras keep to the card column, the explain button is plain, and the hint leaves the gap alone', async () => {
+    assert.match(css, /\.study-extras > \* \{ width: 100%; max-width: 45rem; margin-inline: auto; \}/);
+    assert.ok(!/\.study-content > \.explain-btn/.test(css), 'no dead selector');
+    assert.match(css, /\.btn\.explain-btn \{[^}]*background: transparent/);
+    assert.match(css, /card-hint:has\(~ \.rating-buttons\) \{[^}]*margin-block: 0 calc\(var\(--study-gap\) \* -1\)/);
+    assert.match(css, /min-height: calc\(100svh - 4\.5rem\)/);
+    assert.ok(!/card-meta-deck-name \{[^}]*nowrap/.test(css) && !/study-session-name \{[^}]*nowrap/.test(css), 'deck names wrap');
+    const page = await startAll();
+    await page.press(' ');
+    const ex = page.$('.explain-btn');
+    assert.ok(ex && !ex.querySelector('svg') && ex.textContent.trim() === 'Explain this answer');
   });
 
   test('on phones the Tidal pill follows the page while studying, so it never covers a grade or the card text', () => {
