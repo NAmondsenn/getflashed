@@ -105,7 +105,7 @@ describe('the tabs, signed in', () => {
     assert.deepEqual(tabsOf((await signedIn('#/stats')).$('.tabs')), only('Stats'));
     assert.deepEqual(tabsOf((await signedIn('#/exams')).$('.tabs')), only('Exams'));
     const page = await signedIn('');
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     assert.equal(page.eval('state.view'), 'deck');
     assert.deepEqual(tabsOf(page.$('.tabs')), only('Decks'));
   });
@@ -131,7 +131,7 @@ describe('the phone tab bar', () => {
   test('is there on home, and gone while studying', async () => {
     const page = await signedOut();
     assert.ok(page.$('.tabbar'));
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     assert.ok(page.$('.tabbar'), 'a deck page has it');
     await page.click('[data-key="btn-study"]');
     assert.equal(page.eval('state.view'), 'study');

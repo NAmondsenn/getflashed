@@ -123,17 +123,19 @@ describe('the tick on the exams page', () => {
   });
 });
 
-describe('the home banner', () => {
-  test('names the next exam or coursework that is not done', async () => {
+describe('the home “Coming up” card', () => {
+  test('names the next exams and coursework that are not done, soonest first, at most three', async () => {
     const { page } = await boot({ exams: EXAMS, hash: '' });
-    assert.match(page.$('.exam-banner-name').textContent, /Networks exam/);
-    const again = await boot({ exams: [exam('c1', 'Lab report', 'coursework', 1, { doneAt: Date.now() }), exam('e1', 'Networks exam', 'exam', 9),
-      exam('c2', 'Essay', 'coursework', 3)], hash: '' });
-    assert.match(again.page.$('.exam-banner-name').textContent, /Next: Essay/);
+    assert.match(page.$('.coming-card').textContent, /Networks exam/);
+    const many = await boot({ exams: [exam('c1', 'Lab report', 'coursework', 1, { doneAt: Date.now() }), exam('e1', 'Networks exam', 'exam', 9),
+      exam('c2', 'Essay', 'coursework', 3), exam('c3', 'Poster', 'coursework', 4), exam('c4', 'Quiz', 'exam', 5)], hash: '' });
+    assert.deepEqual(many.page.$$('.coming-name').map(n => n.textContent), ['Essay', 'Poster', 'Quiz']);
   });
 
-  test('has no banner when everything left is done', async () => {
+  test('says so, with a link to Exams, when everything left is done', async () => {
     const { page } = await boot({ exams: [exam('c1', 'Lab report', 'coursework', 1, { doneAt: Date.now() })], hash: '' });
-    assert.equal(page.$('.exam-banner'), null);
+    assert.equal(page.$$('.coming-item').length, 0);
+    assert.match(page.$('.coming-card').textContent, /No exams yet/);
+    assert.equal(page.$('.coming-card a').getAttribute('href'), '#/exams');
   });
 });

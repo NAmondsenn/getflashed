@@ -4,6 +4,7 @@ let state = {
   user: null,
   decks: [],
   stats: null,
+  homeStudy: null,          // the first card of the study queue: { deckId, front }, for the home page's hero card
   exams: [],
   settings: null,
   activeDeck: null,         // { ...deck, cards: [...] | null }
@@ -512,7 +513,13 @@ async function route() {
     return go(deckId ? paths.deck(deckId) : paths.home, { replace: true });
   }
   // Leaving a session: counts and the deck's cards are reloaded once its answers are saved.
-  if (state.study) { state.study = null; reviewSync.flush(3000).then(() => refreshCounts()); }
+  if (state.study) { state.study = null; reviewSync.flush(3000).then(async () => {
+    await refreshCounts();
+    // The hero's card was the first of the old queue: ask again now the answers are in.
+    if (state.view !== 'home') return;
+    const homeStudy = await loadHomeStudy();
+    if (state.view === 'home' && !state.study) { state.homeStudy = homeStudy; render(); }
+  }); }
   if ((m = path.match(/^\/deck\/([\w-]+)$/))) return showDeck(m[1]);
   state.activeDeck = null;
   state.view = path === '/exams' ? 'exams' : path === '/stats' ? 'stats' : 'home';
@@ -1659,7 +1666,7 @@ function signedOut({ expired = false } = {}) {
   pendingDeletes.clear();
   reviewSync.unload();
   waiter?.stop();
-  Object.assign(state, { user: null, waiting: null, decks: [], stats: null, exams: [], activeDeck: null, study: null, view: 'loading',
+  Object.assign(state, { user: null, waiting: null, decks: [], stats: null, homeStudy: null, exams: [], activeDeck: null, study: null, view: 'loading',
     signinMessage: expired ? 'You’ve been signed out. Sign in again to carry on.' : null, overlay: null, settings: null, modal: null, menuOpen: false, statsDetail: null, statsError: null,
     cardView: null, focusCardId: null, searchQuery: '', searchResults: { decks: [], cards: [] }, searchLoading: false });
   history.replaceState(null, '', '#/');
@@ -1919,11 +1926,11 @@ async function loadHome() {
   render();
   try {
     reviewSync.load(state.user.id);   // send any answers saved while offline last time
-    const [decks, stats, exams, settings] = await Promise.all([
+    const [decks, stats, exams, settings, homeStudy] = await Promise.all([
       api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'),
-      api.get('/api/settings').catch(() => ({ newPerDay: 20 })),
+      api.get('/api/settings').catch(() => ({ newPerDay: 20 })), loadHomeStudy(),
     ]);
-    Object.assign(state, { decks, stats, exams, settings });
+    Object.assign(state, { decks, stats, exams, settings, homeStudy });
     state.view = 'home';
     await route();
   } catch (e) {
@@ -2084,11 +2091,11 @@ async function startDemo() {
   render();
   try {
     // All of it answered in the page, except which sign-in buttons Tidal offers.
-    const [decks, stats, exams, settings, options] = await Promise.all([
+    const [decks, stats, exams, settings, options, homeStudy] = await Promise.all([
       api.get('/api/decks'), api.get('/api/stats'), api.get('/api/exams'), api.get('/api/settings'),
-      api.get('/api/auth-options').catch(() => null),
+      api.get('/api/auth-options').catch(() => null), loadHomeStudy(),
     ]);
-    Object.assign(state, { decks, stats, exams, settings, googleOffered: options?.google === true, view: 'home' });
+    Object.assign(state, { decks, stats, exams, settings, homeStudy, googleOffered: options?.google === true, view: 'home' });
     await route();
   } catch (e) {
     state.view = 'error';
@@ -2269,33 +2276,161 @@ document.addEventListener('click', e => {
   if (state.menuOpen && !e.target.closest?.('.menu-wrap')) closeMenu(false);
 });
 
-function statsStrip() {
-  const s = state.stats;
-  if (!s) return null;
-  const sparkline = buildSparkline(s.sparkline || []);
-  return h('section', { cls: 'stats-strip', 'aria-label': 'Your progress' },
-    h('div', { cls: 'stat-cell' },
-      h('div', { cls: 'stat-cell-label' }, 'Streak'),
-      h('div', { cls: 'stat-cell-value accent' }, String(s.streak)),
-      h('div', { cls: 'stat-cell-sub' }, s.streak === 0 ? 'Start one today' : s.streak === 1 ? 'day' : 'days'),
-    ),
-    h('div', { cls: 'stat-cell' },
-      h('div', { cls: 'stat-cell-label' }, 'Due Now'),
-      h('div', { cls: `stat-cell-value${s.dueNow > 0 ? ' amber' : ''}` }, String(s.dueNow)),
-      h('div', { cls: 'stat-cell-sub' }, s.newToday > 0 ? `+ ${s.newToday} new today` : s.dueNow === 0 ? 'All caught up' : 'reviews waiting'),
-    ),
-    h('div', { cls: 'stat-cell' },
-      h('div', { cls: 'stat-cell-label' }, 'Reviews Today'),
-      h('div', { cls: 'stat-cell-value' }, String(s.reviewsToday)),
-      h('div', { cls: 'stat-cell-sub' }, `${s.totalReviews} all-time`),
-      sparkline,
-    ),
-    h('div', { cls: 'stat-cell' },
-      h('div', { cls: 'stat-cell-label', title: 'Share of answers in the last 7 days not marked Again' }, 'Accuracy (7d)'),
-      h('div', { cls: 'stat-cell-value' }, s.accuracy == null ? 'None yet' : `${s.accuracy}%`),
-      h('div', { cls: 'stat-cell-sub' }, `${s.newCards} not yet studied`),
-    ),
-  );
+// ── Home page numbers ──────────────────────────────────────────────────────
+// What the home page says about today, worked out once so no part of it can divide by zero or show NaN. `week` is the
+// last seven days of the sparkline (padded with zeros at the front), oldest first, today last.
+function homeNumbers(stats, decks = state.decks) {
+  const s = stats || {};
+  const n = v => (Number.isFinite(v) && v > 0 ? v : 0);
+  const due = n(s.dueNow), fresh = n(s.newToday), done = n(s.reviewsToday);
+  const toGo = due + fresh, total = done + toGo;
+  const spark = (Array.isArray(s.sparkline) ? s.sparkline : []).map(n);
+  const week = [...Array(Math.max(0, 7 - spark.length)).fill(0), ...spark].slice(-7);
+  const busy = d => { const t = deckTotals(d); return t.dueCount + t.learningCount + t.newCount > 0; };
+  return {
+    toGo, due, fresh, done, total,
+    pct: total ? Math.round(100 * done / total) : 0,
+    deckCount: decks.filter(d => !d.parentId || !decks.some(p => p.id === d.parentId)).filter(busy).length,
+    week, weekSum: week.reduce((a, b) => a + b, 0), weekDays: week.filter(v => v > 0).length,
+  };
+}
+
+// The first card of the study queue, for the card on the hero: { deckId, front } or null. Asked once per home load, with
+// the decks and stats; if it fails or the queue is empty the hero simply has no question on it.
+async function loadHomeStudy() {
+  try {
+    const q = await api.get('/api/study');
+    const hidden = hiddenIds();
+    const first = (q.cards || []).find(c => !hidden.has(c.id) && !hidden.has(c.deckId));
+    return first ? { deckId: first.deckId, front: String(first.front ?? '') } : null;
+  } catch { return null; }
+}
+
+const DAY_LETTERS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+
+// The ring: the share of today's reviews done, SVG drawn here from numbers only.
+function progressRing(nums) {
+  const C = 2 * Math.PI * 40;
+  const svg = `<svg width="96" height="96" viewBox="0 0 96 96" aria-hidden="true" focusable="false"><circle class="ring-track" cx="48" cy="48" r="40" fill="none" stroke-width="10"/><circle class="ring-bar" cx="48" cy="48" r="40" fill="none" stroke-width="10" stroke-linecap="round" stroke-dasharray="${(C * nums.pct / 100).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 48 48)"/><text x="48" y="54" text-anchor="middle" class="ring-label">${nums.pct}%</text></svg>`;
+  return h('span', { cls: 'ring', role: 'img', 'aria-label': `${nums.done} of ${nums.total} reviews done today`, html: svg });
+}
+
+function weekBars(nums) {
+  const max = Math.max(1, ...nums.week);
+  const today = new Date();
+  const days = nums.week.map((v, i) => ({ v, letter: DAY_LETTERS[new Date(today.getFullYear(), today.getMonth(), today.getDate() - (6 - i)).getDay()], now: i === 6 }));
+  return h('div', { cls: 'week-chart', role: 'img', 'aria-label': `Reviews per day this week, oldest first: ${nums.week.join(', ')}` },
+    h('div', { cls: 'week-bars' }, ...days.map(d => h('div', { cls: 'week-col' },
+      h('div', { cls: `week-bar${d.now ? ' today' : ''}${d.v ? '' : ' empty'}`, style: `height:${d.v ? Math.max(8, Math.round(100 * d.v / max)) : 6}%` })))),
+    h('div', { cls: 'week-days' }, ...days.map(d => h('span', { cls: d.now ? 'today' : '' }, d.letter))));
+}
+
+const rightText = s => (s.accuracy == null ? null : `${s.accuracy}%`);
+
+// Wide screens: ring, week and totals as three cards. Phones: one compact card of three numbers (see Phone mock).
+function homeStats(s, nums) {
+  const right = rightText(s);
+  const big = (value, label) => h('div', {}, h('div', { cls: 'tot-value' }, value), h('div', { cls: 'tot-label' }, label));
+  return [
+    h('section', { cls: 'home-stats', 'aria-label': 'Your progress' },
+      h('div', { cls: 'stat-card stat-today' },
+        progressRing(nums),
+        h('div', { cls: 'stat-today-text' },
+          h('div', { cls: 'eyebrow' }, 'Today'),
+          h('div', { cls: 'stat-today-big' }, String(nums.done), h('span', {}, ` / ${plural(nums.total, 'review')}`)),
+          right ? h('div', { cls: 'stat-right' }, `${right} right this week`) : h('div', { cls: 'stat-right none' }, 'No answers this week yet'))),
+      h('div', { cls: 'stat-card stat-week' },
+        h('div', { cls: 'eyebrow' }, 'This week'),
+        weekBars(nums),
+        h('div', { cls: 'stat-week-sum' }, h('b', {}, String(nums.weekSum)), ` ${nums.weekSum === 1 ? 'review' : 'reviews'} · studied `, h('b', {}, `${nums.weekDays} of 7`), ' days')),
+      h('div', { cls: 'stat-card stat-totals' },
+        big(plural(s.streak ?? 0, 'day'), 'Streak'),
+        big(String(s.totalReviews ?? 0), 'Reviews in all'),
+        big(String(s.totalCards ?? 0), `Cards in ${plural(state.decks.length, 'deck')}`),
+        big(String(nums.due), 'Due now'))),
+    h('section', { cls: 'stat-card stats-compact', 'aria-label': 'Your progress' },
+      big(String(s.streak ?? 0), 'Day streak'),
+      big(String(nums.done), 'Reviews today'),
+      h('div', {}, h('div', { cls: `tot-value${right ? ' good' : ''}` }, right ?? 'None yet'), h('div', { cls: 'tot-label' }, 'Right this week'))),
+  ];
+}
+
+// The hero: the green panel with the tilted card, and the numbers beside it.
+function homeHero(s, nums) {
+  const hs = state.homeStudy;
+  const deck = hs ? deckById(hs.deckId) : null;
+  const subject = deck ? (ancestorsOf(deck)[0] ?? deck) : null;
+  const front = hs ? plainText(hs.front).slice(0, 400) : '';
+  const start = () => A.startStudy(null);
+  const done = nums.toGo === 0;
+  const panel = done ? null : h('div', { cls: 'hero-panel' },
+    h('span', { cls: 'hero-card-back', 'aria-hidden': 'true' }),
+    h('button', { cls: 'hero-card', type: 'button', onclick: start },
+      deck ? h('span', { cls: 'hero-card-deck' }, h('span', { cls: 'sq', style: subject && isDeckColor(subject.color) ? `background:${subject.color}` : '' }), h('span', { cls: 'hero-card-deck-name' }, deck.name)) : null,
+      front ? h('span', { cls: 'hero-card-front' }, front) : null,
+      h('span', { cls: 'hero-card-lines', 'aria-hidden': 'true' }, h('i'), h('i'))));
+  const parts = [nums.due ? `${nums.due} to review` : null, nums.fresh ? `${nums.fresh} new` : null].filter(Boolean).join(' and ');
+  const line = done
+    ? (nums.done ? `You’ve done ${plural(nums.done, 'review')} today. Cards come back here when they’re ready.` : 'Nothing is due right now. Cards come back here when they’re ready.')
+    : `${parts} across ${plural(nums.deckCount, 'deck')}.`;
+  return h('section', { cls: `home-hero${done ? ' is-done' : ''}`, 'aria-label': done ? 'All caught up' : 'Ready to study' },
+    panel,
+    h('div', { cls: 'hero-text' },
+      h('div', { cls: 'eyebrow' }, done ? 'Today' : 'Ready to study'),
+      h('h2', {}, done ? 'All caught up' : `${plural(nums.toGo, 'card')} today`),
+      h('p', { cls: 'hero-line' }, line, done ? null : h('span', { cls: 'hero-more' }, ' Cards you get wrong come back sooner.')),
+      nums.total ? h('div', { cls: 'hero-bar', role: 'progressbar', 'aria-label': `${nums.done} of ${nums.total} reviews done today`, 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(nums.pct) },
+        h('i', { style: `width:${nums.pct}%` })) : null,
+      nums.total ? h('div', { cls: 'hero-meta' }, h('span', {}, h('b', {}, String(nums.done)), ` of ${nums.total} reviews today`),
+        h('span', {}, s.streak > 0 ? `${s.streak}-day streak` : 'No streak yet')) : null,
+      done ? null : h('div', { cls: 'hero-actions' }, h('button', { cls: 'btn btn-primary btn-lg', 'data-key': 'btn-study-all', onclick: start }, 'Study all decks'))));
+}
+
+// The card beside the hero for an approved account: the next few exams and coursework.
+function comingUpCard() {
+  const t = Date.now();
+  const next = state.exams.filter(e => examEnd(e) > t && !e.doneAt).sort((a, b) => a.examAt - b.examAt).slice(0, 3);
+  return h('section', { cls: 'coming-card', 'aria-labelledby': 'coming-title' },
+    h('h2', { id: 'coming-title' }, 'Coming up'),
+    next.length
+      ? h('ul', { cls: 'coming-list' }, ...next.map(ex => {
+        const c = examCountdown(ex);
+        return h('li', {}, h('a', { cls: 'coming-item', href: '#/exams' },
+          h('span', { cls: 'coming-main' }, h('span', { cls: 'coming-name' }, ex.name),
+            h('span', { cls: 'coming-when' }, c.live ? `Ends ${fmtTime(examEnd(ex))}` : (isCoursework(ex) ? 'Due ' : '') + fmtExamWhen(ex.examAt))),
+          h('span', { cls: `coming-count u${c.urgency}`, ...countdownAttrs(ex) }, h('span', { cls: 'countdown-main' }, c.main))));
+      }))
+      : h('div', { cls: 'coming-empty' }, h('p', {}, 'No exams yet'), h('a', { href: '#/exams' }, 'Go to Exams')));
+}
+
+// One deck on the home page: colour square, name, description, counts, a bar of how much has been studied and a button.
+// Sub-decks follow as smaller nested rows (no description or bar).
+function deckRow(deck, sub = false) {
+  const totals = deckTotals(deck);
+  const exam = sub ? null : examOf(deck);
+  const go = totals.dueCount + totals.newCount;
+  const studied = Math.max(0, Math.min(totals.cardCount, totals.cardCount - totals.newTotal));
+  const href = '#' + paths.deck(deck.id);
+  const kids = childDecks(deck.id);
+  const row = h('div', { cls: `deck-row${sub ? ' sub' : ''}` },
+    h('span', { cls: 'deck-sq', style: !sub && isDeckColor(deck.color) ? `background:${deck.color}` : '', 'aria-hidden': 'true' }),
+    h('div', { cls: 'deck-row-main' },
+      h('a', { cls: 'deck-row-name', href }, deck.name),
+      !sub && deck.description ? h('div', { cls: 'deck-row-desc' }, deck.description) : null,
+      exam ? examBadge(exam, 'in-row') : null),
+    h('div', { cls: 'deck-row-counts' },
+      h('span', {}, h('b', {}, String(totals.cardCount)), totals.cardCount === 1 ? ' card' : ' cards'),
+      h('span', { cls: 'sep', 'aria-hidden': 'true' }, '·'),
+      h('span', {}, h('b', {}, String(totals.newCount)), ' new'),
+      h('span', { cls: 'sep', 'aria-hidden': 'true' }, '·'),
+      h('span', { cls: totals.dueCount ? 'due' : '' }, h('b', {}, String(totals.dueCount)), ' due')),
+    sub ? null : h('div', { cls: 'deck-bar', role: 'img', 'aria-label': `${studied} of ${totals.cardCount} cards studied` },
+      h('i', { style: `width:${totals.cardCount ? Math.round(100 * studied / totals.cardCount) : 0}%` })),
+    go > 0
+      ? h('button', { cls: 'btn deck-study', type: 'button', 'aria-label': `Study ${go} in ${deck.name}`, onclick: () => A.startStudy(deck.id) }, 'Study', h('span', { cls: 'deck-study-n' }, ` ${go}`))
+      : h('a', { cls: 'btn btn-ghost deck-study', href, 'aria-label': `Open ${deck.name}` }, 'Open'));
+  return h('li', { cls: 'deck-item' }, row,
+    kids.length ? h('ul', { cls: 'deck-subs', 'aria-label': `Decks inside ${deck.name}` }, ...kids.map(k => deckRow(k, true))) : null);
 }
 
 // "12 new", "2 learning", "5 due" chips for a deck, skipping zeros.
@@ -2307,56 +2442,12 @@ function countChips(deck) {
   ].filter(Boolean);
 }
 
-function buildSparkline(values) {
-  if (!values.length) return null;
-  const W = 56, H = 22;
-  const max = Math.max(1, ...values);
-  const step = W / Math.max(1, values.length - 1);
-  const points = values.map((v, i) => `${(i * step).toFixed(1)},${(H - (v / max) * (H - 2) - 1).toFixed(1)}`).join(' ');
-  const svg = `<svg class="sparkline" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Answers per day, last 14 days"><polyline fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" points="${points}"/></svg>`;
-  const wrap = document.createElement('span');
-  wrap.innerHTML = svg;
-  return wrap.firstChild;
-}
-
 function examBadge(exam, extraCls = '') {
   const c = examCountdown(exam);
   return h('div', { cls: `deck-card-exam ${c.past ? 'past' : `u${c.urgency}`} ${extraCls}`, ...countdownAttrs(exam) },
     h('span', { html: I.calendar }),
     h('span', { cls: 'deck-card-exam-name' }, exam.name),
     h('span', { cls: 'deck-card-exam-count' }, c.main),
-  );
-}
-
-// A top-level deck on the home page, with counts for everything inside it and its sub-decks
-// listed underneath. With sub-decks the card can't itself be a link (links can't nest), so
-// a link covers it and the sub-deck links sit on top.
-function deckCard(deck) {
-  const totals = deckTotals(deck);
-  const exam = examOf(deck);
-  const kids = childDecks(deck.id);
-  const href = '#' + paths.deck(deck.id);
-  const subs = kids.length ? h('ul', { cls: 'subdeck-list', 'aria-label': `Decks inside ${deck.name}` }, ...kids.map(subdeckItem)) : null;
-  // The sub-decks and the exam badge sit above the counts row, which is last, so the chips line up across a row of cards.
-  const body = [
-    totals.dueCount > 0 ? h('span', { cls: 'deck-due-dot', title: 'Cards due' }) : null,
-    h('h3', { cls: 'deck-card-name' }, deckColorDot(deck), deck.name),
-    deck.description ? h('div', { cls: 'deck-card-desc' }, deck.description) : null,
-    subs,
-    exam ? examBadge(exam) : null,
-    h('div', { cls: 'deck-card-meta' },
-      h('div', { cls: 'deck-card-counts' },
-        h('span', { cls: 'deck-card-count' }, plural(totals.cardCount, 'card')),
-        ...countChips(totals),
-      ),
-      // The demo's sample decks have never been studied by the visitor, so they say nothing here until they are.
-      totals.lastStudied ? h('span', { cls: 'deck-card-when' }, fmtDate(totals.lastStudied)) : state.demo ? null : h('span', { cls: 'deck-card-when' }, 'Not studied'),
-    ),
-  ];
-  if (!kids.length) return h('a', { cls: 'deck-card', href }, ...body);
-  return h('div', { cls: 'deck-card has-subdecks' },
-    h('a', { cls: 'deck-card-cover', href, 'aria-label': deck.name }),
-    ...body,
   );
 }
 
@@ -2399,61 +2490,24 @@ function viewHome() {
     return wrap;
   }
 
-  main.appendChild(h('h1', { cls: 'visually-hidden' }, 'Your decks'));
-  // The demo's top: the card on the right on a wide screen, first on a phone; the numbers on the left. Others have no card.
-  let top = main;
-  if (state.demo) {
-    top = h('div', { cls: 'demo-top-main' });
-    main.appendChild(h('div', { cls: 'demo-top' },
-      h('section', { cls: 'demo-top-card' }, state.waiting ? waitingCard(state.waiting) : signInCard()), top));
-  }
-  const strip = statsStrip();
-  if (strip) top.appendChild(strip);
+  const s = state.stats || {};
+  const nums = homeNumbers(state.stats, decks);
+  main.appendChild(state.demo
+    ? h('div', { cls: 'home-head' }, h('div', { cls: 'eyebrow home-eyebrow' }, 'Example · made-up data'), h('h1', {}, 'GetFlashed'))
+    : h('h1', { cls: 'visually-hidden' }, 'GetFlashed'));
+  main.appendChild(h('div', { cls: 'home-top' },
+    homeHero(s, nums),
+    h('div', { cls: 'home-side' }, state.demo ? (state.waiting ? waitingCard(state.waiting) : signInCard()) : comingUpCard())));
+  main.appendChild(h('div', { cls: 'home-stats-wrap' }, ...homeStats(s, nums)));
 
-  const nextExam = nextUpcomingExam();
-  if (nextExam) {
-    const c = examCountdown(nextExam);
-    top.appendChild(h('a', { cls: `exam-banner${c.urgency === 1 ? ' urgent' : ''}`, href: '#/exams' },
-      h('div', { cls: 'exam-banner-left' },
-        h('div', { cls: 'exam-banner-icon', html: sized(`<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="1.6" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 9 L 20.5 9" stroke="currentColor" stroke-width="1.5"/><path d="M8 3 L 8 6 M 16 3 L 16 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`) }),
-        h('div', { cls: 'exam-banner-text' },
-          h('div', { cls: 'exam-banner-name' }, `${c.live ? 'Happening now' : 'Next'}: ${nextExam.name}`),
-          h('div', { cls: 'exam-banner-sub' },
-            (c.live ? `Ends ${fmtTime(examEnd(nextExam))}` : (isCoursework(nextExam) ? 'Due ' : '') + fmtExamWhen(nextExam.examAt)) + (nextExam.location ? ' · ' + nextExam.location : '')),
-        ),
-      ),
-      h('div', { cls: 'exam-banner-count', ...countdownAttrs(nextExam) },
-        h('span', { cls: 'countdown-main' }, c.main),
-      ),
-    ));
-  }
-
-  const ready = state.stats ? state.stats.dueNow + state.stats.newToday : 0;
-  if (ready > 0) {
-    const parts = [
-      state.stats.dueNow   ? plural(state.stats.dueNow, 'review') : null,
-      state.stats.newToday ? `${state.stats.newToday} new` : null,
-    ].filter(Boolean).join(' and ');
-    top.appendChild(h('div', { cls: 'review-banner' },
-      h('div', { cls: 'review-banner-text' },
-        h('div', { cls: 'review-banner-title' }, `Ready to study: ${parts}`),
-        h('div', { cls: 'review-banner-sub' }, 'One session across all your decks'),
-      ),
-      h('button', { cls: 'btn btn-primary btn-lg', onclick: () => A.startStudy(null) },
-        h('span', { html: I.play }), 'Study all decks'),
-    ));
-  }
-
-  main.appendChild(h('div', { cls: 'page-title' },
-    h('h2', {}, 'Your Decks'),
-    h('p', {}, plural(decks.length, 'deck')),
-    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-new-deck', onclick: () => openDeckModal(null) },
-      h('span', { html: I.plus }), 'New deck'),
-  ));
-
-  const grid = h('div', { cls: 'decks-grid' });
-  for (const deck of topDecks()) grid.appendChild(deckCard(deck));
-  main.appendChild(grid);
+  const list = h('ul', { cls: 'deck-list' });
+  for (const deck of topDecks()) list.appendChild(deckRow(deck));
+  main.appendChild(h('section', { cls: 'decks-card', 'aria-labelledby': 'decks-title' },
+    h('div', { cls: 'decks-card-head' },
+      h('h2', { id: 'decks-title' }, 'Your decks'),
+      h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-new-deck', onclick: () => openDeckModal(null) },
+        h('span', { html: I.plus }), 'New deck')),
+    list));
   wrap.appendChild(main);
   return wrap;
 }

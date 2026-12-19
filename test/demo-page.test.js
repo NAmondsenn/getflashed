@@ -19,7 +19,7 @@ async function boot(opts = {}) {
   return page;
 }
 const hrefs = el => el.querySelectorAll('a').map(a => a.getAttribute('href'));
-const deckCards = page => page.$$('.deck-card');
+const deckCards = page => page.$$('.decks-card .deck-row:not(.sub)');
 // Everything that must never happen, said once: no data route was asked.
 const noDataCalls = page => assert.deepEqual(page.dataCalls(), [], 'no request to a data route');
 // What the home page says about the first deck: its name, card count and the chips.
@@ -53,18 +53,14 @@ describe('signed out: the demo home', () => {
     assert.match(cards[2], /7 cards/);
     assert.match(cards[0], /\d+ new/);
     assert.match(cards[0], /\d+ due/);
-    assert.ok(page.$('.stats-strip'), 'the stats strip');
-    // The example numbers stand in for zeros; Due now is the real count, the same as the Ready to study strip says.
-    const tiles = [...page.$('.stats-strip').querySelectorAll('.stat-cell')].map(c => c.textContent);
-    assert.match(tiles[0], /Streak.*9.*days/);
-    assert.match(tiles[2], /Reviews Today.*24.*612 all-time/);
-    assert.match(tiles[3], /Accuracy \(7d\).*88%/);
+    // The example numbers stand in for zeros; Due now is the real count, the same as the hero says.
     const due = page.eval('state.stats.dueNow');
     assert.ok(due > 0);
-    assert.match(tiles[1], new RegExp(`Due Now${due}`));
-    assert.ok(page.$('.review-banner').textContent.includes(`${due} review`));
-    assert.ok(page.hasText('Your Decks'));
-    assert.ok(page.hasText('Study all decks'), 'the study banner a real user sees');
+    assert.ok(page.$('.home-hero').textContent.includes(`${due} to review`));
+    assert.match(page.$('.stat-totals').textContent, /9 days.*Streak.*612.*Reviews in all/);
+    assert.match(page.$('.stat-today').textContent, /88% right this week/);
+    assert.ok(page.hasText('Your decks'));
+    assert.ok(page.hasText('Study all decks'), 'the study button a real user sees');
     assert.ok(!page.hasText('Live preview'));
     assert.ok(page.$('.header'), 'the real header');
     noDataCalls(page);
@@ -117,14 +113,13 @@ describe('signed out: the demo home', () => {
 
   test('on desktop the home top is two columns: the card is the second, and comes first in the page for phones', async () => {
     const page = await boot();
-    const top = page.$('.demo-top');
+    const top = page.$('.home-top');
     assert.ok(top);
-    assert.ok(top.querySelector('.demo-top-card .signin-card'));
-    assert.ok(top.querySelector('.demo-top-main .stats-strip'));
-    assert.ok(top.querySelector('.demo-top-main .review-banner'));
-    assert.equal(top.children[0].classList.contains('demo-top-card'), true, 'the card first: top of the phone page');
+    assert.ok(top.querySelector('.home-side .signin-card'));
+    assert.ok(top.querySelector('.home-hero'));
+    assert.equal(top.children[0].classList.contains('home-hero'), true, 'the hero first, then the card: the phone order');
     const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
-    assert.match(css, /@media \(min-width: 901px\)[^{]*\{[^@]*\.demo-top \{ display: grid; grid-template-columns: minmax\(0, 1fr\) 22.5rem;/);
+    assert.match(css, /@media \(min-width: 1001px\) \{ \.home-top \{ grid-template-columns: minmax\(0, 1fr\) 23.5rem; \} \}/);
   });
 
   test('?signin=failed says so on the card, and the address bar is cleaned', async () => {
@@ -167,13 +162,13 @@ describe('signed out: the demo home', () => {
   test('a reload shows the untouched sample again', async () => {
     const first = await boot();
     const before = homeNumbers(first);
-    await first.click('.deck-card');
+    await first.click('.deck-row-name');
     await first.click('[data-key="btn-study"]');
     await gradeAll(first, '4');
     await first.click(first.button('Back to deck'));
     await first.click(first.button('GetFlashed: all decks'));
     assert.notDeepEqual(homeNumbers(first), before, 'the answers changed this page’s home');
-    assert.ok(first.$('.stats-strip').textContent.includes('Reviews Today'));
+    assert.ok(first.$('.stat-today').textContent.includes('reviews'));
     assert.ok(first.eval('state.stats.reviewsToday') > 24, 'the grades were added to the example count');
     const again = await boot();
     assert.deepEqual(homeNumbers(again), before);
@@ -195,16 +190,15 @@ describe('signed out: small things', () => {
 
   test('no tile shows a stray dot', async () => {
     const page = await boot();
-    const tiles = page.$$('.stat-cell').map(c => c.textContent);
-    assert.ok(tiles.some(t => t.includes('Accuracy (7d)88%')), tiles.join(' | '));
-    assert.ok(!page.$('.stats-strip').textContent.includes('·'));
-    await page.click('.deck-card');
+    assert.ok(page.$('.stat-today').textContent.includes('88% right this week'));
+    assert.ok(!page.$('.stat-totals').textContent.includes('·') && !page.$('.stat-today').textContent.includes('·'));
+    await page.click('.deck-row-name');
     assert.ok(!page.$('.stats-bar').textContent.includes('·'), 'the deck page’s tiles have no stray dot either');
   });
 
   test('the demo keeps its study choices in the page, not in the browser', async () => {
     const page = await boot();
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     await page.click('[data-key="btn-study"]');
     await page.click('[data-key="study-typing"]');
     assert.equal(page.eval('state.study.typing'), true, 'the choice works');
@@ -244,13 +238,13 @@ describe('an approved account leaves the demo', () => {
     assert.ok(page.fetches.some(f => f.url === '/api/decks'), 'the decks were really fetched');
     assert.ok(page.hasText('Real deck'));
     // The signed-in numbers are the server's, not the demo's examples.
-    const tiles = page.$('.stats-strip').textContent;
-    assert.ok(tiles.includes('Start one today') && tiles.includes('None yet') && tiles.includes('0 all-time'));
+    const tiles = page.$('.home-stats').textContent;
+    assert.ok(tiles.includes('0 days') && tiles.includes('No answers this week yet') && tiles.includes('Reviews in all'));
     assert.ok(!tiles.includes('612') && !tiles.includes('88%'));
     assert.ok(!page.hasText('The Solar System'), 'none of the sample');
     assert.equal(page.$('.header-signin'), null);
 
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     await page.click('[data-key="btn-study"]');
     await page.press(' ');
     await page.press('3');
@@ -266,7 +260,7 @@ describe('an approved account leaves the demo', () => {
 describe('signed out: studying the demo', () => {
   test('open a deck, browse its cards, study, flip, grade, see intervals and the summary, with no data request', async () => {
     const page = await boot();
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     assert.equal(page.location.hash, '#/deck/demo-deck-1');
     assert.ok(page.hasText('The Solar System'));
     assert.ok(page.hasText('Which planet is closest to the Sun?'), 'its cards are listed');
@@ -303,7 +297,7 @@ describe('signed out: studying the demo', () => {
   test('grading changes what the deck and home say, in this page only', async () => {
     const page = await boot();
     const before = page.eval('state.decks.map(d => [d.id, d.newTotal, d.dueCount])');
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     await page.click('[data-key="btn-study"]');
     await page.press(' ');
     await page.press('1');   // Again on the first card, whatever it is
@@ -320,7 +314,7 @@ describe('signed out: studying the demo', () => {
 
   test('undo takes the answer back in the demo too', async () => {
     const page = await boot();
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     await page.click('[data-key="btn-study"]');
     const first = page.eval('state.study.current.id');
     await page.press(' ');
@@ -335,7 +329,7 @@ describe('signed out: studying the demo', () => {
 
   test('practice, reverse and quiz run on the demo’s cards; the shuffle and answers stay in the page', async () => {
     const page = await boot();
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     await page.click(page.button('Practice all'));
     assert.equal(page.eval('state.view'), 'study');
     assert.equal(page.eval('state.study.practice'), true);
@@ -385,7 +379,7 @@ describe('signed out: what needs an account', () => {
 
   test('on a deck: add, bulk add, AI, sub-deck, edit, delete, export', async () => {
     const page = await boot();
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     for (const label of ['Add card', 'Bulk add', 'Generate with AI', 'Sub-deck', 'Edit']) {
       await promptAfter(page, () => page.click(page.button(label)));
     }
@@ -417,7 +411,7 @@ describe('signed out: what needs an account', () => {
 
   test('explain and edit while studying say so too', async () => {
     const page = await boot();
-    await page.click('.deck-card');
+    await page.click('.deck-row-name');
     await page.click('[data-key="btn-study"]');
     await promptAfter(page, () => page.click('[data-key="study-edit"]'));
     await page.press(' ');
@@ -459,18 +453,17 @@ describe('the page’s files', () => {
   });
 });
 
-describe('the deck cards’ look', () => {
+describe('the home cards’ look', () => {
   const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
   const rule = sel => css.split('\n').reduce((out, l, i, a) => out ?? (l.startsWith(sel + ' {') ? a.slice(i, i + a.slice(i).findIndex(x => x.includes('}')) + 1).join('\n') : null), null);
 
   test('are plain: no ruled lines, no margin line, and the same corners as the tiles and strips', () => {
-    const card = rule('.deck-card');
+    const card = rule('.decks-card');
     assert.ok(card && !/repeating-linear-gradient/.test(card), 'no ruled lines');
-    assert.ok(!/\.deck-card::before/.test(css), 'no margin line');
     assert.match(card, /border-radius: var\(--r-card\);/);
+    assert.match(rule('.stat-card'), /border-radius: var\(--r-card\);/);
     assert.match(rule('.stat-cell'), /border-radius: var\(--r-card\);/);
-    assert.match(rule('.review-banner'), /border-radius: var\(--r-card\);/);
-    assert.match(css, /\.demo-top-card \.auth-box \{[^}]*border-radius: var\(--r-card\)/);
+    assert.match(css, /\.home-side \.auth-box \{[^}]*border-radius: var\(--r-card\)/);
   });
 
   test('the interface scales with one root size on wide screens, in rem, so nothing that measures the page sees a zoom', () => {
