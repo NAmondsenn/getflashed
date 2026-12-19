@@ -82,6 +82,13 @@ describe('the header, signed out', () => {
     assert.ok(!texts.includes('Sign in') && !texts.includes('Create an account'));
   });
 
+  test('a declined account has no header sign-in links either', async () => {
+    const page = await signedOut({ me: { account: { ...USER, status: 'declined' } } });
+    const texts = page.$('header').querySelectorAll('a').map(a => a.textContent.trim());
+    assert.ok(!texts.includes('Sign in') && !texts.includes('Create an account'));
+    assert.ok(page.$('.waiting-card'));
+  });
+
   test('the tabs mark the page asked for: Stats and Exams in the demo too', async () => {
     const page = await signedOut();
     await page.click(page.$('.tabs a[href="#/stats"]'));
@@ -136,6 +143,9 @@ describe('the phone tab bar', () => {
     assert.match(phone, /\.tabs,[^{]*\{ display: none; \}/);
     assert.match(phone, /\.tabbar \{ display: flex; position: fixed;[^}]*height: 4\.5rem/);
     assert.match(css, /\n\.tabbar \{ display: none; \}/);
+    assert.match(css, /\.tabs \.tab\[aria-current="page"\] \{ background: var\(--accent-soft\); color: var\(--accent-soft-text\)/);
+    assert.ok(!css.includes('.tab[aria-current="page"]::after'));
+    assert.match(phone, /\.results-view \{[^}]*padding-bottom/);
     assert.match(phone, /\.main \{[^}]*padding-bottom/);
     assert.match(phone, /\.tidal \{[^}]*bottom: calc\(/);
   });

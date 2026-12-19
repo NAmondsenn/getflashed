@@ -83,11 +83,10 @@ body {
 .logo-text { position: relative; display: inline-block; color: var(--text); }
 .logo-mark, .logo-mark img { width: 2rem; height: 2rem; }
 .header-right { display: flex; gap: 0.5rem; align-items: center; margin-left: auto; }
-.tabs { display: flex; align-items: center; gap: 1.5rem; }
-.tabs .tab { position: relative; display: inline-flex; align-items: center; min-height: 2.75rem; font-size: 0.9375rem; color: var(--text-2); text-decoration: none; }
+.tabs { display: flex; align-items: center; gap: 0.25rem; }
+.tabs .tab { position: relative; display: inline-flex; align-items: center; min-height: 2.5rem; padding: 0 0.875rem; border-radius: var(--r); font-size: 0.9375rem; color: var(--text-2); text-decoration: none; }
 .tabs .tab:hover { color: var(--text); }
-.tabs .tab[aria-current="page"] { color: var(--text); font-weight: 600; }
-.tabs .tab[aria-current="page"]::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0.25rem; height: 2px; border-radius: 1px; background: var(--accent); }
+.tabs .tab[aria-current="page"] { background: var(--accent-soft); color: var(--accent-soft-text); font-weight: 600; }
 .tabbar { display: none; }
 .page-title h2 + p:not(:last-child) { margin-right: auto; }
 .header-username { font-size: 0.7812rem; color: var(--text-3); padding-right: 0.25rem; }
@@ -1009,6 +1008,13 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .study-prompt-btn.is-primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 @media print { .tidal, .study-prompt, .study-prompt.in-session { display: none; } }
 
+/* Medium widths: the header's room goes to the tabs; search is an icon and Create an account is on the card. */
+@media (max-width: 1000px) {
+  .header { gap: 1rem; }
+  .header-create, .header-search-trigger .search-label, .header-search-trigger .kbd-hint { display: none; }
+  .header-search-trigger { min-width: 2.75rem; min-height: 2.75rem; justify-content: center; padding: 0.4375rem; }
+}
+
 /* ── Phones: the tabs move to a bar at the bottom ─────────────────────── */
 @media (max-width: 640px) {
   .header { gap: 0.625rem; }
@@ -1019,6 +1025,7 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .tabbar .tab { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 2.75rem; font-size: 0.9375rem; color: var(--text-2); text-decoration: none; }
   .tabbar .tab[aria-current="page"] { color: var(--accent-soft-text); font-weight: 700; }
   .main { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
+  .results-view { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
   .tidal { bottom: calc(5.25rem + env(safe-area-inset-bottom)); }
   .study-prompt { bottom: calc(9rem + env(safe-area-inset-bottom)); }
   /* No bar while studying: the pill sits low, so the card and buttons keep clear of it. */
