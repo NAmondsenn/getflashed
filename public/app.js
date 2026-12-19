@@ -2198,32 +2198,33 @@ async function boot() {
   }
 }
 
-function buildHeader() {
-  // In the demo, Stats and Exams are pages that ask for an account, but the header still shows which one was asked for.
+// The three sections, as links: in the header on a wide screen, in the bottom bar on a phone (the stylesheet shows one).
+// In the demo, Stats and Exams are pages that ask for an account, but the tab still shows which one was asked for.
+function buildTabs(where) {
   const asked = state.view === 'needs-account' ? state.demoNeeds : null;
-  const onExams = state.view === 'exams' || asked === 'Exams / Coursework';
-  const onStats = state.view === 'stats' || asked === 'Stats';
+  const current = state.view === 'stats' || asked === 'Stats' ? 'Stats'
+    : state.view === 'exams' || asked === 'Exams / Coursework' ? 'Exams'
+    : 'Decks';
+  const tab = (label, href) => h('a', { cls: 'tab', href, 'aria-current': current === label ? 'page' : null }, label);
+  const links = [tab('Decks', '#/'), tab('Stats', '#/stats'), tab('Exams', '#/exams')];
+  return where === 'bar' ? h('nav', { cls: 'tabbar', 'aria-label': 'Sections' }, ...links) : h('nav', { cls: 'tabs', 'aria-label': 'Main' }, ...links);
+}
+
+function buildHeader() {
   return h('header', { cls: 'header' },
     h('a', { cls: 'logo', href: '#/', 'aria-label': 'GetFlashed: all decks' },
       h('span', { cls: 'logo-mark', html: LOGO_MARK }),
-      h('span', { cls: 'logo-text' }, 'Get', h('span', {}, 'Flashed'))),
-    h('nav', { cls: 'header-right', 'aria-label': 'Main' },
+      h('span', { cls: 'logo-text' }, 'GetFlashed')),
+    buildTabs('header'),
+    h('div', { cls: 'header-right' },
       h('button', { cls: 'header-search-trigger', onclick: () => openSearch(), 'aria-label': 'Search decks and cards', 'data-key': 'btn-search' },
         h('span', { html: I.search }),
-        h('span', { cls: 'search-label' }, 'Search decks and cards…'),
+        h('span', { cls: 'search-label' }, 'Search'),
         h('kbd', { cls: 'kbd-hint' }, `${cmdKey} K`),
       ),
-      h('a', { cls: `btn btn-ghost${onStats ? ' current' : ''}`, href: '#/stats', 'aria-current': onStats ? 'page' : null, 'aria-label': 'Stats' },
-        h('span', { html: I.chart }), h('span', { cls: 'btn-label' }, 'Stats')),
-      h('a', { cls: `btn btn-ghost${onExams ? ' current' : ''}`, href: '#/exams', 'aria-current': onExams ? 'page' : null, 'aria-label': 'Exams / Coursework', title: 'Exams / Coursework' },
-        h('span', { html: I.calendar }),
-        // The short label takes over on narrower screens, before the labels go altogether.
-        h('span', { cls: 'btn-label btn-label-full' }, 'Exams / Coursework'), h('span', { cls: 'btn-label btn-label-short' }, 'Exams')),
-      h('button', { cls: `btn ${state.demo ? 'btn-ghost header-demo-new' : 'btn-primary'}`, 'data-key': 'btn-new-deck', 'aria-label': 'New deck', onclick: () => openDeckModal(null) },
-        h('span', { html: I.plus }), h('span', { cls: 'btn-label' }, 'New deck')),
       // Signed out the way in is a full-page link; a waiting account has its card on home instead.
-      state.demo && !state.waiting ? h('a', { cls: 'btn btn-primary header-signin', href: AccountPage.signInHref('password'), 'aria-label': 'Sign in with Tidal' },
-        h('span', { cls: 'signin-full' }, 'Sign in with Tidal'), h('span', { cls: 'signin-short' }, 'Sign in')) : null,
+      state.demo && !state.waiting ? h('a', { cls: 'btn btn-ghost header-signin', href: AccountPage.signInHref('password') }, 'Sign in') : null,
+      state.demo && !state.waiting ? h('a', { cls: 'btn btn-primary header-create', href: AccountPage.signInHref('signup') }, AccountPage.CREATE_LABEL) : null,
       buildMenu(),
     ),
   );
@@ -2446,6 +2447,8 @@ function viewHome() {
   main.appendChild(h('div', { cls: 'page-title' },
     h('h2', {}, 'Your Decks'),
     h('p', {}, plural(decks.length, 'deck')),
+    h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-new-deck', onclick: () => openDeckModal(null) },
+      h('span', { html: I.plus }), 'New deck'),
   ));
 
   const grid = h('div', { cls: 'decks-grid' });
@@ -4145,6 +4148,8 @@ function render() {
   app.innerHTML = '';
   const views = { loading: viewLoading, error: viewError, 'needs-account': viewNeedsAccount, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
   app.appendChild((views[state.view] || viewHome)());
+  // The phone's tab bar: everywhere but the study screen and the screens before there is anything to go to.
+  if (!['study', 'loading', 'error'].includes(state.view)) app.appendChild(buildTabs('bar'));
   const modal = viewModal();
   if (modal) app.appendChild(modal);
   const so = viewSearchOverlay();

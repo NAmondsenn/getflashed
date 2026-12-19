@@ -68,7 +68,7 @@ body {
 
 /* ── Header ───────────────────────────────────────────────────────────── */
 .header {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; gap: 1.75rem;
   padding: 1.125rem max(2rem, calc((100% - 70rem) / 2 + 2rem)); border-bottom: 1px solid var(--border);   /* its content lines up with .main's */
   position: sticky; top: 0; background: rgba(14,16,20,0.92);
   backdrop-filter: blur(0.875rem); z-index: 10;
@@ -81,8 +81,15 @@ body {
 .logo-mark { width: 1.5rem; height: 1.5rem; flex-shrink: 0; display: inline-flex; }
 .logo-mark img { width: 100%; height: 100%; }
 .logo-text { position: relative; display: inline-block; color: var(--text); }
-.logo-text > span { color: var(--accent); }
-.header-right { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.logo-mark, .logo-mark img { width: 2rem; height: 2rem; }
+.header-right { display: flex; gap: 0.5rem; align-items: center; margin-left: auto; }
+.tabs { display: flex; align-items: center; gap: 1.5rem; }
+.tabs .tab { position: relative; display: inline-flex; align-items: center; min-height: 2.75rem; font-size: 0.9375rem; color: var(--text-2); text-decoration: none; }
+.tabs .tab:hover { color: var(--text); }
+.tabs .tab[aria-current="page"] { color: var(--text); font-weight: 600; }
+.tabs .tab[aria-current="page"]::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0.25rem; height: 2px; border-radius: 1px; background: var(--accent); }
+.tabbar { display: none; }
+.page-title h2 + p:not(:last-child) { margin-right: auto; }
 .header-username { font-size: 0.7812rem; color: var(--text-3); padding-right: 0.25rem; }
 .header-search-trigger {
   display: inline-flex; align-items: center; gap: 0.5rem;
@@ -388,8 +395,7 @@ kbd { background: var(--surface-2); border: 1px solid var(--border-hover); borde
   .demo-top-main .stat-cell { justify-content: center; }
 }
 .dialog-signin { margin-top: 0.25rem; }
-.header-signin { white-space: nowrap; }
-.header-signin .signin-short { display: none; }
+.header-signin, .header-create { white-space: nowrap; }
 .waiting-text { font-size: 0.875rem; line-height: 1.55; color: var(--text-2); margin-bottom: 0.375rem; }
 a.menu-item { text-decoration: none; }
 .menu .menu-item { white-space: nowrap; }
@@ -744,9 +750,6 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .btn-label { display: none; }
   .btn { min-height: 2.75rem; }
   .btn-icon { min-width: 2.75rem; justify-content: center; }
-  .header-demo-new { display: none; }   /* the demo's New deck only asks to sign in; the room goes to Sign in */
-  .header-signin .signin-full { display: none; }
-  .header-signin .signin-short { display: inline; }
   .header .btn { padding: 0.5rem 0.625rem; }
   .header-search-trigger .kbd-hint { display: none; }
   .stats-strip { gap: 0.5rem; }
@@ -1005,3 +1008,21 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .study-prompt-btn:disabled { opacity: .5; cursor: default; }
 .study-prompt-btn.is-primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 @media print { .tidal, .study-prompt, .study-prompt.in-session { display: none; } }
+
+/* ── Phones: the tabs move to a bar at the bottom ─────────────────────── */
+@media (max-width: 640px) {
+  .header { gap: 0.625rem; }
+  .tabs, .header-create, .header-search-trigger .search-label { display: none; }
+  .header-search-trigger { min-width: 2.75rem; min-height: 2.75rem; justify-content: center; padding: 0.4375rem; }
+  .tabbar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; height: 4.5rem; box-sizing: content-box;
+    padding-bottom: env(safe-area-inset-bottom); background: var(--surface); border-top: 1px solid var(--border); }
+  .tabbar .tab { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 2.75rem; font-size: 0.9375rem; color: var(--text-2); text-decoration: none; }
+  .tabbar .tab[aria-current="page"] { color: var(--accent-soft-text); font-weight: 700; }
+  .main { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
+  .tidal { bottom: calc(5.25rem + env(safe-area-inset-bottom)); }
+  .study-prompt { bottom: calc(9rem + env(safe-area-inset-bottom)); }
+  /* No bar while studying: the pill sits low, so the card and buttons keep clear of it. */
+  body:has(.study-view) .tidal { bottom: calc(1.125rem + env(safe-area-inset-bottom)); }
+  body:has(.study-view) .study-prompt { bottom: calc(4.75rem + env(safe-area-inset-bottom)); }
+  .study-content { padding-bottom: 5rem; }
+}

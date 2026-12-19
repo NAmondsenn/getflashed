@@ -70,12 +70,14 @@ describe('signed out: the demo home', () => {
     noDataCalls(page);
   });
 
-  test('has Sign in with Tidal in the header, a link and never a fetch', async () => {
+  test('has Sign in and Create an account links in the header, never a fetch', async () => {
     const page = await boot();
     const header = page.$('.header');
     const link = header.querySelector('.header-signin');
-    assert.ok(link, 'the header button');
+    assert.ok(link, 'the header link');
+    assert.equal(link.textContent, 'Sign in');
     assert.equal(link.getAttribute('href'), '/auth/start?via=password');
+    assert.equal(header.querySelector('.header-create').getAttribute('href'), '/auth/start?via=signup');
     assert.ok(!page.fetches.some(f => f.url.startsWith('/auth/')), 'nothing fetched from /auth');
     // The signed-in menu is not here: no account, no sign-out.
     assert.ok(!page.hasText('Signed in as'));
@@ -182,18 +184,11 @@ describe('signed out: the demo home', () => {
 });
 
 describe('signed out: small things', () => {
-  test('the header’s sign-in button has a compact “Sign in” for narrow screens, and the stylesheet switches to it', async () => {
+  test('the header keeps its sign-in and the page its New deck button, which is not in the header', async () => {
     const page = await boot();
-    const link = page.$('.header-signin');
-    assert.equal(link.getAttribute('aria-label'), 'Sign in with Tidal');
-    assert.equal(link.querySelector('.signin-full').textContent, 'Sign in with Tidal');
-    assert.equal(link.querySelector('.signin-short').textContent, 'Sign in');
-    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
-    const narrow = css.slice(css.indexOf('@media (max-width: 700px)'));
-    assert.match(narrow, /\.header-signin \.signin-full \{ display: none; \}/);
-    assert.match(narrow, /\.header-signin \.signin-short \{ display: inline; \}/);
-    assert.match(narrow, /\.header-demo-new \{ display: none; \}/, 'and the demo’s New deck gives up its room');
-    assert.ok(page.$('[data-key="btn-new-deck"]').classList.contains('header-demo-new'));
+    assert.equal(page.$('.header-signin').textContent, 'Sign in');
+    assert.equal(page.$('.header [data-key="btn-new-deck"]'), null);
+    assert.ok(page.$('main [data-key="btn-new-deck"]'));
     // The layout itself (scrollWidth at 320 to 430 px) needs a real browser; this harness has no layout. It was measured
     // in Chromium: scrollingElement.scrollWidth equalled the viewport at 320, 360, 390, 430 and 1200 px.
   });
@@ -407,8 +402,8 @@ describe('signed out: what needs an account', () => {
 
   test('Stats and Exams are pages that say so, with the sign-in choices', async () => {
     const page = await boot({ options: { google: true } });
-    for (const [label, hash] of [['Stats', '#/stats'], ['Exams / Coursework', '#/exams']]) {
-      await page.click(page.button(label));
+    for (const [label, hash] of [['Stats', '#/stats'], ['Exams', '#/exams']]) {
+      await page.click(page.$(`.tabs a[href="${hash}"]`));
       assert.equal(page.location.hash, hash);
       assert.ok(page.hasText(NEEDED), label);
       assert.ok(!page.hasText(CARD_FOOT), label + ': the foot line is gone');
