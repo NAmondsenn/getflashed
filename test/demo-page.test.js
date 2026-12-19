@@ -274,7 +274,7 @@ describe('signed out: studying the demo', () => {
     await page.press(' ');
     assert.equal(page.$('.rating-buttons').classList.contains('hidden'), false, 'flipped: the grades show');
     const labels = page.$$('.rating-btn').map(b => b.querySelector('.rating-label').textContent);
-    assert.deepEqual(labels, ['Again1', 'Hard2', 'Good3', 'Easy4']);
+    assert.deepEqual(labels, ['Again', 'Hard', 'Good', 'Easy']);
     const intervals = page.$$('.rating-interval').map(e => e.textContent);
     assert.equal(intervals.length, 4);
     assert.ok(intervals.every(t => /^\d+(\.\d+)?(m|h|d|mo|y)$/.test(t)), `next-interval labels: ${intervals}`);
@@ -486,5 +486,151 @@ describe('card content cannot carry styles', () => {
     assert.deepEqual([...seen[0].FORBID_ATTR], ['style']);
     assert.deepEqual([...seen[0].ADD_ATTR], ['target', 'rel']);
     assert.equal(maths, 1, 'KaTeX still runs');
+  });
+});
+
+describe('the study screen in look A', () => {
+  const startAll = async () => {
+    const page = await boot();
+    await page.click(page.button('Study all decks'));
+    assert.equal(page.eval('state.view'), 'study');
+    return page;
+  };
+  const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
+  // The declarations of the first rule that starts a line with exactly this selector.
+  const block = sel => {
+    const at = css.split('\n').findIndex(l => l.startsWith(sel + ' {'));
+    if (at < 0) return '';
+    const rest = css.split('\n').slice(at).join('\n');
+    return rest.slice(rest.indexOf('{') + 1, rest.indexOf('}'));
+  };
+  const squash = el => el.textContent.replace(/\s+/g, ' ').trim();
+
+  test('the header has a Decks link, the session name and a progress bar with "1 of N"', async () => {
+    const page = await startAll();
+    const head = page.$('.study-header');
+    const back = head.querySelector('a.back-btn');
+    assert.equal(back.textContent.trim(), 'Decks');
+    assert.equal(back.getAttribute('href'), '#/');
+    assert.equal(head.querySelector('.study-session-name').textContent.trim(), 'All decks');
+    const bar = head.querySelector('[role="progressbar"]');
+    assert.ok(bar, 'the progress bar is in the header');
+    assert.equal(bar.getAttribute('aria-valuenow'), '0');
+    const total = page.eval('state.study.total');
+    assert.equal(bar.getAttribute('aria-valuemax'), String(total));
+    assert.equal(squash(head.querySelector('.study-count')), `1 of ${total}`);
+  });
+
+  test('a deck session names the deck and still goes back to the deck', async () => {
+    const page = await boot();
+    await page.click('.deck-row-name');
+    await page.click('[data-key="btn-study"]');
+    const head = page.$('.study-header');
+    assert.equal(head.querySelector('.study-session-name').textContent.trim(), 'The Solar System');
+    assert.equal(head.querySelector('a.back-btn').textContent.trim(), 'Decks');
+    assert.equal(head.querySelector('a.back-btn').getAttribute('href'), '#/deck/demo-deck-1');
+  });
+
+  test('the tool buttons have visible labels and aria-labels, and keep their data-keys', async () => {
+    const page = await startAll();
+    const tools = page.$$('.study-header .study-tool');
+    const byKey = Object.fromEntries(tools.map(t => [t.getAttribute('data-key'), t]));
+    assert.equal(byKey['study-typing'].textContent.trim(), 'Type answer');
+    assert.equal(byKey['study-edit'].textContent.trim(), 'Edit');
+    assert.equal(byKey['study-undo'].textContent.trim(), 'Undo');
+    for (const t of tools) {
+      assert.ok(t.getAttribute('aria-label'), `${t.getAttribute('data-key')} has an aria-label`);
+      assert.ok(t.querySelector('.tool-label'), 'and a label that phones hide');
+    }
+    await page.click(byKey['study-typing']);
+    assert.equal(page.eval('state.study.typing'), true, 'the toggle still works');
+  });
+
+  test('the card names its deck and says New or Review with when it was last seen', async () => {
+    const page = await startAll();
+    const kind = page.eval('state.study.current.state');
+    const meta = page.$('.card-face .card-meta');
+    assert.ok(meta.querySelector('.card-meta-deck').textContent.trim().length > 0, 'the deck name');
+    const status = meta.querySelector('.card-meta-status').textContent.trim();
+    if (kind === 'new') assert.equal(status, 'New');
+    else assert.match(status, /^Review · last seen (.+ ago|yesterday|just now|on .+)$/);
+    assert.equal(page.$$('.card-face .card-meta').length, 2, 'both sides carry it');
+  });
+
+  test('last seen reads naturally', async () => {
+    const page = await startAll();
+    const say = ms => page.eval(`fmtSeen(Date.now() - ${ms})`);
+    assert.equal(say(10 * 1000), 'just now');
+    assert.equal(say(5 * 60000), '5 min ago');
+    assert.equal(say(3 * 3600000), '3 hours ago');
+    assert.equal(say(26 * 3600000), 'yesterday');
+    assert.equal(say(4 * 86400000), '4 days ago');
+  });
+
+  test('after Space the four grades read Again, Hard, Good, Easy with an interval and "key N"', async () => {
+    const page = await startAll();
+    await page.press(' ');
+    const btns = page.$$('.rating-btn');
+    assert.deepEqual(btns.map(b => b.querySelector('.rating-label').textContent.trim()), ['Again', 'Hard', 'Good', 'Easy']);
+    assert.deepEqual(btns.map(b => b.querySelector('.rating-key').textContent.trim()), ['key 1', 'key 2', 'key 3', 'key 4']);
+    assert.ok(btns.every(b => /^\d+(\.\d+)?(m|h|d|mo|y)$/.test(b.querySelector('.rating-interval').textContent)));
+    await page.press('3');
+    assert.equal(page.eval('state.study.answers'), 1, 'key 3 still grades');
+    assert.ok(squash(page.$('.study-count')).startsWith('2 of'), 'and the count moves on');
+    assert.equal(page.$('[role="progressbar"]').getAttribute('aria-valuenow'), '1');
+  });
+
+  test('the card is plain: no ruled lines, no paper, and the question is never clipped', () => {
+    const face = block('.card-face');
+    assert.match(face, /background: var\(--surface\)/);
+    assert.ok(!/gradient|url\(/.test(face), 'plain card');
+    assert.ok(!/gradient/.test(css.slice(css.indexOf('/* ── Study view'), css.indexOf('/* ── Results'))), 'no ruled lines in the study section');
+    assert.ok(!/max-height: 30%/.test(css), 'the question is not cut at a third of the card');
+  });
+
+  test('the card grows to fit its text instead of cutting it', () => {
+    assert.match(block('.card-flip-inner'), /display: grid/);
+    assert.ok(!/\.card-flip-container \{[^}]*height: \d/.test(css), 'no fixed card height');
+  });
+
+  test('the grades are a grid of four, 2x2 on phones, and the suggested ring stays', () => {
+    assert.match(block('.rating-buttons'), /grid-template-columns: repeat\(4, minmax\(0, 1fr\)\)/);
+    assert.match(block('.rating-btn'), /min-height: 4\.5rem/);
+    assert.match(css, /\.rating-buttons \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+    assert.match(css, /\.rating-btn\.suggested \{ box-shadow: 0 0 0 2px var\(--bg\), 0 0 0 4px currentColor; \}/);
+    assert.match(css, /\.rating-3\.suggested \{ box-shadow: 0 0 0 2px var\(--bg\), 0 0 0 4px var\(--accent\); \}/);
+  });
+
+  test('on phones the tool buttons are 44px icon-only squares and the session name gives way', () => {
+    const phone = css.slice(css.indexOf('/* ── Study on phones'));
+    assert.ok(phone.length > 20, 'a phones section exists');
+    assert.match(phone, /\.study-tool \{[^}]*width: 2\.75rem; height: 2\.75rem/);
+    assert.match(phone, /\.tool-label \{ display: none; \}/);
+    assert.match(phone, /\.study-session-name \{ display: none; \}/);
+  });
+
+  test('the Studying? card is never fixed over the study view, and has the new shapes', () => {
+    assert.match(css, /body:has\(\.study-view\) \.study-prompt:not\(\.in-session\) \{ display: none; \}/);
+    assert.match(block('.study-prompt-select'), /background: var\(--surface-2\)/);
+    assert.match(block('.study-prompt-select'), /border-radius: var\(--r\)/);
+    assert.match(block('.study-prompt-btn'), /border-radius: var\(--r\)/);
+  });
+
+  test('on phones the Tidal pill follows the page while studying, so it never covers a grade or the card text', () => {
+    const phone = css.slice(css.indexOf('/* ── Study on phones'));
+    assert.match(phone, /body:has\(\.study-view\) \.tidal \{ position: static;/);
+  });
+});
+
+describe('the results screen in look A', () => {
+  test('shows the ring, the title, four breakdown cards and the way back', async () => {
+    const page = await boot();
+    await page.click(page.button('Study all decks'));
+    await gradeAll(page, '4');
+    assert.equal(page.eval('state.view'), 'results');
+    assert.ok(page.$('.results-circle .results-percent'));
+    assert.equal(page.$$('.results-breakdown-cell').length, 4);
+    assert.deepEqual(page.$$('.results-breakdown-label').map(e => e.textContent), ['Again', 'Hard', 'Good', 'Easy']);
+    assert.ok(page.hasText('Back to home'));
   });
 });

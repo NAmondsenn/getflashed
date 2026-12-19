@@ -359,64 +359,75 @@ body {
 
 /* ── Study view ───────────────────────────────────────────────────────── */
 .study-view { min-height: 100vh; display: flex; flex-direction: column; }
-/* Back on the left, the counter truly centred, the buttons on the right; the content stays within about the card's width on a wide screen. */
-.study-header { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; padding: 1.125rem max(2rem, calc((100% - 56rem) / 2)); border-bottom: 1px solid var(--border); gap: 1rem; }
-.study-header .back-btn { justify-self: start; max-width: 100%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.study-header-mid { display: flex; align-items: center; justify-content: center; gap: 0.625rem; }
-.study-progress-label { font-size: 0.8438rem; color: var(--text-2); font-weight: 500; }
-.study-mode-badge { font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.6px; color: var(--accent-soft-text); background: var(--accent-soft); padding: 0.1875rem 0.5625rem; border-radius: 0.25rem; font-weight: 600; }
+/* Back, then the session name with its progress bar and count, then the tools; it wraps rather than cutting anything. */
+.study-header { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; width: 100%; max-width: 73.75rem; margin: 0 auto; padding: 1rem 2rem; }
+.study-header .back-btn { flex: none; gap: 0.375rem; font-size: 0.9375rem; font-weight: 600; color: var(--text); white-space: nowrap; }
+.study-session { flex: 1 1 17.5rem; min-width: 0; display: flex; align-items: center; gap: 0.875rem; }
+.study-session-name { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.875rem; font-weight: 600; }
+.study-count { flex: none; font-size: 0.875rem; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.study-count b { color: var(--text); font-weight: 700; }
+.study-mode-badge { flex: none; font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.6px; color: var(--accent-soft-text); background: var(--accent-soft); padding: 0.1875rem 0.5625rem; border-radius: 0.25rem; font-weight: 600; }
 .sync-status { font-size: 0.7188rem; color: var(--text-3); min-width: 0; text-align: right; }
 .sync-status.offline { color: var(--amber); }
-.card-deck-chip {
-  position: absolute; top: 0.75rem; right: 1rem; max-width: 45%;
-  font-size: 0.6875rem; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.progress-bar-container { height: 2px; background: var(--surface-3); }
-.progress-bar-fill { height: 100%; background: var(--accent); transition: width 0.35s ease; }
+.progress-bar-container { flex: 1; min-width: 3rem; height: 0.5rem; border-radius: 0.25rem; background: var(--surface-3); overflow: hidden; }
+.progress-bar-fill { height: 100%; border-radius: 0.25rem; background: var(--accent); transition: width 0.35s ease; }
+.study-tool { display: inline-flex; align-items: center; justify-content: center; gap: 0.375rem; height: 2.375rem; padding: 0 0.75rem; border: 1px solid var(--border);
+  border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; font-size: 0.875rem; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.study-tool:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border-hover); }
+.study-tool.current, .study-tool[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-soft); color: var(--accent-soft-text); }
+.study-tool:disabled { opacity: 0.45; cursor: default; }
 
-.study-content { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 2rem; gap: 1.5rem; }
+/* The content lines up with the card; the extras' own parts sit in this column, grades before the explain button. */
+.study-content { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 3rem 2rem 4rem; gap: 1.75rem; }
+.study-content > * { width: 100%; max-width: 45rem; min-width: 0; }
+.study-content > .card-hint, .study-content > .explain-btn { width: auto; }
+.study-extras { display: contents; }
+.study-content .explain-btn, .study-content .explanation { order: 2; }
 
-.card-flip-container { perspective: 68.75rem; width: 100%; max-width: 38.75rem; height: 21.25rem; cursor: pointer; }
-.card-flip-inner { position: relative; width: 100%; height: 100%; transform-style: preserve-3d; transition: transform 0.52s cubic-bezier(0.4,0,0.2,1); }
+.card-flip-container { perspective: 68.75rem; cursor: pointer; }
+/* Both faces share one grid cell, so the card is as tall as the longer side and no text is ever cut. */
+.card-flip-inner { display: grid; transform-style: preserve-3d; transition: transform 0.52s cubic-bezier(0.4,0,0.2,1); }
 .card-flip-inner.flipped { transform: rotateY(180deg); }
 .card-face {
-  position: absolute; inset: 0; backface-visibility: hidden;
+  grid-area: 1 / 1; position: relative; min-width: 0; min-height: 16.25rem; backface-visibility: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--r-card);
-  display: flex; flex-direction: column;
-  align-items: center; justify-content: center;
-  padding: 2.5rem 2.75rem;
-  text-align: center; overflow-y: auto;
+  box-shadow: 0 0.5rem 1.75rem rgba(0,0,0,0.3);
+  display: flex; flex-direction: column; gap: 1.375rem;
+  padding: 2rem 2.5rem 2.5rem;
+  text-align: left; overflow-wrap: anywhere;
 }
 .card-face:hover { border-color: var(--border-hover); }
 .card-face-back { transform: rotateY(180deg); }
-.card-face-label {
-  font-family: var(--mono); font-size: 0.6562rem; text-transform: uppercase;
-  letter-spacing: 0.075rem; color: var(--text-3); margin-bottom: 1rem; font-weight: 500;
-  display: inline-flex; align-items: center; gap: 0.375rem;
-}
-.card-face-label::before, .card-face-label::after {
-  content: ''; width: 0.875rem; height: 1px; background: var(--text-3); opacity: 0.4;
-}
-.card-face-text { font-size: 1.3125rem; font-weight: 500; color: var(--text); line-height: 1.45; letter-spacing: -0.2px; max-width: 100%; }
+.card-meta { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.25rem 0.75rem; font-size: 0.8125rem; font-weight: 600; color: var(--text-2); }
+.card-meta-deck { display: flex; align-items: center; gap: 0.5rem; min-width: 0; max-width: 100%; }
+.card-meta-deck .sq { flex: none; width: 0.625rem; height: 0.625rem; border-radius: 0.1875rem; background: var(--surface-3); }
+.card-meta-deck-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-meta-status { font-weight: 500; color: var(--text-3); }
+/* The side's name is for screen readers; the card itself says it by what it shows. */
+.card-face-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.card-face-text, .card-face-question { font-size: 1.75rem; font-weight: 600; color: var(--text); line-height: 1.3; letter-spacing: -0.015em; max-width: 100%; }
+.card-face:not(.card-face-back) .card-face-text { margin-block: auto; }
+.card-face-back .card-face-text { font-size: 1.25rem; font-weight: 400; line-height: 1.6; letter-spacing: 0; }
+.card-face .katex-display { overflow-x: auto; overflow-y: hidden; text-align: left; }
 
+.study-content > .card-hint:has(~ .rating-buttons) { order: 1; height: 0; align-items: flex-start; }   /* sits in the grades' hidden place, so the grades come right under the card once it turns */
 .card-hint { font-size: 0.7812rem; color: var(--text-3); display: flex; align-items: center; gap: 0.3125rem; transition: opacity 0.2s; }
 kbd { background: var(--surface-2); border: 1px solid var(--border-hover); border-radius: 0.25rem; padding: 1px 0.375rem; font-family: var(--mono); font-size: 0.6875rem; color: var(--text-2); }
 
 /* ── 4-rating buttons ─────────────────────────────────────────────────── */
-.rating-buttons { display: flex; gap: 0.625rem; transition: opacity 0.2s; flex-wrap: wrap; justify-content: center; }
+.rating-buttons { order: 1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.75rem; transition: opacity 0.2s; }
 .rating-buttons.hidden { opacity: 0; pointer-events: none; }
 .rating-btn {
-  min-width: 7.75rem; padding: 0.625rem 0.875rem;
-  border-radius: var(--r); font-family: inherit;
-  cursor: pointer; transition: all 0.15s;
+  min-height: 4.5rem; padding: 0.5rem; border-radius: 1rem; font-family: inherit;
+  cursor: pointer; transition: background-color 0.15s;
   border: 1px solid; display: flex; flex-direction: column;
-  align-items: center; gap: 2px;
+  align-items: center; justify-content: center; gap: 0.125rem;
 }
-.rating-btn .rating-label { font-weight: 600; font-size: 0.875rem; display: flex; align-items: center; gap: 0.375rem; }
-.rating-btn .rating-key { font-family: var(--mono); font-size: 0.6562rem; opacity: 0.7; padding: 1px 0.3125rem; background: rgba(255,255,255,0.07); border-radius: 0.1875rem; }
-.rating-btn .rating-interval { font-size: 0.7188rem; opacity: 0.85; margin-top: 1px; font-weight: 500; }
+.rating-btn .rating-label { font-weight: 700; font-size: 1.0625rem; line-height: 1.3; }
+.rating-btn .rating-sub { font-size: 0.8125rem; font-weight: 500; line-height: 1.3; }
+.rating-key::before { content: ' · '; white-space: pre; }
 .rating-1 { background: var(--again-bg); color: var(--again-text); border-color: var(--again-ring); }
 .rating-2 { background: var(--hard-bg);  color: var(--hard-text);  border-color: var(--hard-ring); }
 .rating-3 { background: var(--accent);   color: var(--on-accent);  border-color: var(--accent); }
@@ -500,10 +511,6 @@ a.menu-item { text-decoration: none; }
 
 /* ── Rich text (markdown) ─────────────────────────────────────────────── */
 .rich-text { font-size: inherit; color: inherit; text-align: left; }
-.card-face-text .rich-text { text-align: center; }
-.card-face-text .rich-text ul,
-.card-face-text .rich-text ol,
-.card-face-text .rich-text pre { text-align: left; display: inline-block; }
 .rich-text p { margin: 0; }
 .rich-text p + p { margin-top: 0.6em; }
 .rich-text strong { font-weight: 600; color: var(--text); }
@@ -615,8 +622,7 @@ a.menu-item { text-decoration: none; }
 
 /* ── Responsive ───────────────────────────────────────────────────────── */
 @media (max-width: 700px) {
-  .header, .study-header { padding: 0.875rem 1.125rem; }
-  .study-header { grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.625rem; }
+  .header { padding: 0.875rem 1.125rem; }
   .header-search-trigger { min-width: 0; padding: 0.4375rem 0.5625rem; }
   .header-search-trigger span.search-label { display: none; }
   .main { padding: 1.5rem 1.125rem; }
@@ -624,12 +630,8 @@ a.menu-item { text-decoration: none; }
   .stats-strip.five .stat-cell:last-child { grid-column: 1 / -1; }
   .auth-box { padding: 1.625rem 1.25rem; }
   .card-item-content { grid-template-columns: 1fr; }
-  .card-flip-container { height: 17.5rem; }
-  .card-face-text { font-size: 1.0625rem; }
-  .study-content { padding: 1.5rem 1.125rem; gap: 1.125rem; }
   .results-breakdown { grid-template-columns: repeat(2, 1fr); }
   .shortcuts-grid { grid-template-columns: 1fr; gap: 1.125rem; }
-  .rating-btn { min-width: calc(50% - 0.3125rem); }
 }
 
 /* ── Accessibility ────────────────────────────────────────────────────── */
@@ -728,13 +730,10 @@ a.logo, a.back-link, a.back-btn, a.btn, .deck-exam-link { color: inherit; text-d
 .show-more { margin: 0.75rem auto 0; display: flex; }
 
 /* ── Studying ─────────────────────────────────────────────────────────── */
-.study-header-right { display: flex; align-items: center; gap: 0.375rem; justify-content: flex-end; }
+.study-header-right { display: flex; align-items: center; gap: 0.375rem; justify-content: flex-end; margin-left: auto; }
 .study-header-right .sync-status { margin-right: 0.375rem; }
-.card-face-question {
-  font-size: 0.875rem; color: var(--text-2); line-height: 1.45; max-width: 100%;
-  max-height: 30%; overflow: hidden;
-}
-.card-face-divider { width: 60%; height: 1px; background: var(--border-hover); margin: 0.875rem 0 1rem; flex-shrink: 0; }
+.card-face-question img { max-height: 6rem; }
+.card-face-divider { width: 100%; height: 1px; background: var(--border); flex-shrink: 0; }
 .card-flip-container:focus-visible { outline-offset: 0.375rem; border-radius: var(--r-card); }
 
 /* ── Dialog contents ──────────────────────────────────────────────────── */
@@ -857,7 +856,6 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 /* ── Pictures in cards ────────────────────────────────────────────────── */
 .rich-text img { max-width: 100%; height: auto; max-height: 16.25rem; border-radius: var(--r-sm); vertical-align: middle; }
 .rich-clamp img { max-height: 3.6em; }
-.card-face-question img { max-height: 4.375rem; }
 
 /* ── Stats page ───────────────────────────────────────────────────────── */
 /* Chart colours: the categorical slot-1 blue and a four-step blue ramp, stepped for this
@@ -943,9 +941,7 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 @media (max-width: 420px) { .import-grid { grid-template-columns: 1fr; } }
 
 /* ── Study modes ──────────────────────────────────────────────────────── */
-.study-extras { width: 100%; max-width: 38.75rem; display: flex; flex-direction: column; gap: 0.75rem; align-items: center; }
-.study-extras:empty { display: none; }
-.typed-answer { font-size: 1rem; padding: 0.6875rem 0.875rem; text-align: center; }
+.typed-answer { font-size: 1rem; padding: 0.6875rem 0.875rem; text-align: left; }
 .typed-result { width: 100%; padding: 0.75rem 0.875rem; border-radius: var(--r); border: 1px solid var(--border-hover); background: var(--surface); font-size: 0.875rem; }
 .typed-result.right { border-color: var(--accent); }
 .typed-result.wrong { border-color: var(--again-ring); }
@@ -977,7 +973,6 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .quiz-result.right strong { color: var(--accent-hover); }
 .quiz-result.wrong strong { color: var(--red); }
 .quiz-result kbd { margin-left: 0.375rem; background: transparent; border-color: rgba(255,255,255,0.3); color: inherit; }
-.explain-btn { align-self: center; }
 .explanation { width: 100%; padding: 0.75rem 1rem; border-radius: var(--r); background: var(--surface); border: 1px solid var(--border-hover); font-size: 0.875rem; line-height: 1.55; color: var(--text-2); }
 .generate-dup { grid-column: 2 / -1; font-size: 0.7188rem; color: var(--amber); }
 .pdf-range .form-input { width: 4.375rem; padding: 0.3125rem 0.5rem; }
@@ -1039,13 +1034,16 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .study-prompt.in-session { position: static; width: auto; margin: 0.625rem 1.125rem 0; padding: 0.5rem 0.75rem; z-index: auto; box-shadow: none;
   display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .study-prompt.in-session .study-prompt-text { margin: 0 auto 0 0; }
-.study-prompt-select { height: 1.875rem; max-width: 100%; padding: 0 0.5rem; border-radius: 0.5rem; border: 1px solid var(--border-hover);
-  background: var(--surface-3); color: var(--text); font: inherit; font-size: 0.8125rem; }
-.study-prompt-btn { display: inline-flex; align-items: center; gap: 0.4375rem; height: 1.875rem; padding: 0 0.75rem; border: 0; border-radius: 999px;
-  background: var(--surface-3); color: var(--text); font: inherit; font-size: 0.8125rem; cursor: pointer; }
-.study-prompt-btn:hover:not(:disabled) { filter: brightness(1.12); }
+.study-prompt-select { height: 2.375rem; max-width: 100%; padding: 0 0.75rem; border-radius: var(--r); border: 1px solid var(--border-hover);
+  background: var(--surface-2); color: var(--text); font: inherit; font-size: 0.8438rem; }
+.study-prompt-btn { display: inline-flex; align-items: center; gap: 0.4375rem; height: 2.375rem; padding: 0 0.9375rem; border: 0; border-radius: var(--r);
+  background: var(--surface-3); color: var(--text); font: inherit; font-size: 0.8438rem; font-weight: 600; cursor: pointer; }
+.study-prompt-btn:hover:not(:disabled) { background: var(--border-hover); }
 .study-prompt-btn:disabled { opacity: .5; cursor: default; }
-.study-prompt-btn.is-primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.study-prompt-btn.is-primary { background: var(--accent); color: var(--on-accent); }
+.study-prompt-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
+/* While studying the single-deck card never offers itself fixed over the card or the grades (a many-decks session has its own row). */
+body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
 @media print { .tidal, .study-prompt, .study-prompt.in-session { display: none; } }
 
 /* Medium widths: the header's room goes to the tabs; search is an icon and Create an account is on the card. */
@@ -1053,6 +1051,27 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .header { gap: 1rem; }
   .header-create, .header-search-trigger .search-label, .header-search-trigger .kbd-hint { display: none; }
   .header-search-trigger { min-width: 2.75rem; min-height: 2.75rem; justify-content: center; padding: 0.4375rem; }
+}
+
+/* ── Study on phones: back and the tools on one row, the progress under them, grades 2x2 ── */
+@media (max-width: 640px) {
+  .study-header { gap: 0 0.75rem; padding: 0.25rem 1rem; }
+  .study-header .back-btn { min-height: 2.75rem; }
+  .study-session { order: 3; flex: 1 1 100%; padding-bottom: 0.5rem; }
+  .study-session-name { display: none; }
+  .study-header-right { gap: 0.25rem; }
+  .study-tool { width: 2.75rem; height: 2.75rem; padding: 0; border-radius: var(--r); }
+  .tool-label { display: none; }
+  .study-content { padding: 0.75rem 1rem 1rem; gap: 1rem; }
+  /* While studying there is no bar, and a fixed pill could sit over the grades of a long card: it follows the page's end instead,
+     in the bottom of the first screen when the card is short, below the buttons when it is long. */
+  .study-view { min-height: calc(100vh - 4.5rem); }
+  body:has(.study-view) .tidal { position: static; align-items: flex-end; padding: 0.5rem 1rem calc(1rem + env(safe-area-inset-bottom)); }
+  .card-face { min-height: 12rem; padding: 1.125rem 1.25rem 1.25rem; gap: 0.875rem; }
+  .card-face-text, .card-face-question { font-size: 1.375rem; }
+  .card-face-back .card-face-text { font-size: 1.0625rem; }
+  .rating-buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.625rem; }
+  .study-prompt-select, .study-prompt-btn { height: 2.75rem; }
 }
 
 /* ── Phones: the tabs move to a bar at the bottom ─────────────────────── */
@@ -1068,10 +1087,6 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .results-view { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
   .tidal { bottom: calc(5.25rem + env(safe-area-inset-bottom)); }
   .study-prompt { bottom: calc(9rem + env(safe-area-inset-bottom)); }
-  /* No bar while studying: the pill sits low, so the card and buttons keep clear of it. */
-  body:has(.study-view) .tidal { bottom: calc(1.125rem + env(safe-area-inset-bottom)); }
-  body:has(.study-view) .study-prompt { bottom: calc(4.75rem + env(safe-area-inset-bottom)); }
-  .study-content { padding-bottom: 5rem; }
 }
 
 /* ── Home on phones: the hero stacks, the three numbers become one card, rows lose their bar and description ── */

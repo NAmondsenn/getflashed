@@ -106,6 +106,17 @@ const fmtDate = ts => {
   if (d < 604800000) return `${Math.floor(d/86400000)}d ago`;
   return new Date(ts).toLocaleDateString();
 };
+// "just now", "5 min ago", "3 hours ago", "yesterday", "4 days ago", "on 12 Dec" for a card's last review.
+const fmtSeen = ts => {
+  const d = Math.max(0, now() - ts);
+  if (d < 60000)      return 'just now';
+  if (d < 3600000)    return `${Math.floor(d / 60000)} min ago`;
+  if (d < 86400000)   { const n = Math.floor(d / 3600000); return `${n} hour${n === 1 ? '' : 's'} ago`; }
+  const days = Math.floor(d / 86400000);
+  if (days === 1)     return 'yesterday';
+  if (days < 14)      return `${days} days ago`;
+  return 'on ' + new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
 // "in 10m", "in 3h", "tomorrow", "in 4 days", "on 12 Dec" for future times.
 const fmtUntil = ts => {
   const d = ts - now();
@@ -1719,6 +1730,7 @@ function beginSession({ deckId, cards, practice, reverse = false, truncated = fa
   state.study.current = pickNext(state.study);
   state.study.shownAt = Date.now();
   state.view = 'study';
+  window.scrollTo(0, 0);   // a session starts at the top, not wherever the deck list was scrolled to
   const path = paths.study(deckId);
   if (location.hash === '#' + path) render();
   else location.hash = path;
@@ -2813,42 +2825,55 @@ function viewStudy() {
   const answeredAt = Date.now();
 
   const wrap = h('div', { cls: 'study-view fade-in' });
+  const count = Math.min(s.done + 1, Math.max(s.total, 1));
+  const tool = (key, label, aria, icon, extra = {}) => h('button', { cls: `study-tool${extra.current ? ' current' : ''}`, type: 'button', 'aria-label': aria, title: extra.title ?? aria,
+    'data-key': key, disabled: extra.disabled, onclick: extra.onclick, ...(extra.pressed != null ? { 'aria-pressed': String(extra.pressed) } : {}) },
+    h('span', { html: icon }), h('span', { cls: 'tool-label' }, label));
   wrap.appendChild(h('header', { cls: 'study-header' },
-    h('a', { cls: 'back-btn', href: '#' + (mixed ? paths.home : paths.deck(s.deckId)) },
-      h('span', { html: I.left }), mixed ? 'All decks' : (deckName || 'Back')),
-    h('div', { cls: 'study-header-mid' },
+    h('a', { cls: 'back-btn', href: '#' + (mixed ? paths.home : paths.deck(s.deckId)), title: mixed ? 'Back to your decks' : `Back to ${deckName || 'the deck'}` },
+      h('span', { html: I.left }), 'Decks'),
+    h('div', { cls: 'study-session' },
+      h('span', { cls: 'study-session-name' }, mixed ? 'All decks' : (deckName || 'Deck')),
       s.practice ? h('span', { cls: 'study-mode-badge', title: 'Answers don’t change your schedule' }, s.label || 'Practice') : null,
       s.reverse ? h('span', { cls: 'study-mode-badge' }, 'Reverse') : null,
-      mixed ? h('span', { cls: 'study-mode-badge' }, 'All decks') : null,
-      h('span', { cls: 'study-progress-label', 'aria-live': 'polite' }, `${remaining} left`),
+      h('div', { cls: 'progress-bar-container', role: 'progressbar', 'aria-label': 'Session progress',
+        'aria-valuemin': '0', 'aria-valuemax': String(s.total), 'aria-valuenow': String(s.done) },
+        h('div', { cls: 'progress-bar-fill', style: `width:${pct}%` })),
+      h('span', { cls: 'study-count', 'aria-live': 'polite' }, h('b', {}, String(count)), ` of ${s.total}`),
     ),
     h('div', { cls: 'study-header-right' },
       h('span', { id: 'sync-status', cls: 'sync-status', role: 'status' }),
-      s.mode === 'choice' ? null : h('button', { cls: `btn btn-ghost btn-sm${s.typing ? ' current' : ''}`, 'aria-pressed': String(s.typing),
-        title: 'Type each answer before revealing it (T)', 'data-key': 'study-typing', onclick: () => A.toggleTyping() },
-        h('span', { html: I.keyboard }), h('span', { cls: 'btn-label' }, 'Type')),
-      speech ? h('button', { cls: `btn btn-ghost btn-sm${prefs.get('readAloud', false) ? ' current' : ''}`, 'aria-pressed': String(prefs.get('readAloud', false)),
-        title: 'Read each side aloud as it appears. R reads the current side.', 'data-key': 'study-speech', onclick: () => A.toggleReadAloud() },
-        h('span', { html: I.speaker }), h('span', { cls: 'btn-label' }, 'Read aloud')) : null,
-      h('button', { cls: 'btn btn-ghost btn-sm', title: 'Edit this card (E)', 'data-key': 'study-edit', onclick: () => A.editCurrentCard() },
-        h('span', { html: I.edit }), h('span', { cls: 'btn-label' }, 'Edit')),
-      h('button', { cls: 'btn btn-ghost btn-sm', title: 'Undo last answer (Z)', 'data-key': 'study-undo', disabled: !s.history.length, onclick: () => A.undoAnswer() },
-        h('span', { html: I.undo }), h('span', { cls: 'btn-label' }, 'Undo')),
+      s.mode === 'choice' ? null : tool('study-typing', 'Type answer', 'Type each answer before revealing it (T)', I.keyboard,
+        { current: s.typing, pressed: s.typing, onclick: () => A.toggleTyping() }),
+      speech ? tool('study-speech', 'Read aloud', 'Read each side aloud as it appears. R reads the current side.', I.speaker,
+        { current: prefs.get('readAloud', false), pressed: prefs.get('readAloud', false), onclick: () => A.toggleReadAloud() }) : null,
+      tool('study-edit', 'Edit', 'Edit this card (E)', I.edit, { onclick: () => A.editCurrentCard() }),
+      tool('study-undo', 'Undo', 'Undo last answer (Z)', I.undo, { disabled: !s.history.length, onclick: () => A.undoAnswer() }),
     ),
   ));
-  wrap.appendChild(h('div', { cls: 'progress-bar-container', role: 'progressbar', 'aria-label': 'Session progress',
-    'aria-valuemin': '0', 'aria-valuemax': String(s.total), 'aria-valuenow': String(s.done) },
-    h('div', { cls: 'progress-bar-fill', style: `width:${pct}%` }),
-  ));
+  // Where the "Studying?" row goes in a many-decks session (see renderStudyPrompt).
+  if (mixed) wrap.appendChild(h('div', { cls: 'study-prompt-slot' }));
+
+  // The deck and where the card stands, on both sides of it.
+  const cardDeck = deckById(card.deckId);
+  const cardSubject = cardDeck ? (ancestorsOf(cardDeck)[0] ?? cardDeck) : null;
+  const seen = card.state === 'new' ? 'New'
+    : `${Scheduler.isLearning(card) ? 'Learning' : 'Review'}${card.lastReview ? ` · last seen ${fmtSeen(card.lastReview)}` : ''}`;
+  const cardMeta = () => h('div', { cls: 'card-meta' },
+    h('span', { cls: 'card-meta-deck' },
+      h('span', { cls: 'sq', style: cardSubject && isDeckColor(cardSubject.color) ? `background:${cardSubject.color}` : '', 'aria-hidden': 'true' }),
+      h('span', { cls: 'card-meta-deck-name' }, deckName || cardDeck?.name || '')),
+    h('span', { cls: 'card-meta-status' }, seen));
 
   const frontFace = h('div', { cls: 'card-face', 'aria-hidden': String(s.isFlipped) },
-    mixed && deckName ? h('div', { cls: 'card-deck-chip' }, deckName) : null,
+    cardMeta(),
     h('div', { cls: 'card-face-label' }, questionLabel),
     renderRich(h('div', { cls: 'card-face-text' }), faces.question),
   );
   // The answer side repeats the question, so you can check yourself against it. A cloze
   // answer is the whole text with the cloze filled in, followed by any extra information.
   const backFace = h('div', { cls: 'card-face card-face-back', 'aria-hidden': String(!s.isFlipped) },
+    cardMeta(),
     cloze ? null : renderRich(h('div', { cls: 'card-face-question' }), faces.question),
     cloze ? null : h('div', { cls: 'card-face-divider' }),
     h('div', { cls: 'card-face-label' }, answerLabel),
@@ -2874,8 +2899,9 @@ function viewStudy() {
     cls: `rating-btn rating-${n}`, 'aria-label': `${label}: next ${nextLabel(n)} (${n})`, tabindex: s.isFlipped ? null : '-1',
     onclick: () => A.rateCard(n),
   },
-    h('div', { cls: 'rating-label' }, label, h('span', { cls: 'rating-key', 'aria-hidden': 'true' }, String(n))),
-    h('div', { cls: 'rating-interval', 'aria-hidden': 'true' }, nextLabel(n)),
+    h('div', { cls: 'rating-label' }, label),
+    h('div', { cls: 'rating-sub', 'aria-hidden': 'true' },
+      h('span', { cls: 'rating-interval' }, nextLabel(n)), h('span', { cls: 'rating-key' }, `key ${n}`)),
   );
 
   const acts = h('div', { cls: `rating-buttons${s.isFlipped ? '' : ' hidden'}`, role: 'group', 'aria-label': 'How well did you know it?' },
@@ -2885,8 +2911,6 @@ function viewStudy() {
     ratingBtn(4, 'Easy'),
   );
 
-  // Where the "Studying?" row goes in a many-decks session (see renderStudyPrompt).
-  if (mixed) wrap.appendChild(h('div', { cls: 'study-prompt-slot' }));
   wrap.appendChild(h('main', { cls: 'study-content' }, flipWrap, hint, studyExtras(s), s.mode === 'choice' ? null : acts));
   setTimeout(() => {
     updateSyncStatus();
