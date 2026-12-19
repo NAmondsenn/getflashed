@@ -2249,19 +2249,27 @@ function buildHeader() {
   );
 }
 
-function buildMenu() {
-  const item = (icon, label, run) => h('button', { cls: 'menu-item', role: 'menuitem', tabindex: '-1', onclick: () => { state.menuOpen = false; run(); } },
+// One menu at a time: state.menuOpen is false, or the name of the open menu ('header' or 'deck').
+function menuItem(icon, label, run, extra = {}) {
+  return h('button', { cls: `menu-item${extra.cls ? ' ' + extra.cls : ''}`, role: 'menuitem', tabindex: '-1', 'data-key': extra.key, onclick: () => { state.menuOpen = false; run(); } },
     h('span', { html: icon }), label);
-  const toggle = e => {
+}
+function menuToggler(which) {
+  return e => {
     e.stopPropagation();
-    state.menuOpen = !state.menuOpen;
+    state.menuOpen = state.menuOpen === which ? false : which;
     render();
     if (state.menuOpen) document.querySelector('.menu .menu-item')?.focus();
   };
+}
+function buildMenu() {
+  const item = menuItem;
+  const toggle = menuToggler('header');
+  const open = state.menuOpen === 'header';
   return h('div', { cls: 'menu-wrap' },
     h('button', { cls: 'btn btn-ghost btn-icon menu-button', 'aria-label': 'More options', 'aria-haspopup': 'menu',
-      'aria-expanded': String(state.menuOpen), 'data-key': 'btn-menu', onclick: toggle }, h('span', { html: I.more })),
-    state.menuOpen ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More options', onkeydown: menuKeys },
+      'aria-expanded': String(open), 'data-key': 'btn-menu', 'data-menu': 'header', onclick: toggle }, h('span', { html: I.more })),
+    open ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More options', onkeydown: menuKeys },
       state.demo ? null : h('div', { cls: 'menu-user' }, signedInAs()),
       state.tidalUrl && !state.demo ? h('a', { cls: 'menu-item', role: 'menuitem', tabindex: '-1', href: state.tidalUrl, target: '_blank', rel: 'noopener noreferrer' }, h('span', { html: I.user }), 'Manage your account in Tidal') : null,
       item(I.upload,   'Import…',            () => openImport()),
@@ -2280,9 +2288,10 @@ function menuKeys(e) {
 }
 function closeMenu(refocus = true) {
   if (!state.menuOpen) return;
+  const which = state.menuOpen;
   state.menuOpen = false;
   render();
-  if (refocus) document.querySelector('.menu-button')?.focus();
+  if (refocus) document.querySelector(`.menu-button[data-menu="${which}"]`)?.focus();
 }
 document.addEventListener('click', e => {
   if (state.menuOpen && !e.target.closest?.('.menu-wrap')) closeMenu(false);
@@ -2526,7 +2535,7 @@ function viewHome() {
 
 // ── Deck view and its card list ────────────────────────────────────────────
 const CARD_PAGE = 200;
-const newCardView = () => ({ q: '', status: 'all', tag: '', sort: 'added', limit: CARD_PAGE, selected: new Set() });
+const newCardView = () => ({ q: '', status: 'all', tag: '', sort: 'added', limit: CARD_PAGE, selected: new Set(), expanded: new Set() });
 
 // Plain-language status for the card list.
 function cardStatus(c) {
@@ -2659,6 +2668,7 @@ function buildCardListRegion(deck) {
 const cardTag = c => c.template === 'cloze' ? `c${c.ord + 1}` : c.template === 'reverse' ? (c.ord === 1 ? '←' : '→') : '';
 
 // One row per note: its text, type and tags, and a status for each of its cards.
+const ROW_LINES = 4, ROW_CHARS = 280;
 function noteRow(note, number, deck) {
   const cv = state.cardView;
   const selected = cv.selected.has(note.id);
@@ -2666,8 +2676,15 @@ function noteRow(note, number, deck) {
   check.checked = selected;
   check.addEventListener('change', () => { check.checked ? cv.selected.add(note.id) : cv.selected.delete(note.id); updateCardList(); });
   const cloze = note.template === 'cloze';
-  const front = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), cloze ? Notes.renderCloze(note.front, null, 'answer') : note.front);
-  const back  = renderRich(h('div', { cls: 'card-item-text rich-clamp' }), note.back);
+  const front = renderRich(h('div', { cls: 'card-item-text' }), cloze ? Notes.renderCloze(note.front, null, 'answer') : note.front);
+  const back  = renderRich(h('div', { cls: 'card-item-text' }), note.back);
+  // Long rows show four whole lines and a Show all button; short ones show everything and no button.
+  const long = [note.front, note.back].some(t => {
+    const text = String(t ?? '');
+    return text.split('\n').filter(l => l.trim()).length > ROW_LINES || plainText(text).length > ROW_CHARS;
+  });
+  const clamped = long && !cv.expanded.has(note.id);
+  const more = long ? h('button', { cls: 'row-more', type: 'button', 'aria-expanded': String(!clamped) }, clamped ? 'Show all' : 'Show less') : null;
   const edit = () => openNoteEditor(deck.id, note.cards[0]);
   const multi = note.cards.length > 1;
   const chips = note.cards.map(c => {
@@ -2681,7 +2698,7 @@ function noteRow(note, number, deck) {
     ...note.tags.map(tag => h('button', { cls: 'note-tag', title: `Show cards tagged ${tag}`,
       onclick: e => { e.stopPropagation(); cv.tag = tag; cv.limit = CARD_PAGE; render(); } }, '#' + tag)),
   ].filter(Boolean);
-  return h('div', { cls: `card-item${selected ? ' selected' : ''}`, 'data-card-id': note.id },
+  const row = h('div', { cls: `card-item${selected ? ' selected' : ''}${clamped ? ' clamped' : ''}`, 'data-card-id': note.id },
     check,
     h('div', { cls: 'card-item-number', 'aria-hidden': 'true' }, String(number)),
     h('div', { cls: 'card-item-main' },
@@ -2689,6 +2706,7 @@ function noteRow(note, number, deck) {
         h('div', {}, h('div', { cls: 'card-item-label' }, cloze ? 'Text' : 'Front'), front),
         h('div', {}, h('div', { cls: 'card-item-label' }, cloze ? 'Extra' : 'Back'), back),
       ),
+      more,
       meta.length ? h('div', { cls: 'card-item-meta' }, ...meta) : null,
     ),
     h('div', { cls: 'card-statuses' }, ...chips),
@@ -2696,6 +2714,32 @@ function noteRow(note, number, deck) {
       h('button', { cls: 'btn btn-icon', 'aria-label': `Edit card ${number}`, title: 'Edit', 'data-key': `edit-${note.id}`, onclick: edit }, h('span', { html: I.edit })),
       h('button', { cls: 'btn btn-icon', 'aria-label': `Delete card ${number}`, title: 'Delete', onclick: () => A.deleteCards(note.cards.map(c => c.id)) }, h('span', { html: I.trash })),
     ),
+  );
+  if (more) more.addEventListener('click', () => {
+    const open = row.classList.contains('clamped');   // clamped now, so this click opens it
+    row.classList.toggle('clamped', !open);
+    more.setAttribute('aria-expanded', String(open));
+    more.textContent = open ? 'Show less' : 'Show all';
+    open ? cv.expanded.add(note.id) : cv.expanded.delete(note.id);
+  });
+  return row;
+}
+
+// The deck page's actions: Study and Quiz stay in view; the rest live in a More menu (same keys as the header menu), Delete last.
+function buildDeckMenu(deck, hasCards, linkedExam) {
+  const open = state.menuOpen === 'deck';
+  const prep = hasCards && prepOpen(linkedExam);
+  return h('div', { cls: 'menu-wrap' },
+    h('button', { cls: 'btn btn-ghost menu-button deck-more', 'aria-label': 'More deck actions', 'aria-haspopup': 'menu', 'aria-expanded': String(open),
+      'data-key': 'btn-deck-menu', 'data-menu': 'deck', onclick: menuToggler('deck') }, h('span', { html: I.more }), h('span', { cls: 'deck-more-label' }, 'More')),
+    open ? h('div', { cls: 'menu', role: 'menu', 'aria-label': 'More deck actions', onkeydown: menuKeys },
+      prep ? menuItem(I.calendar, 'Exam prep', () => A.examPrep(linkedExam.id)) : null,
+      hasCards ? menuItem(I.play, 'Practice all', () => A.practice(deck.id)) : null,
+      hasCards ? menuItem(I.swap, 'Reverse', () => A.practice(deck.id, { reverse: true })) : null,
+      hasCards ? menuItem(I.download, 'Export', () => downloadDeck(deck)) : null,
+      menuItem(I.edit, 'Edit', () => openDeckModal(deck), { key: 'btn-edit-deck' }),
+      menuItem(I.trash, 'Delete', () => A.deleteDeck(deck.id), { cls: 'menu-item-danger', key: 'btn-delete-deck' }),
+    ) : null,
   );
 }
 
@@ -2728,26 +2772,20 @@ function viewDeck() {
     h('div', { cls: 'deck-actions' },
       hasCards ? h('button', { cls: 'btn btn-primary', 'data-key': 'btn-study', onclick: () => A.startStudy(deck.id) },
         h('span', { html: I.play }), `Study${readyCount > 0 ? ` (${readyCount})` : ''}`) : null,
-      hasCards && prepOpen(linkedExam) ? h('button', { cls: 'btn btn-ghost', title: `The cards you’re least likely to remember for ${linkedExam.name}, weakest first. Doesn’t change your schedule.`,
-        onclick: () => A.examPrep(linkedExam.id) }, h('span', { html: I.calendar }), 'Exam prep') : null,
-      hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Go through every card. Doesn’t change your schedule.', onclick: () => A.practice(deck.id) }, 'Practice all') : null,
       hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Multiple choice: pick each answer from four. Doesn’t change your schedule.', onclick: () => A.quiz(deck.id) }, 'Quiz') : null,
-      hasCards ? h('button', { cls: 'btn btn-ghost', title: 'Answer → question practice. Doesn’t change your schedule.', onclick: () => A.practice(deck.id, { reverse: true }) },
-        h('span', { html: I.swap }), 'Reverse') : null,
-      hasCards ? h('button', { cls: 'btn btn-ghost', onclick: () => downloadDeck(deck) }, h('span', { html: I.download }), 'Export') : null,
-      h('button', { cls: 'btn btn-ghost', 'data-key': 'btn-edit-deck', onclick: () => openDeckModal(deck) }, h('span', { html: I.edit }), 'Edit'),
-      h('button', { cls: 'btn btn-danger', onclick: () => A.deleteDeck(deck.id) }, h('span', { html: I.trash }), 'Delete'),
+      buildDeckMenu(deck, hasCards, linkedExam),
     ),
   ));
 
+  const stat = (value, label, extra = {}) => h('div', { cls: 'stat' },
+    h('div', { cls: `stat-value${extra.accent ? ' accent' : ''}` }, String(value)), h('div', { cls: 'stat-label', title: extra.title }, label));
   main.appendChild(h('div', { cls: 'stats-bar', title: kids.length ? 'Including the decks inside this one' : null },
-    h('div', {}, h('div', { cls: 'stat-value' }, String(cardCount)), h('div', { cls: 'stat-label' }, 'Cards')),
-    h('div', {}, h('div', { cls: `stat-value${totals.reviewCount > 0 ? ' accent' : ''}` }, String(totals.reviewCount)), h('div', { cls: 'stat-label' }, 'Due')),
-    h('div', {}, h('div', { cls: 'stat-value' }, String(totals.learningCount)), h('div', { cls: 'stat-label' }, 'Learning')),
-    h('div', {}, h('div', { cls: 'stat-value' }, String(totals.newCount)),
-      h('div', { cls: 'stat-label', title: `New cards you can start today (${totals.newTotal} not yet studied in total)` }, 'New today')),
+    stat(cardCount, 'Cards'),
+    stat(totals.reviewCount, 'Due', { accent: totals.reviewCount > 0 }),
+    stat(totals.learningCount, 'Learning'),
+    stat(totals.newCount, 'New today', { title: `New cards you can start today (${totals.newTotal} not yet studied in total)` }),
     // Nothing to say for the demo's sample decks until the visitor has studied one.
-    totals.lastStudied || !state.demo ? h('div', {}, h('div', { cls: 'stat-value' }, totals.lastStudied ? fmtDate(totals.lastStudied) : 'Not yet'), h('div', { cls: 'stat-label' }, 'Last Studied')) : null,
+    totals.lastStudied || !state.demo ? h('div', { cls: 'stats-last' }, `Last studied: ${totals.lastStudied ? fmtDate(totals.lastStudied) : 'not yet'}`) : null,
   ));
   if (kids.length) {
     main.appendChild(h('section', { cls: 'subdecks', 'aria-label': 'Decks inside this one' },

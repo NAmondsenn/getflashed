@@ -330,6 +330,7 @@ describe('signed out: studying the demo', () => {
   test('practice, reverse and quiz run on the demo’s cards; the shuffle and answers stay in the page', async () => {
     const page = await boot();
     await page.click('.deck-row-name');
+    await page.click(page.button('More deck actions'));
     await page.click(page.button('Practice all'));
     assert.equal(page.eval('state.view'), 'study');
     assert.equal(page.eval('state.study.practice'), true);
@@ -380,11 +381,11 @@ describe('signed out: what needs an account', () => {
   test('on a deck: add, bulk add, AI, sub-deck, edit, delete, export', async () => {
     const page = await boot();
     await page.click('.deck-row-name');
-    for (const label of ['Add card', 'Bulk add', 'Generate with AI', 'Sub-deck', 'Edit']) {
+    for (const label of ['Add card', 'Bulk add', 'Generate with AI', 'Sub-deck']) {
       await promptAfter(page, () => page.click(page.button(label)));
     }
-    for (const label of ['Delete', 'Export']) {
-      await promptAfter(page, () => page.click(page.button(label)));
+    for (const label of ['Edit', 'Delete', 'Export']) {
+      await promptAfter(page, async () => { await page.click(page.button('More deck actions')); await page.click(page.button(label)); });
     }
     // The deck is still there, with its cards.
     assert.equal(page.eval('state.decks.length'), 3);
@@ -646,5 +647,166 @@ describe('the results screen in look A', () => {
     assert.equal(page.$$('.results-breakdown-cell').length, 4);
     assert.deepEqual(page.$$('.results-breakdown-label').map(e => e.textContent), ['Again', 'Hard', 'Good', 'Easy']);
     assert.ok(page.hasText('Back to home'));
+  });
+});
+
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
+describe('the deck page: two actions, a More menu, whole-line card rows', () => {
+  const openDeck = async () => { const page = await boot(); await page.click('.deck-row-name'); return page; };
+  const lines = n => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n');
+  // Puts one more card on the open deck, as the card list would load it, and draws the page again.
+  async function addCard(page, front, back) {
+    page.eval(`state.activeDeck.cards.push({ ...state.activeDeck.cards[0], id: 'long-1', noteId: 'long-note', template: 'basic', ord: 0, front: ${JSON.stringify(front)}, back: ${JSON.stringify(back)}, tags: [] }); render();`);
+    await page.settle();
+  }
+  const rowOf = page => page.$('[data-card-id="long-note"]');
+
+  test('the header has Study, Quiz and More, and nothing else', async () => {
+    const page = await openDeck();
+    const buttons = page.$('.deck-actions').querySelectorAll('button');
+    assert.equal(buttons.length, 3, 'two actions and More');
+    assert.equal(buttons[1].textContent.trim(), 'Quiz');
+    assert.equal(buttons[2].getAttribute('aria-label'), 'More deck actions');
+    assert.match(buttons[0].textContent.trim(), /^Study( \(\d+\))?$/);
+    assert.ok(buttons[0].classList.contains('btn-primary'));
+    const more = page.button('More deck actions');
+    assert.equal(more.getAttribute('aria-haspopup'), 'menu');
+    assert.equal(more.getAttribute('aria-expanded'), 'false');
+    assert.equal(page.$('.menu'), null, 'closed to begin with');
+  });
+
+  test('More lists Practice all, Reverse, Export, Edit and Delete in order, Delete last and in the danger colour', async () => {
+    const page = await openDeck();
+    await page.click(page.button('More deck actions'));
+    assert.equal(page.button('More deck actions').getAttribute('aria-expanded'), 'true');
+    const items = page.$$('.menu .menu-item');
+    assert.deepEqual(items.map(i => i.textContent.trim()), ['Practice all', 'Reverse', 'Export', 'Edit', 'Delete']);
+    assert.ok(items[4].classList.contains('menu-item-danger'));
+    assert.match(css, /\.menu-item-danger[^{]*\{[^}]*color: var\(--again-text\)/);
+    assert.equal(page.document.activeElement.textContent.trim(), 'Practice all', 'focus goes to the first item');
+  });
+
+  test('Practice all and Reverse still start practice; Edit opens the deck editor', async () => {
+    const page = await openDeck();
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('Practice all'));
+    assert.equal(page.eval('state.view'), 'study');
+    assert.equal(page.eval('!!state.study.practice'), true);
+    assert.equal(page.eval('!!state.study.reverse'), false);
+    page.eval("location.hash = '#/deck/demo-deck-1'");
+    await page.settle(20);
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('Reverse'));
+    assert.equal(page.eval('!!state.study.reverse'), true);
+    assert.equal(page.$('.menu'), null, 'the menu closed');
+  });
+
+  test('keys: arrows move between items, Escape closes and focus returns to More, Tab closes', async () => {
+    const page = await openDeck();
+    await page.click(page.button('More deck actions'));
+    const key = k => page.document.activeElement.dispatchEvent({ type: 'keydown', key: k, bubbles: true });
+    key('ArrowDown');
+    assert.equal(page.document.activeElement.textContent.trim(), 'Reverse');
+    key('ArrowUp');
+    key('ArrowUp');
+    assert.equal(page.document.activeElement.textContent.trim(), 'Delete', 'wraps to the last');
+    await page.press('Escape');
+    assert.equal(page.$('.menu'), null);
+    assert.equal(page.document.activeElement.getAttribute('aria-label'), 'More deck actions');
+    await page.click(page.button('More deck actions'));
+    key('Tab');
+    await page.settle();
+    assert.equal(page.$('.menu'), null);
+  });
+
+  test('only one menu is open at a time: the header’s and the deck’s', async () => {
+    const page = await openDeck();
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('More options'));
+    assert.equal(page.$$('.menu').length, 1);
+    assert.equal(page.$('.menu').getAttribute('aria-label'), 'More options');
+  });
+
+  test('the numbers are one card: Cards, Due, Learning and New today', async () => {
+    const page = await openDeck();
+    const labels = page.$$('.stats-bar .stat-label').map(l => l.textContent);
+    assert.deepEqual(labels, ['Cards', 'Due', 'Learning', 'New today']);
+    assert.ok(!page.$('.stats-bar').textContent.includes('NaN'));
+  });
+
+  test('a row whose back has 12 lines is clamped; Show all opens it and Show less closes it', async () => {
+    const page = await openDeck();
+    await addCard(page, 'Short question', lines(12));
+    const row = rowOf(page);
+    assert.ok(row.classList.contains('clamped'));
+    const btn = row.querySelector('.row-more');
+    assert.equal(btn.tagName.toLowerCase(), 'button');
+    assert.equal(btn.textContent.trim(), 'Show all');
+    assert.equal(btn.getAttribute('aria-expanded'), 'false');
+    await page.click(btn);
+    assert.ok(!row.classList.contains('clamped'));
+    assert.equal(btn.getAttribute('aria-expanded'), 'true');
+    assert.equal(btn.textContent.trim(), 'Show less');
+    assert.match(css, /-webkit-line-clamp: 4/);
+    assert.doesNotMatch(css.match(/\.card-item\.clamped \.card-item-text[^}]*\}/)[0], /max-height/);
+    await page.click(btn);
+    assert.ok(row.classList.contains('clamped'));
+  });
+
+  test('an opened row stays open when the list is drawn again', async () => {
+    const page = await openDeck();
+    await addCard(page, 'Short question', lines(12));
+    await page.click(rowOf(page).querySelector('.row-more'));
+    page.eval('updateCardList()');
+    await page.settle();
+    assert.ok(!rowOf(page).classList.contains('clamped'));
+    assert.equal(rowOf(page).querySelector('.row-more').getAttribute('aria-expanded'), 'true');
+  });
+
+  test('a long single paragraph (over 280 characters) is clamped too; short rows and four lines are not', async () => {
+    const page = await openDeck();
+    await addCard(page, 'Q', 'word '.repeat(60));
+    assert.ok(rowOf(page).classList.contains('clamped'));
+    page.eval("state.activeDeck.cards.pop(); render();");
+    await addCard(page, 'Q', lines(4));
+    assert.ok(!rowOf(page).classList.contains('clamped'));
+    assert.equal(rowOf(page).querySelector('.row-more'), null, 'no button on a row that is whole');
+    assert.equal(page.$$('.card-item').filter(r => r.querySelector('.row-more')).length, 0, 'the sample cards are all short');
+  });
+});
+
+describe('the deck page, signed in', () => {
+  test('Delete from More removes the deck with an Undo and asks the server only after the wait', async () => {
+    const calls = [];
+    const deck = { id: 'd1', name: 'French', description: '', createdAt: 1, lastStudied: null, parentId: null, color: null, speechFront: '', speechBack: '', examId: null, effectiveExamId: null,
+      cardCount: 1, suspendedCount: 0, newCount: 1, newLimit: 20, newTotal: 1, learningCount: 0, reviewCount: 0, dueCount: 0, examPace: null };
+    const card = { id: 'c1', deckId: 'd1', noteId: 'n1', template: 'basic', ord: 0, front: 'Hello', back: 'Bonjour', tags: [], suspended: false, buriedUntil: null, createdAt: 1,
+      state: 'new', step: 0, ease: 2.5, stability: null, difficulty: null, interval: 0, due: 0, reviews: 0, lapses: 0, lastReview: null };
+    const page = createPage({
+      me: { account: { id: 'a1b2c3d4-0000-4000-8000-000000000001', username: 'sam', displayName: 'Sam', role: 'user', status: 'approved' } },
+      hash: '#/deck/d1',
+      fetchOther: (url, opts, json) => {
+        calls.push(`${opts.method || 'GET'} ${url}`);
+        if (url === '/api/decks') return json(200, [deck]);
+        if (url === '/api/decks/d1') return json(200, { ...deck, cards: [card] });
+        if (url === '/api/decks/d1/cards') return json(200, [card]);
+        if (url === '/api/stats') return json(200, { totalCards: 1, newCards: 1, newToday: 1, learningNow: 0, dueNow: 0, reviewsToday: 0, totalReviews: 0, accuracy: null, streak: 0, sparkline: [0] });
+        if (url === '/api/exams') return json(200, []);
+        if (url === '/api/settings') return json(200, { newPerDay: 20 });
+        return json(404, { error: 'Not found' });
+      },
+    });
+    await page.settle(40);
+    assert.ok(page.button('More deck actions'), 'the deck page is up');
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('Delete'));
+    assert.equal(page.eval('state.decks.length'), 0, 'gone from the page');
+    const toasts = page.document.getElementById('toasts');
+    assert.match(toasts.textContent, /Deleted “French”/, 'with a toast');
+    const undo = toasts.querySelectorAll('button').find(b => b.textContent.trim() === 'Undo');
+    assert.ok(undo, 'that offers Undo');
+    assert.ok(!calls.some(c => c.startsWith('DELETE')), 'nothing deleted on the server yet');
+    await page.click(undo);
+    assert.equal(page.eval('state.decks.length'), 1, 'Undo brings it back');
   });
 });
