@@ -524,9 +524,18 @@ describe('the home cards’ look', () => {
   });
 
   test('the interface scales with one root size on wide screens, in rem, so nothing that measures the page sees a zoom', () => {
-    assert.match(css, /^html \{ font-size: clamp\(100%, [^;]*120%\); \}/m);
+    assert.match(css, /^html \{ font-size: clamp\(100%, min\(calc\(100% \+ \(100vw - 1500px\) \* 0\.016\), calc\(100vh \/ var\(--home-rem, 55\.5\)\)\), 250%\); \}/m);
     assert.ok(!/(^|[^-\w])zoom\s*:/.test(css), 'no CSS zoom');
-    assert.match(rule('.main'), /max-width: 100rem/);
+    assert.match(rule('.main'), /max-width: 92rem/);
+  });
+
+  test('the wide home fills the window: measured at its natural height, room kept for the Tidal pill, no slide in', () => {
+    const wide = css.slice(css.indexOf('@media (min-width: 1600px) {'));
+    assert.match(wide, /#app > :has\(> \.main\.is-home\) \{ min-height: 100vh;/);
+    assert.match(wide, /html\.is-measuring #app > :has\(> \.main\.is-home\) \{ min-height: 0; \}/);
+    assert.match(wide, /body:has\(\.tidal:not\(:empty\)\) \.main\.is-home \{ padding-bottom: 4\.75rem; \}/);
+    assert.match(wide, /#app > \.fade-in:has\(> \.main\.is-home\) \{ animation-name: fadeIn; \}/);
+    assert.match(wide, /\.home-stats \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); grid-template-rows: auto 1fr; grid-template-areas: "today totals" "week week";/);
   });
 });
 

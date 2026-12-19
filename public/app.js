@@ -2539,6 +2539,55 @@ function viewHome() {
   return wrap;
 }
 
+// ── Wide screens: the home is as tall as the window ──────────────────────────
+// Every size in app.css is in rem, so html's font-size scales the whole interface. On a wide screen that size is the
+// smaller of a width limit and the window's height over the home page's height in rem, which is --home-rem (app.css).
+// The home measures itself here, at its natural height with nothing stretched, so it fills the window exactly with
+// any number of decks; the other pages keep the same size, so the header doesn't change between them. Kept on this
+// device (the demo keeps it in the page) so a page opened directly starts at the same size.
+const FIT_WIDE = '(min-width: 1600px)';
+function fitHome() {
+  if (typeof window.matchMedia !== 'function' || typeof getComputedStyle !== 'function') return;
+  const root = document.documentElement;
+  const page = document.querySelector('#app > .fade-in');
+  if (!root || !page?.querySelector('.main.is-home > .home-layout') || !window.matchMedia(FIT_WIDE).matches) return;
+  const rem = () => Number(root.style.getPropertyValue('--home-rem')) || 55.5;
+  const set = n => root.style.setProperty('--home-rem', String(n));
+  const fitsNow = () => page.getBoundingClientRect().height <= root.clientHeight - 0.5;
+  // Text wraps a little differently at each size, so one size can be just too tall while the next is just short:
+  // keep the smallest number that fitted and the biggest that didn't, and settle between them on one that fits.
+  let fits = Infinity, over = 0;
+  root.classList.add('is-measuring');
+  try {
+    for (let i = 0; i < 6; i++) {
+      const now = rem(), size = parseFloat(getComputedStyle(root).fontSize);
+      const tall = page.getBoundingClientRect().height, room = root.clientHeight;
+      if (!(size > 0 && tall > 0 && room > 100)) return;
+      if (tall <= room - 0.5) fits = Math.min(fits, now); else over = Math.max(over, now);
+      // The page's height in rem, made a hair taller so rounding never leaves a scroll bar.
+      let next = Math.ceil((tall / size) * room / (room - 2) * 100) / 100;
+      if (next >= fits) next = fits;
+      else if (next <= over) next = Math.ceil((fits < Infinity ? (over + fits) / 2 : over * 1.01) * 100) / 100;
+      if (Math.abs(next - now) < 0.01) break;
+      set(next);
+      // Held at a limit (1x, or the width's): a different number changes nothing, so stop with this one.
+      if (parseFloat(getComputedStyle(root).fontSize) === size) break;
+    }
+    if (fits < Infinity && !fitsNow()) set(fits);
+  } finally {
+    root.classList.remove('is-measuring');
+  }
+  prefs.set('homeRem', rem());
+}
+try {
+  const rem = Number(JSON.parse(localStorage.getItem('gf.homeRem')));
+  if (rem >= 20 && rem <= 200) document.documentElement.style.setProperty('--home-rem', String(rem));
+} catch {}
+let fitResize = null;
+window.addEventListener('resize', () => { clearTimeout(fitResize); fitResize = setTimeout(() => { if (state.view === 'home') fitHome(); }, 150); });
+// The text's own font arrives after the first drawing and changes its height a little: measure again then.
+document.fonts?.addEventListener?.('loadingdone', () => { if (state.view === 'home') fitHome(); });
+
 // ── Deck view and its card list ────────────────────────────────────────────
 const CARD_PAGE = 200;
 const newCardView = () => ({ q: '', status: 'all', tag: '', sort: 'added', limit: CARD_PAGE, selected: new Set(), expanded: new Set() });
@@ -4308,6 +4357,7 @@ function render() {
   if (document.querySelector('[data-countdown]')) startCountdownTicker();
   else stopCountdownTicker();
   renderTidal();
+  if (state.view === 'home') fitHome();
 }
 
 // ── Tidal ────────────────────────────────────────────────────────────────────
@@ -4390,7 +4440,13 @@ function tidalContextDeck() {
   return deck ? { id, root: deck } : null;
 }
 
+// The pill takes room at the foot of the wide home (app.css), so the home is measured again when it comes or goes.
 function renderTidal() {
+  const had = !!tidal.el?.firstChild;
+  drawTidal();
+  if (state.view === 'home' && had !== !!tidal.el?.firstChild) fitHome();
+}
+function drawTidal() {
   if (!state.user) {
     Object.assign(tidal, { data: null, requested: false, open: false });
   } else if (!tidal.requested) {
