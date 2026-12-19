@@ -2251,7 +2251,12 @@ function buildHeader() {
 
 // One menu at a time: state.menuOpen is false, or the name of the open menu ('header' or 'deck').
 function menuItem(icon, label, run, extra = {}) {
-  return h('button', { cls: `menu-item${extra.cls ? ' ' + extra.cls : ''}`, role: 'menuitem', tabindex: '-1', 'data-key': extra.key, onclick: () => { state.menuOpen = false; run(); } },
+  return h('button', { cls: `menu-item${extra.cls ? ' ' + extra.cls : ''}`, role: 'menuitem', tabindex: '-1', 'data-key': extra.key, onclick: e => {
+      state.menuOpen = false;
+      // The item goes when the menu closes, so a dialog opened from it must hand focus back to the menu's own button.
+      (e.currentTarget || e.target)?.closest?.('.menu-wrap')?.querySelector('.menu-button')?.focus();
+      run();
+    } },
     h('span', { html: icon }), label);
 }
 function menuToggler(which) {
@@ -2611,6 +2616,7 @@ function buildCardListRegion(deck) {
 
   const allShownSelected = shown.length > 0 && shown.every(n => cv.selected.has(n.id));
   const selectAll = h('input', { type: 'checkbox', cls: 'card-check', 'aria-label': 'Select all cards shown' });
+  const selectAllBox = h('label', { cls: 'card-check-hit' }, selectAll);
   selectAll.checked = allShownSelected;
   selectAll.addEventListener('change', () => {
     for (const n of shown) selectAll.checked ? cv.selected.add(n.id) : cv.selected.delete(n.id);
@@ -2620,7 +2626,7 @@ function buildCardListRegion(deck) {
   const word = deck.cards.length === all.length ? 'card' : 'note';
   const count = notes.length === all.length ? plural(all.length, word) : `${notes.length} of ${plural(all.length, word)}`;
   region.appendChild(h('div', { cls: 'card-list-summary' },
-    selectAll,
+    selectAllBox,
     h('span', {}, word === 'note' ? `${count} · ${plural(deck.cards.length, 'card')}` : count),
   ));
 
@@ -2673,6 +2679,7 @@ function noteRow(note, number, deck) {
   const cv = state.cardView;
   const selected = cv.selected.has(note.id);
   const check = h('input', { type: 'checkbox', cls: 'card-check', 'aria-label': `Select card ${number}` });
+  const checkBox = h('label', { cls: 'card-check-hit' }, check);
   check.checked = selected;
   check.addEventListener('change', () => { check.checked ? cv.selected.add(note.id) : cv.selected.delete(note.id); updateCardList(); });
   const cloze = note.template === 'cloze';
@@ -2696,10 +2703,10 @@ function noteRow(note, number, deck) {
     note.template === 'reverse' ? h('span', { cls: 'note-type' }, 'Front ⇄ back') : null,
     cloze ? h('span', { cls: 'note-type' }, `Cloze · ${plural(note.cards.length, 'card')}`) : null,
     ...note.tags.map(tag => h('button', { cls: 'note-tag', title: `Show cards tagged ${tag}`,
-      onclick: e => { e.stopPropagation(); cv.tag = tag; cv.limit = CARD_PAGE; render(); } }, '#' + tag)),
+      onclick: e => { e.stopPropagation(); cv.tag = tag; cv.limit = CARD_PAGE; render(); } }, h('span', { cls: 'note-tag-pill' }, '#' + tag))),
   ].filter(Boolean);
   const row = h('div', { cls: `card-item${selected ? ' selected' : ''}${clamped ? ' clamped' : ''}`, 'data-card-id': note.id },
-    check,
+    checkBox,
     h('div', { cls: 'card-item-number', 'aria-hidden': 'true' }, String(number)),
     h('div', { cls: 'card-item-main' },
       h('div', { cls: 'card-item-content', ondblclick: edit },

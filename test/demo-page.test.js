@@ -682,8 +682,45 @@ describe('the deck page: two actions, a More menu, whole-line card rows', () => 
     const items = page.$$('.menu .menu-item');
     assert.deepEqual(items.map(i => i.textContent.trim()), ['Practice all', 'Reverse', 'Export', 'Edit', 'Delete']);
     assert.ok(items[4].classList.contains('menu-item-danger'));
-    assert.match(css, /\.menu-item-danger[^{]*\{[^}]*color: var\(--again-text\)/);
+    // The danger rules must come after the plain item rules (same specificity), and cover hover and focus too.
+    const at = sel => css.indexOf(sel);
+    assert.ok(at('.menu-item-danger, .menu-item-danger:hover, .menu-item-danger:focus { color: var(--again-text); }') > at('.menu-item:hover, .menu-item:focus {'), 'the danger colour is declared after the item hover and focus rules');
+    assert.ok(at('.menu-item-danger, .menu-item-danger:hover') > at('.menu-item {\n'), 'and after the plain item');
     assert.equal(page.document.activeElement.textContent.trim(), 'Practice all', 'focus goes to the first item');
+  });
+
+  test('after Edit’s dialog closes, focus is back on the More button', async () => {
+    const page = await openDeck();
+    const close = () => page.click(page.$('.modal').querySelectorAll('button').find(b => b.textContent.trim() === 'Close'));
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('Edit'));   // the demo answers with its sign-in dialog
+    assert.ok(page.$('.modal'));
+    await close();
+    assert.equal(page.$('.modal'), null);
+    assert.equal(page.document.activeElement.getAttribute('data-key'), 'btn-deck-menu');
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('Delete'));
+    await close();
+    assert.equal(page.document.activeElement.getAttribute('data-key'), 'btn-deck-menu', 'and after Delete’s sign-in prompt');
+  });
+
+  test('the phone rules: More sits at the right on an empty deck, checkboxes and tags have 44px hit areas', () => {
+    const phone = css.slice(css.indexOf('/* ── Deck page on phones'), css.indexOf('/* ── Phones: the tabs move'));
+    assert.match(phone, /\.deck-actions \{ width: 100%; justify-content: flex-end; \}/);
+    assert.match(phone, /\.card-check-hit \{ width: 2\.75rem; height: 2\.75rem; \}/);
+    assert.match(phone, /\.note-tag \{ min-height: 2\.75rem; min-width: 2\.75rem;/);
+  });
+
+  test('every checkbox sits in a hit-area label, and a tag’s pill is inside its button', async () => {
+    const page = await openDeck();
+    const boxes = page.$$('.card-check');
+    assert.ok(boxes.length > 1);
+    assert.ok(boxes.every(b => b.parentNode.classList.contains('card-check-hit')));
+    page.eval("state.activeDeck.cards.push({ ...state.activeDeck.cards[0], id: 't1', noteId: 'tn', tags: ['one', 'two'] }); render();");
+    await page.settle();
+    const tags = page.$$('.note-tag');
+    assert.ok(tags.length >= 2);
+    assert.ok(tags.every(t => t.querySelector('.note-tag-pill')));
   });
 
   test('Practice all and Reverse still start practice; Edit opens the deck editor', async () => {

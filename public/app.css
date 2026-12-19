@@ -294,8 +294,6 @@ body {
 .deck-header-left h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.4px; line-height: 1.2; margin-bottom: 0.375rem; overflow-wrap: anywhere; }
 .deck-header-left p { color: var(--text-2); font-size: 0.9375rem; line-height: 1.5; max-width: 37.5rem; overflow-wrap: anywhere; }
 .deck-actions { display: flex; align-items: center; gap: 0.5rem; flex: none; }
-.menu-item-danger, .menu-item-danger:hover, .menu-item-danger:focus { color: var(--again-text); }
-.menu-item-danger { margin-top: 0.25rem; border-top: 1px solid var(--border); border-radius: 0 0 var(--r-sm) var(--r-sm); }
 
 .stats-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.875rem 1.5rem; padding: 1.125rem 1.5rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); margin-bottom: 1.375rem; }
 .stats-last { grid-column: 1 / -1; padding-top: 0.75rem; border-top: 1px solid var(--divider); font-size: 0.8125rem; color: var(--text-3); }
@@ -681,6 +679,9 @@ a.logo, a.back-link, a.back-btn, a.btn, .deck-exam-link { color: inherit; text-d
   font: inherit; font-size: 0.8438rem; border-radius: var(--r-sm); cursor: pointer;
 }
 .menu-item:hover, .menu-item:focus { background: var(--surface-3); color: var(--text); outline: none; }
+/* After the plain item rules, so Delete stays red at rest, on hover and on focus. */
+.menu-item-danger, .menu-item-danger:hover, .menu-item-danger:focus { color: var(--again-text); }
+.menu-item-danger { margin-top: 0.25rem; border-top: 1px solid var(--border); border-radius: 0 0 var(--r-sm) var(--r-sm); }
 
 /* ── Toasts and dialogs ───────────────────────────────────────────────── */
 .toasts {
@@ -828,11 +829,10 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .card-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.375rem; }
 .card-item-meta { display: flex; flex-wrap: wrap; gap: 0.375rem; align-items: center; }
 .note-type { font-size: 0.6875rem; color: var(--text-3); font-family: var(--mono); }
-.note-tag {
-  font: inherit; font-size: 0.6875rem; color: var(--sky); background: var(--sky-dim); border: none;
-  padding: 1px 0.4375rem; border-radius: 0.625rem; cursor: pointer;
-}
-.note-tag:hover { background: var(--easy-ring); }
+.note-tag { display: inline-flex; align-items: center; padding: 0; border: none; background: none; font: inherit; cursor: pointer; }
+.note-tag-pill { font-size: 0.6875rem; color: var(--sky); background: var(--sky-dim); padding: 1px 0.4375rem; border-radius: 0.625rem; }
+.note-tag:hover .note-tag-pill { background: var(--easy-ring); }
+.card-check-hit { display: inline-flex; align-items: center; justify-content: center; flex: none; cursor: pointer; }
 .card-statuses { display: flex; flex-direction: column; gap: 0.25rem; align-items: flex-end; flex-shrink: 0; }
 .card-status-side { font-family: var(--mono); opacity: 0.75; margin-right: 0.3125rem; font-weight: 500; }
 .chip-suspended { background: var(--surface-3); color: var(--text-3); text-decoration: line-through; }
@@ -1092,7 +1092,7 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
   .deck-header { flex-direction: column; align-items: stretch; margin-bottom: 1.125rem; }
   .deck-header-left { flex: none; }
   .deck-header-left h1 { font-size: 1.5rem; }
-  .deck-actions { width: 100%; }
+  .deck-actions { width: 100%; justify-content: flex-end; }
   .deck-actions > .btn { flex: 1; justify-content: center; }
   .deck-actions .menu-wrap { flex: none; }
   .deck-actions .menu { max-width: calc(100vw - 2.25rem); }
@@ -1106,13 +1106,16 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
   .card-toolbar select { width: 100%; min-width: 0; }
   .card-toolbar > :last-child:nth-child(even) { grid-column: 1 / -1; }
   .card-toolbar .form-input { min-height: 2.75rem; }
-  .card-item-main { flex: 1 1 calc(100% - 2.5rem); }
+  .card-item-main { flex: 1 1 calc(100% - 2.625rem); }
   .card-item-content { grid-template-columns: minmax(0, 1fr); gap: 0.625rem; }
   .row-more { min-height: 2.75rem; padding: 0 0.5rem 0 0; }
   .breadcrumbs .back-link { min-height: 2.75rem; display: inline-flex; align-items: center; }
-  .note-tag { position: relative; }
-  .note-tag::after { content: ''; position: absolute; inset: -0.5rem -0.25rem; }
+  .note-tag { min-height: 2.75rem; min-width: 2.75rem; justify-content: center; }
+  .card-item .card-item-meta { gap: 0 0.25rem; margin-block: -0.625rem; }
   .card-check { width: 1.25rem; height: 1.25rem; }
+  .card-check-hit { width: 2.75rem; height: 2.75rem; }
+  .card-item > .card-check-hit { margin: -0.75rem 0 -0.75rem -0.75rem; }
+  .card-list-summary { padding-block: 0; padding-left: 0.375rem; }
 }
 
 /* ── Phones: the tabs move to a bar at the bottom ─────────────────────── */
