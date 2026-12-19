@@ -35,11 +35,11 @@
 
 /* Wide screens: the whole interface scales with the window so a desktop page fills it the same way on a 1080p, a 1440p or a
    bigger screen. Two limits, the smaller wins: the width (1x at 1500 CSS px, growing from there) and the height (the home
-   page fills the window: --home-rem is its height in rem, measured by fitHome in app.js, about 55.5 with three decks).
-   Every size in this file is in rem, so one font-size here scales it all, and nothing that measures the page (tooltips,
-   charts, the card flip, drag and drop) ever sees a scaled coordinate space, which CSS zoom or a transform would give it.
-   Phones, tablets and small laptops stay at 1x. */
-html { font-size: clamp(100%, min(calc(100% + (100vw - 1500px) * 0.016), calc(100vh / var(--home-rem, 55.5))), 250%); }
+   page takes nine tenths of the window's height, sitting at the top: --home-rem is its height in rem, measured by fitHome
+   in app.js, about 57 with three decks). Every size in this file is in rem, so one font-size here scales it all, and
+   nothing that measures the page (tooltips, charts, the card flip, drag and drop) ever sees a scaled coordinate space,
+   which CSS zoom or a transform would give it. Phones, tablets and small laptops stay at 1x. */
+html { font-size: clamp(100%, min(calc(100% + (100vw - 1500px) * 0.016), calc(90vh / var(--home-rem, 57))), 250%); }
 
 body {
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -1205,18 +1205,8 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
   .home-col-b .home-side > * { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; }   /* the shorter card's content sits in the middle of the shared height */
   .home-stats-wrap { display: flex; flex-direction: column; }
   .home-stats { flex: 1; }
-  /* Tighter so the demo home, with its three decks, fits one 1080p or 1440p screen without scrolling. */
+  /* Tighter, so the home's tenth of the window to spare is all under it (where the Tidal pill floats, clear of the decks). */
   .main.is-home { padding-top: 1.25rem; padding-bottom: 1.25rem; }
-  /* The page reaches the bottom of the window: the header and main share the screen, and the second row
-     (numbers beside the decks) grows to fill what is left. With many decks it simply grows past it and scrolls. */
-  #app > :has(> .main.is-home) { min-height: 100vh; display: flex; flex-direction: column; }
-  html.is-measuring #app > :has(> .main.is-home) { min-height: 0; }   /* fitHome measures the home's natural height */
-  /* No slide in: the page is exactly as tall as the window, so moving it down would show a scroll bar for a moment. */
-  #app > .fade-in:has(> .main.is-home) { animation-name: fadeIn; }
-  /* The Tidal pill floats in the bottom corner: with it showing, the home leaves room for it under the decks. */
-  body:has(.tidal:not(:empty)) .main.is-home { padding-bottom: 4.75rem; }
-  .main.is-home { flex: 1 0 auto; width: 100%; display: flex; flex-direction: column; }
-  .main.is-home > .home-layout { flex: 1 0 auto; grid-template-rows: auto 1fr; }
   .is-home .home-head { margin-bottom: 0.875rem; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 1rem; }
   .is-home .home-head h1 { margin-top: 0; font-size: 1.75rem; }
   .home-hero .hero-panel { min-height: 19rem; }
