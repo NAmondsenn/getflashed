@@ -2236,7 +2236,6 @@ function buildHeader() {
       h('button', { cls: 'header-search-trigger', onclick: () => openSearch(), 'aria-label': 'Search decks and cards', 'data-key': 'btn-search' },
         h('span', { html: I.search }),
         h('span', { cls: 'search-label' }, 'Search'),
-        h('kbd', { cls: 'kbd-hint' }, `${cmdKey} K`),
       ),
       // Signed out the way in is a full-page link; a waiting account has its card on home instead.
       state.demo && !state.waiting ? h('a', { cls: 'btn btn-ghost header-signin', href: AccountPage.signInHref('password') }, 'Sign in') : null,

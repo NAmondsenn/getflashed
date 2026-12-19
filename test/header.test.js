@@ -63,7 +63,7 @@ describe('the header, signed out', () => {
     const search = header.querySelector('[data-key="btn-search"]');
     assert.equal(search.getAttribute('aria-label'), 'Search decks and cards');
     assert.match(search.textContent, /Search/);
-    assert.ok(search.querySelector('kbd'));
+    assert.equal(search.querySelector('kbd'), null, 'no Ctrl K hint (his call, 19 Dec)');
     assert.equal(header.querySelector('[data-key="btn-new-deck"]'), null);
     assert.ok(page.$('main [data-key="btn-new-deck"]'), 'New deck is on the page, beside Your decks');
     const kids = header.querySelectorAll('.logo, .tabs, [data-key="btn-search"]');
