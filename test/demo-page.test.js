@@ -121,7 +121,7 @@ describe('signed out: the demo home', () => {
     assert.deepEqual(flow, ['home-hero', 'home-stats-wrap', 'home-side', 'decks-card'], 'two columns in the source: hero over the numbers, card over the decks');
     const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8');
     assert.match(css, /@media \(min-width: 1001px\) \{\s*\.home-layout \{ grid-template-columns: minmax\(0, 1fr\) 23.5rem;/);
-    assert.match(css, /@media \(min-width: 1600px\) \{\s*\.home-layout \{ grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);/);
+    assert.match(css, /@media \(min-width: 1600px\) \{\s*(\/\*[^*]*\*\/\s*)?\.home-layout \{ grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\); grid-template-areas: "hero side" "stats decks";/);
   });
 
   test('?signin=failed says so on the card, and the address bar is cleaned', async () => {

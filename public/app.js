@@ -2489,7 +2489,7 @@ function subdeckItem(deck) {
 }
 
 function viewHome() {
-  const wrap = h('div', { cls: 'fade-in page-home' });
+  const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
   const main = h('main', { cls: 'main is-home', id: 'main' });
   const decks = state.decks;

@@ -1196,13 +1196,12 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
 
 /* ── Wide screens: home in two columns ── */
 @media (min-width: 1600px) {
-  .home-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: none; align-items: stretch; }
-  .home-col { display: flex; flex-direction: column; gap: 1.25rem; }
-  .home-hero, .home-side, .home-stats-wrap, .decks-card { grid-area: auto; }
-  .home-col-b .home-side { flex: none; }
-  .home-col-a .home-stats-wrap { flex: 1 1 auto; display: flex; flex-direction: column; }
-  .home-col-a .home-stats { flex: 1; }
-  .home-col-b .decks-card { flex: 1 1 auto; }
+  /* A 2x2 grid so the rows line up: hero beside the side card, then the numbers beside the decks. */
+  .home-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "hero side" "stats decks"; align-items: stretch; }
+  .home-col-b .home-side { display: flex; flex-direction: column; }
+  .home-col-b .home-side > * { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; }   /* the shorter card's content sits in the middle of the shared height */
+  .home-stats-wrap { display: flex; flex-direction: column; }
+  .home-stats { flex: 1; max-height: 24rem; }   /* many decks make the decks card tall; the numbers keep their own height */
   /* Tighter so the demo home, with its three decks, fits one 1080p or 1440p screen without scrolling. */
   .main.is-home { padding-top: 1.25rem; padding-bottom: 1.25rem; }
   .is-home .home-head { margin-bottom: 0.875rem; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 1rem; }
@@ -1231,15 +1230,13 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
   .deck-row-desc { order: 2; flex: 1 1 8rem; min-width: 0; margin-top: 0.125rem; display: block; white-space: nowrap; text-overflow: ellipsis; }
 }
 
-/* ── Wide screens: when the page is shorter than the window, its block sits in the middle of the space under the header ── */
+/* ── Wide screens: the study block sits in the middle of the space under its header ── */
 @media (min-width: 1001px) {
-  .page-home { min-height: 100vh; display: flex; flex-direction: column; }
-  .page-home > .main { flex: 1 1 auto; width: 100%; display: flex; flex-direction: column; justify-content: center; }
   .study-content { justify-content: center; padding-block: 3.5rem; }
 }
 /* ── Wide screens: reading columns stay readable ── */
-/* Exams stay one column; the rows read best at about 60rem, left-aligned with the page title. */
-.main.is-exams > * { max-width: 60rem; }
+/* Exams stay one column; the rows read best at about 60rem, centred on the page. */
+.main.is-exams > * { max-width: 60rem; margin-inline: auto; }
 @media (min-width: 1700px) {
   .study-content > *, .study-extras > * { max-width: 52rem; }
 }

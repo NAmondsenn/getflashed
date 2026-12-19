@@ -523,12 +523,11 @@ describe('round 3: the hero promises the first card, a chart tip only lives with
     for (const r of rows) assert.ok(r[0] < r[1] && r[1] < r[2], r.join('/'));
   });
 
-  test('CSS: exams stay one column at every width, and the home and study blocks centre only on wide screens', () => {
+  test('CSS: exams stay one centred column, wide home is a 2x2 grid, study centres', () => {
     assert.ok(!/\.exams-list \{ display: grid/.test(css), 'no multi-column exams grid');
-    assert.match(css, /\.main\.is-exams > \* \{ max-width: 60rem; \}/);
-    const wide = css.slice(css.indexOf('when the page is shorter than the window'));
-    assert.match(wide.slice(0, wide.indexOf('}\n') + 2), /@media \(min-width: 1001px\)/);
-    assert.match(wide, /\.page-home > \.main \{[^}]*justify-content: center/);
-    assert.match(wide, /\.study-content \{ justify-content: center/);
+    assert.match(css, /\.main\.is-exams > \* \{ max-width: 60rem; margin-inline: auto; \}/);
+    assert.ok(!css.includes('.page-home'), 'home is not centred vertically');
+    assert.match(css, /grid-template-areas: "hero side" "stats decks"/);
+    assert.match(css, /\.study-content \{ justify-content: center/);
   });
 });
