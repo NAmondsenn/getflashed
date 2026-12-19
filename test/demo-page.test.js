@@ -484,3 +484,19 @@ describe('the deck cards’ look', () => {
     assert.match(rule('.main'), /max-width: 70rem/);
   });
 });
+
+describe('card content cannot carry styles', () => {
+  test('renderRich asks the sanitizer to drop style attributes and still runs maths', async () => {
+    const page = await boot();
+    const seen = [];
+    page.context.marked = { parse: t => t };
+    page.context.DOMPurify = { sanitize: (html, opts) => { seen.push(opts); return html; } };
+    let maths = 0;
+    page.context.renderMathInElement = () => { maths++; };
+    page.eval("renderRich(document.createElement('div'), 'a $x^2$ <span style=\"color:red\">x</span>')");
+    assert.equal(seen.length, 1);
+    assert.deepEqual([...seen[0].FORBID_ATTR], ['style']);
+    assert.deepEqual([...seen[0].ADD_ATTR], ['target', 'rel']);
+    assert.equal(maths, 1, 'KaTeX still runs');
+  });
+});

@@ -576,6 +576,8 @@ app.use(helmet({
       defaultSrc:     ["'self'"],
       scriptSrc:      ["'self'"],
       styleSrc:       ["'self'", 'https://fonts.googleapis.com'],
+      // KaTeX output and the page's own SVG icons set style attributes. Style elements stay blocked.
+      styleSrcAttr:   ["'unsafe-inline'"],
       fontSrc:        ["'self'", 'https://fonts.gstatic.com'],
       imgSrc:         ["'self'", 'data:', 'https:'],
       connectSrc:     ["'self'"],

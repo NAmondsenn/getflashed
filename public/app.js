@@ -569,7 +569,7 @@ function renderRich(target, text) {
   try { html = marked.parse(masked, { breaks: true, gfm: true }); }
   catch { target.textContent = text; return target; }
   html = html.replace(/(\d+)/g, (_, i) => escapeHtml(maths[i] ?? ''));
-  html = DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'] });
+  html = DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'], FORBID_ATTR: ['style'] });
   const inner = document.createElement('div');
   inner.className = 'rich-text';
   inner.innerHTML = html;

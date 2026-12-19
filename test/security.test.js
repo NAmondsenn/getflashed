@@ -51,6 +51,9 @@ describe('hardened server', () => {
     const csp = r.headers.get('content-security-policy');
     assert.match(csp, /script-src 'self'(;|$)/);
     assert.match(csp, /frame-ancestors 'none'/);
+    // The page's own style attributes (KaTeX, SVG icons) are allowed; style elements and stylesheets are not.
+    assert.match(csp, /style-src-attr 'unsafe-inline'/);
+    assert.doesNotMatch(csp.match(/style-src [^;]*/)[0], /unsafe-inline/);
     assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(r.headers.get('x-powered-by'), null);
   });
