@@ -472,10 +472,10 @@ describe('the deck cards’ look', () => {
     const card = rule('.deck-card');
     assert.ok(card && !/repeating-linear-gradient/.test(card), 'no ruled lines');
     assert.ok(!/\.deck-card::before/.test(css), 'no margin line');
-    assert.match(card, /border-radius: var\(--r\);/);
-    assert.match(rule('.stat-cell'), /border-radius: var\(--r\);/);
-    assert.match(rule('.review-banner'), /border-radius: var\(--r\);/);
-    assert.match(css, /\.demo-top-card \.auth-box \{[^}]*border-radius: var\(--r\)/);
+    assert.match(card, /border-radius: var\(--r-card\);/);
+    assert.match(rule('.stat-cell'), /border-radius: var\(--r-card\);/);
+    assert.match(rule('.review-banner'), /border-radius: var\(--r-card\);/);
+    assert.match(css, /\.demo-top-card \.auth-box \{[^}]*border-radius: var\(--r-card\)/);
   });
 
   test('the interface scales with one root size on wide screens, in rem, so nothing that measures the page sees a zoom', () => {
