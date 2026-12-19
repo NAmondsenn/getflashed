@@ -253,16 +253,17 @@
     return schedule(card, rating, now, { ...options, tz, rng: () => 0.5 });
   }
 
-  // "1m", "10m", "1d", "4d", "1.5mo", "2y": time until the next showing.
+  // "1 min", "10 min", "2 hours", "4 days", "1.5 months", "2 years": time until the next showing, in words.
   function formatInterval(next, now) {
+    const unit = (n, one, many) => `${n} ${n === 1 ? one : many}`;
     if (isLearning(next)) {
       const minutes = Math.max(1, Math.round((next.due - now) / MINUTE));
-      return minutes < 60 ? `${minutes}m` : `${Math.round(minutes / 60)}h`;
+      return minutes < 60 ? `${minutes} min` : unit(Math.round(minutes / 60), 'hour', 'hours');
     }
     const d = next.interval;
-    if (d < 30)  return `${d}d`;
-    if (d < 365) return `${+(d / 30).toFixed(1)}mo`;
-    return `${+(d / 365).toFixed(1)}y`;
+    if (d < 30)  return unit(d, 'day', 'days');
+    if (d < 365) return unit(+(d / 30).toFixed(1), 'month', 'months');
+    return unit(+(d / 365).toFixed(1), 'year', 'years');
   }
 
   return {

@@ -35,7 +35,7 @@ test('day arithmetic survives daylight-saving changes', () => {
 
 test('new cards: each button does something different', () => {
   const labels = [1, 2, 3, 4].map(r => S.formatInterval(S.preview({ state: 'new' }, r, now, tz), now));
-  assert.deepEqual(labels, ['1m', '6m', '10m', '16d']);
+  assert.deepEqual(labels, ['1 min', '6 min', '10 min', '16 days']);
 });
 
 test('the first answer sets the memory state from the FSRS defaults', () => {
@@ -136,9 +136,12 @@ test('replaying a history gives the same memory state as answering step by step'
 });
 
 test('interval labels', () => {
-  assert.equal(S.formatInterval({ state: 'review', interval: 45 }, now), '1.5mo');
-  assert.equal(S.formatInterval({ state: 'review', interval: 730 }, now), '2y');
-  assert.equal(S.formatInterval({ state: 'learning', due: now + 90 * 60 * 1000 }, now), '2h');
+  assert.equal(S.formatInterval({ state: 'review', interval: 45 }, now), '1.5 months');
+  assert.equal(S.formatInterval({ state: 'review', interval: 730 }, now), '2 years');
+  assert.equal(S.formatInterval({ state: 'learning', due: now + 90 * 60 * 1000 }, now), '2 hours');
+  assert.equal(S.formatInterval({ state: 'review', interval: 1 }, now), '1 day');
+  assert.equal(S.formatInterval({ state: 'review', interval: 30 }, now), '1 month');
+  assert.equal(S.formatInterval({ state: 'learning', due: now + 60 * 60 * 1000 }, now), '1 hour');
 });
 
 test('rejects unknown time zones', () => {

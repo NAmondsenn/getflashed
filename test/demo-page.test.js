@@ -279,16 +279,16 @@ describe('signed out: studying the demo', () => {
     assert.deepEqual(labels, ['Again', 'Hard', 'Good', 'Easy']);
     const intervals = page.$$('.rating-interval').map(e => e.textContent);
     assert.equal(intervals.length, 4);
-    assert.ok(intervals.every(t => /^\d+(\.\d+)?(m|h|d|mo|y)$/.test(t)), `next-interval labels: ${intervals}`);
+    assert.ok(intervals.every(t => /^\d+(\.\d+)? (min|hours?|days?|months?|years?)$/.test(t)), `next-interval labels, in words: ${intervals}`);
     assert.equal(page.eval('state.study.current.state'), 'review', 'a due card comes first');
-    assert.equal(intervals[0], '10m', 'forgetting a review card relearns it in 10 minutes');
+    assert.equal(intervals[0], '10 min', 'forgetting a review card relearns it in 10 minutes');
 
     // Grade everything with Easy until the session ends (a learning card comes back until it is graduated).
     const shown = await gradeAll(page, '4');
     const fresh = shown.find(c => c.state === 'new');
     assert.ok(fresh, 'new cards were studied too');
-    assert.equal(fresh.labels[0], '1m');
-    assert.equal(fresh.labels[2], '10m');
+    assert.equal(fresh.labels[0], '1 min');
+    assert.equal(fresh.labels[2], '10 min');
     assert.equal(page.eval('state.view'), 'results');
     assert.ok(page.$('.results-actions'));
     assert.ok(page.hasText('Back to deck'));
@@ -638,7 +638,7 @@ describe('the study screen in look A', () => {
     const btns = page.$$('.rating-btn');
     assert.deepEqual(btns.map(b => b.querySelector('.rating-label').textContent.trim()), ['Again', 'Hard', 'Good', 'Easy']);
     assert.deepEqual(btns.map(b => b.querySelector('.rating-key').textContent.trim()), ['key 1', 'key 2', 'key 3', 'key 4']);
-    assert.ok(btns.every(b => /^\d+(\.\d+)?(m|h|d|mo|y)$/.test(b.querySelector('.rating-interval').textContent)));
+    assert.ok(btns.every(b => /^\d+(\.\d+)? (min|hours?|days?|months?|years?)$/.test(b.querySelector('.rating-interval').textContent)));
     await page.press('3');
     assert.equal(page.eval('state.study.answers'), 1, 'key 3 still grades');
     assert.ok(squash(page.$('.study-count')).startsWith('2 of'), 'and the count moves on');
@@ -681,7 +681,7 @@ describe('the study screen in look A', () => {
     assert.match(block('.study-prompt-btn'), /border-radius: var\(--r\)/);
   });
 
-  test('the extras keep to the card column, the explain button is plain, and the hint leaves the gap alone', async () => {
+  test('the extras keep to the card column, the explain button is quiet with its sparkle, and the hint leaves the gap alone', async () => {
     assert.match(css, /\.study-extras > \* \{ width: 100%; max-width: 45rem; margin-inline: auto; \}/);
     assert.ok(!/\.study-content > \.explain-btn/.test(css), 'no dead selector');
     assert.match(css, /\.btn\.explain-btn \{[^}]*background: transparent/);
@@ -691,7 +691,7 @@ describe('the study screen in look A', () => {
     const page = await startAll();
     await page.press(' ');
     const ex = page.$('.explain-btn');
-    assert.ok(ex && !ex.querySelector('svg') && ex.textContent.trim() === 'Explain this answer');
+    assert.ok(ex && ex.querySelector('svg') && ex.textContent.trim() === 'Explain this answer', 'plain, with its sparkle');
   });
 
   test('on phones the Tidal pill follows the page while studying, so it never covers a grade or the card text', () => {

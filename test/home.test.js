@@ -102,8 +102,28 @@ describe('the demo home (signed out)', () => {
     assert.match(hero, /24 of 41 reviews today/);
     assert.match(hero, /9-day streak/);
     assert.equal(page.$('.hero-bar').getAttribute('aria-valuenow'), '59');
-    assert.ok(page.$$('.hero-actions button').some(b => b.textContent === 'Study all decks'));
-    assert.ok(!page.hasText('Quiz me'));
+    assert.deepEqual(page.$$('.hero-actions button').map(b => b.textContent), ['Study all decks', 'Quiz me']);
+    assert.deepEqual(page.dataCalls(), []);
+  });
+
+  test('Quiz me beside Study all decks: twenty multiple-choice questions from all the decks, as practice', async () => {
+    const page = await demo();
+    const btn = page.$('[data-key="btn-quiz-all"]');
+    assert.ok(btn.classList.contains('btn-ghost'), 'the quieter of the two');
+    await page.click(btn);
+    await page.settle(20);
+    assert.equal(page.eval('state.view'), 'study');
+    assert.equal(page.eval('state.study.mode'), 'choice');
+    assert.equal(page.eval('state.study.practice'), true, 'the schedule is left alone');
+    assert.equal(page.eval('state.study.deckId'), null);
+    assert.equal(page.eval('new Set(state.study.pool.map(c => c.deckId)).size'), page.eval('state.decks.length'), 'cards from every deck');
+    assert.equal(page.eval('state.study.total'), Math.min(20, page.eval('onePerNote(state.study.pool).length')), 'twenty notes, one card of each');
+    assert.equal(page.$$('.quiz-option').length, 4);
+    // The wrong answers come from the card's own deck while it has enough, so the subject doesn't give the answer away.
+    const fromDeck = page.eval(`(() => { const s = state.study, deck = s.current.deckId;
+      const own = new Set(s.pool.filter(c => c.deckId === deck).map(c => choiceText(c)));
+      return { same: s.options.filter(o => own.has(o.md)).length, own: own.size }; })()`);
+    assert.equal(fromDeck.same, Math.min(4, fromDeck.own));
     assert.deepEqual(page.dataCalls(), []);
   });
 
@@ -214,7 +234,7 @@ describe('signed in', () => {
     const hero = norm(page.$('.home-hero'));
     assert.match(hero, /All caught up/);
     assert.ok(!/0 cards today/.test(hero));
-    assert.equal(page.$('.hero-actions'), null);
+    assert.deepEqual(page.$$('.hero-actions button').map(b => b.textContent), ['Quiz me'], 'only the practice way in');
     assert.equal(page.$('.hero-card'), null);
     assert.ok(!page.$$('button').some(b => b.textContent.includes('Study all')));
     assert.equal(page.$('.hero-bar'), null, 'no bar with nothing done and nothing to do');
@@ -228,6 +248,18 @@ describe('signed in', () => {
     }
   });
 
+  test('Quiz me asks each deck for its own cards, says so when there are too few, and is left out under four cards', async () => {
+    const page = await signedIn({ decks: [mkDeck('d1', 'French'), mkDeck('d2', 'Maths')], cards: [] });
+    await page.click(page.$('[data-key="btn-quiz-all"]'));
+    await page.settle(20);
+    assert.deepEqual(page.calls.filter(c => c.includes('/cards')).sort(), ['GET /api/decks/d1/cards', 'GET /api/decks/d2/cards']);
+    assert.notEqual(page.eval('state.view'), 'study');
+    assert.match(page.document.getElementById('toasts').textContent, /A quiz needs at least 4 cards with different answers./);
+    const few = await signedIn({ decks: [mkDeck('d1', 'French', { cardCount: 3 })] });
+    assert.equal(few.$('[data-key="btn-quiz-all"]'), null);
+    assert.equal(few.$('.hero-actions'), null);
+  });
+
   test('done some today and nothing left: says how many, the bar is full, still no Study all', async () => {
     const page = await signedIn({ decks: [mkDeck('d1', 'French')], stats: mkStats({ reviewsToday: 12, streak: 4, sparkline: [0, 0, 5, 12] }) });
     const hero = norm(page.$('.home-hero'));
@@ -235,7 +267,7 @@ describe('signed in', () => {
     assert.match(hero, /12 reviews today/);
     assert.match(hero, /12 of 12 reviews today/);
     assert.equal(page.$('.hero-bar').getAttribute('aria-valuenow'), '100');
-    assert.equal(page.$('.hero-actions'), null);
+    assert.deepEqual(page.$$('.hero-actions button').map(b => b.textContent), ['Quiz me'], 'only the practice way in');
     noBadText(page);
   });
 

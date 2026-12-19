@@ -1432,16 +1432,18 @@ const A = {
     s.explaining = false;
     if (state.study === s && s.current === card) document.getElementById('study-extras')?.replaceWith(studyExtras(s));
   },
-  // A multiple-choice quiz over a deck (and its sub-decks), as practice.
+  // A multiple-choice quiz, as practice: over a deck (and its sub-decks), or with no deck (the
+  // home's Quiz me) a short round from all of them, each question's options from every deck.
   async quiz(deckId) {
     let pool;
-    try { pool = (await api.get(`/api/decks/${deckId}/cards?subdecks=1`)).filter(c => !c.suspended); }
+    try { pool = (deckId ? await api.get(`/api/decks/${deckId}/cards?subdecks=1`) : await allCards()).filter(c => !c.suspended); }
     catch (e) { toast(e.message, { type: 'error' }); return; }
     if (new Set(pool.map(c => normalizeAnswer(plainText(choiceText(c))))).size < 4) {
       toast('A quiz needs at least 4 cards with different answers.');
       return;
     }
-    beginSession({ deckId, cards: shuffle(pool), practice: true, label: 'Quiz', mode: 'choice', pool });
+    const cards = shuffle(pool);
+    beginSession({ deckId, cards: deckId ? cards : onePerNote(cards).slice(0, QUIZ_ME_LENGTH), practice: true, label: 'Quiz', mode: 'choice', pool });
   },
   toggleTyping() {
     const s = state.study;
@@ -1827,10 +1829,20 @@ function answerDiff(typed, expected) {
   return out;
 }
 
+// Quiz me on the home page asks this many questions, picked at random from all the decks.
+const QUIZ_ME_LENGTH = 20;
+// Every card of every deck, for Quiz me: each deck's own cards, so none comes twice, less any
+// waiting to be deleted (a deck waiting to be deleted is already gone from state.decks).
+async function allCards() {
+  const hidden = hiddenIds();
+  const lists = await Promise.all(state.decks.map(d => api.get(`/api/decks/${d.id}/cards`)));
+  return lists.flat().filter(c => !hidden.has(c.id));
+}
 // The answer a quiz shows for a card: a cloze's hidden words, otherwise the answer side.
 const choiceText = c => c.template === 'cloze' ? Notes.faces(c).expected : Notes.faces(c).answer;
 // Four options for the current quiz card: its answer and three others from the pool (cards of
-// the same type first), each a different answer. Fixed once made, so re-rendering keeps them.
+// the same type first; in Quiz me, which has every deck, cards of the card's own deck before
+// those), each a different answer. Fixed once made, so re-rendering keeps them.
 function quizOptions(s) {
   const card = s.current;
   if (s.optionsFor === card.id) return s.options;
@@ -1840,8 +1852,9 @@ function quizOptions(s) {
     return s.answerKeys.get(c.id);
   };
   const seen = new Set([key(card)]);
+  const rank = c => (s.deckId == null && c.deckId !== card.deckId ? 2 : 0) + (c.template === card.template ? 0 : 1);
   const others = shuffle(s.pool.filter(c => c.id !== card.id && !c.suspended))
-    .sort((a, b) => (a.template === card.template ? 0 : 1) - (b.template === card.template ? 0 : 1))
+    .sort((a, b) => rank(a) - rank(b))
     .filter(c => { const k = key(c); if (!k || seen.has(k)) return false; seen.add(k); return true; })
     .slice(0, 3);
   s.optionsFor = card.id;
@@ -1936,7 +1949,7 @@ function studyExtras(s) {
     if (explanation) box.appendChild(renderRich(h('div', { cls: 'explanation', role: 'region', 'aria-label': 'Explanation' }), explanation));
     else box.appendChild(h('button', { cls: 'btn btn-ghost btn-sm explain-btn', disabled: s.explaining, 'data-key': 'study-explain',
       title: 'Ask the AI why this is the answer (X)', onclick: () => A.explain() },
-      s.explaining ? 'Explaining…' : 'Explain this answer'));
+      h('span', { html: I.sparkles }), s.explaining ? 'Explaining…' : 'Explain this answer'));
   }
   return box;
 }
@@ -2388,6 +2401,11 @@ function homeHero(s, nums) {
   const front = hs ? plainText(hs.front).slice(0, 400) : '';
   const start = () => A.startStudy(null);
   const done = nums.toGo === 0;
+  // A quieter way in beside Study all decks (and the only one once all is done): practice that leaves the schedule alone.
+  const quiz = state.decks.reduce((n, d) => n + (d.cardCount ?? 0), 0) >= 4
+    ? h('button', { cls: 'btn btn-ghost btn-lg', 'data-key': 'btn-quiz-all', onclick: () => A.quiz(null),
+      title: `${QUIZ_ME_LENGTH} multiple-choice questions from all your decks. Doesn’t change your schedule.` }, 'Quiz me')
+    : null;
   const panel = done ? null : h('div', { cls: 'hero-panel' },
     h('span', { cls: 'hero-card-back', 'aria-hidden': 'true' }),
     h('button', { cls: 'hero-card', type: 'button', 'aria-label': front ? `${deck ? deck.name + '. ' : ''}Study all decks, starting with: ${front}` : 'Study all decks', onclick: start },
@@ -2408,7 +2426,8 @@ function homeHero(s, nums) {
         h('i', { style: `width:${nums.pct}%` })) : null,
       nums.total ? h('div', { cls: 'hero-meta' }, h('span', {}, h('b', {}, String(nums.done)), ` of ${nums.total} reviews today`),
         h('span', {}, s.streak > 0 ? `${s.streak}-day streak` : 'No streak yet')) : null,
-      done ? null : h('div', { cls: 'hero-actions' }, h('button', { cls: 'btn btn-primary btn-lg', 'data-key': 'btn-study-all', onclick: start }, 'Study all decks'))));
+      done && !quiz ? null : h('div', { cls: 'hero-actions' },
+        done ? null : h('button', { cls: 'btn btn-primary btn-lg', 'data-key': 'btn-study-all', onclick: start }, 'Study all decks'), quiz)));
 }
 
 // The card beside the hero for an approved account: the next few exams and coursework.
