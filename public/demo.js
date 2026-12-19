@@ -126,8 +126,11 @@
           };
           if (def.studied.includes(at)) {
             // Learnt five days ago, back today (the sample decks show no last-studied date until the visitor studies).
-            Object.assign(card, { state: 'review', interval: 4, due: Scheduler.studyDayStart(start, tz), reviews: 3, stability: 4,
-              difficulty: 5.5, lastReview: start - DAY * 5 });
+            // A shaky memory (stability 0.2, difficulty 8) so Hard, Good and Easy are three different days even in the World
+            // War II deck, whose coursework is due in 5 days: reviews are never set past the day before a deadline, and a
+            // sturdier card (stability 4) had Hard, Good and Easy all clamped to the same 5d.
+            Object.assign(card, { state: 'review', interval: 4, due: Scheduler.studyDayStart(start, tz), reviews: 3, stability: 0.2,
+              difficulty: 8, lastReview: start - DAY * 5 });
           }
           cards.push(card);
         }

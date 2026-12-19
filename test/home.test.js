@@ -464,3 +464,71 @@ describe('final fixes: signed-in menus, the hero after a session, labels', () =>
     for (const dead of ['.header-username', '.stat-cell-value.amber', '.btn-label', '.btn-disabled']) assert.ok(!css.includes(dead), dead);
   });
 });
+
+describe('round 3: the hero promises the first card, a chart tip only lives with its chart', () => {
+  const review = (id, front) => mkCard({ id, front, noteId: 'n' + id, state: 'review', due: 1, stability: 5, difficulty: 5, interval: 5, reviews: 2, lastReview: Date.now() - 5 * DAY });
+  const sixDue = ['Alpha?', 'Bravo?', 'Charlie?', 'Delta?', 'Echo?', 'Foxtrot?'].map((f, i) => review('c' + (i + 1), f));
+
+  test('"Study all decks" opens on the card the hero shows, though reviews are shuffled for each session', async () => {
+    const page = await signedIn({ decks: [mkDeck('d1', 'French', { reviewCount: 6, dueCount: 6 })], stats: mkStats({ dueNow: 6 }),
+      study: { cards: sixDue, counts: {}, truncated: false, nextDue: null } });
+    assert.match(page.$('.hero-card-front').textContent, /Alpha\?/);
+    const real = Math.random;   // the page shares this Math
+    try {
+      for (const roll of [0, 0.5, 0.999]) {   // three different shuffles, none of which leaves Alpha in front by luck
+        Math.random = () => roll;
+        await page.click('[data-key="btn-study-all"]');
+        assert.equal(page.eval('state.study.current.id'), 'c1', `roll ${roll}`);
+        page.eval("location.hash = '#/'");
+        await page.settle(40);
+        page.eval('state.study = null');
+      }
+    } finally { Math.random = real; }
+  });
+
+  test('the demo hero and its first card are the same card', async () => {
+    const page = await demo();
+    const hero = page.$('.hero-card-front').textContent;
+    await page.click('[data-key="btn-study-all"]');
+
+    assert.equal(page.eval('Notes.faces(state.study.current).question'), hero);
+  });
+
+  test('the chart tooltip is in the page only while it is showing, and leaving the page removes it', async () => {
+    const page = await demo();
+    assert.equal(page.all('.viz-tip').length, 0, 'none at load');
+    page.eval("vizTip.show([{ value: 'No answers', label: 'Mon 6 Apr' }], 40, 40)");
+    assert.equal(page.all('.viz-tip').length, 1);
+    page.eval('vizTip.hide()');
+    assert.equal(page.all('.viz-tip').length, 0, 'hiding takes it out of the page: a display rule can never leave it showing');
+    page.eval("vizTip.show([{ value: 'No answers', label: 'Mon 6 Apr' }], 40, 40)");
+    page.eval("location.hash = '#/exams'");
+    await page.settle(30);
+    assert.equal(page.all('.viz-tip').length, 0, 'a page change drops a tip left from a chart');
+  });
+
+  test('the demo example reviews spread: Hard, Good and Easy are three different days', async () => {
+    const page = await demo();
+    const spread = page.eval(`(async () => {
+      const q = await api.get('/api/study');
+      return q.cards.filter(c => c.state === 'review').map(c => {
+        const exam = state.decks.find(d => d.id === c.deckId).effectiveExamId;
+        const e = exam && state.exams.find(x => x.id === exam);
+        const by = e ? Scheduler.addStudyDays(e.examAt, -1, TZ) : null;
+        return [2, 3, 4].map(g => Scheduler.preview(c, g, Date.now(), TZ, { dueBy: by }).interval);
+      });
+    })()`);
+    const rows = await spread;
+    assert.ok(rows.length >= 3);
+    for (const r of rows) assert.ok(r[0] < r[1] && r[1] < r[2], r.join('/'));
+  });
+
+  test('CSS: exams stay one column at every width, and the home and study blocks centre only on wide screens', () => {
+    assert.ok(!/\.exams-list \{ display: grid/.test(css), 'no multi-column exams grid');
+    assert.match(css, /\.main\.is-exams > \* \{ max-width: 60rem; \}/);
+    const wide = css.slice(css.indexOf('when the page is shorter than the window'));
+    assert.match(wide.slice(0, wide.indexOf('}\n') + 2), /@media \(min-width: 1001px\)/);
+    assert.match(wide, /\.page-home > \.main \{[^}]*justify-content: center/);
+    assert.match(wide, /\.study-content \{ justify-content: center/);
+  });
+});

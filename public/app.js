@@ -4,7 +4,7 @@ let state = {
   user: null,
   decks: [],
   stats: null,
-  homeStudy: null,          // the first card of the study queue: { deckId, front }, for the home page's hero card
+  homeStudy: null,          // the first card of the study queue: { cardId, deckId, front }, for the home page's hero card
   exams: [],
   settings: null,
   activeDeck: null,         // { ...deck, cards: [...] | null }
@@ -1346,7 +1346,11 @@ const A = {
     const learning = cards.filter(Scheduler.isLearning).sort((a, b) => a.due - b.due);
     const reviews  = shuffle(cards.filter(c => c.state === 'review'));
     const fresh    = cards.filter(c => c.state === 'new');
-    beginSession({ deckId, cards: [...learning, ...reviews, ...fresh], practice: false, truncated: q.truncated });
+    const ordered = [...learning, ...reviews, ...fresh];
+    // The reviews are shuffled afresh each time, but the home page's hero promised a card: "Study all decks" opens on it.
+    const promised = deckId ? -1 : ordered.findIndex(c => c.id === state.homeStudy?.cardId);
+    if (promised > 0) ordered.unshift(...ordered.splice(promised, 1));
+    beginSession({ deckId, cards: ordered, practice: false, truncated: q.truncated });
   },
   // Practice (cram, reverse, retry missed): answers are logged but the schedule is left alone.
   async practice(deckId, { reverse = false, cards = null } = {}) {
@@ -2323,7 +2327,7 @@ async function loadHomeStudy() {
     const q = await api.get('/api/study');
     const hidden = hiddenIds();
     const first = (q.cards || []).find(c => !hidden.has(c.id) && !hidden.has(c.deckId));
-    return first ? { deckId: first.deckId, front: String(Notes.faces(first).question ?? '') } : null;   // the question as the study screen asks it: cloze blanked, reversed cards on their other side
+    return first ? { cardId: first.id, deckId: first.deckId, front: String(Notes.faces(first).question ?? '') } : null;   // the question as the study screen asks it: cloze blanked, reversed cards on their other side
   } catch { return null; }
 }
 
@@ -2485,7 +2489,7 @@ function subdeckItem(deck) {
 }
 
 function viewHome() {
-  const wrap = h('div', { cls: 'fade-in' });
+  const wrap = h('div', { cls: 'fade-in page-home' });
   wrap.appendChild(buildHeader());
   const main = h('main', { cls: 'main is-home', id: 'main' });
   const decks = state.decks;
@@ -3016,7 +3020,7 @@ let openingExamForm = false;
 function viewExams() {
   const wrap = h('div', { cls: 'fade-in' });
   wrap.appendChild(buildHeader());
-  const main = h('main', { cls: 'main', id: 'main' });
+  const main = h('main', { cls: 'main is-exams', id: 'main' });
   const newExam = () => openModal({ type: 'exam', editId: null }, { kind: 'exam', name: '', subject: '', when: defaultExamInput(), dur: '', loc: '', notes: '' });
 
   if (state.demo) main.appendChild(h('div', { cls: 'eyebrow demo-eyebrow' }, 'Example · made-up data'));
@@ -3167,12 +3171,12 @@ const vizTip = {
   show(rows, x, y) {
     if (!this.el) { this.el = h('div', { cls: 'viz-tip', role: 'status' }); document.body.appendChild(this.el); }
     this.el.replaceChildren(...rows.map(r => h('div', { cls: 'viz-tip-row' }, h('strong', {}, r.value), r.label ? h('span', {}, r.label) : null)));
-    this.el.hidden = false;
     const { width, height } = this.el.getBoundingClientRect();
     this.el.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, x + 12))}px`;
     this.el.style.top = `${Math.max(8, y - height - 12)}px`;
   },
-  hide() { if (this.el) this.el.hidden = true; },
+  // It only exists while a chart is showing it: hiding takes it out of the page altogether.
+  hide() { if (this.el) { this.el.remove(); this.el = null; } },
 };
 // Shows the tooltip for a mark on hover and on keyboard focus.
 function withTip(mark, rows) {
