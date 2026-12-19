@@ -395,18 +395,67 @@ describe('signed out: what needs an account', () => {
     noDataCalls(page);
   });
 
-  test('Stats and Exams are pages that say so, with the sign-in choices', async () => {
-    const page = await boot({ options: { google: true } });
-    for (const [label, hash] of [['Stats', '#/stats'], ['Exams', '#/exams']]) {
-      await page.click(page.$(`.tabs a[href="${hash}"]`));
-      assert.equal(page.location.hash, hash);
-      assert.ok(page.hasText(NEEDED), label);
-      assert.ok(!page.hasText(CARD_FOOT), label + ': the foot line is gone');
-      assert.ok(hrefs(page.$('main')).includes('/auth/start?via=google'), label);
-      assert.ok(page.$('.header'), 'the header is still there');
-    }
-    await page.click(page.button('GetFlashed: all decks'));
-    assert.equal(deckCards(page).length, 3);
+  test('Stats draws its charts from the example numbers and never asks to sign in', async () => {
+    const page = await boot();
+    await page.click(page.$('.tabs a[href="#/stats"]'));
+    await page.settle(10);
+    assert.equal(page.location.hash, '#/stats');
+    assert.equal(page.eval('state.view'), 'stats');
+    assert.ok(!page.hasText(NEEDED), 'no “Sign in to use this.”');
+    const tiles = page.$('.stats-strip').textContent;
+    assert.match(tiles, /Streak.*9 days/);
+    assert.match(tiles, /Remembered \(30 days\).*88%/);
+    for (const chart of ['heatmap', 'forecast', 'retention']) assert.ok(page.$(`[data-chart="${chart}"] svg`), `${chart} is drawn`);
+    assert.ok(page.$$('.viz-mark').length > 10, 'forecast bars');
+    assert.ok(page.$('.viz-line'), 'the retention line');
+    assert.ok(page.hasText('Most forgotten') && page.hasText('Nothing forgotten yet.'));
+    assert.deepEqual(page.$$('.data-table tbody th a').slice(0, 3).map(a => a.textContent), ['Artificial Intelligence', 'The Solar System', 'World War II']);
+    assert.equal(page.$('.tabs a[aria-current="page"]').textContent, 'Stats');
+    assert.ok(page.$('.header'), 'the header is still there');
+    noDataCalls(page);
+  });
+
+  test('Exams lists the three examples with countdowns and the Next flag, and still asks to sign in to change them', async () => {
+    const page = await boot();
+    await page.click(page.$('.tabs a[href="#/exams"]'));
+    await page.settle(10);
+    assert.equal(page.location.hash, '#/exams');
+    assert.ok(!page.$('.modal'), 'no prompt just for looking');
+    const cards = page.$$('.exam-card');
+    assert.equal(cards.length, 3);
+    // Soonest first: the coursework in 5 days, the test in 12, the exam in 26.
+    assert.match(cards[0].textContent, /World War II essay/);
+    assert.match(cards[0].textContent, /Coursework/);
+    assert.match(cards[1].textContent, /The Solar System test/);
+    assert.match(cards[1].textContent, /Main hall/);
+    assert.match(cards[2].textContent, /Artificial Intelligence exam/);
+    assert.match(cards[0].querySelector('.countdown-main').textContent, /^[45]d/);
+    assert.match(cards[1].querySelector('.countdown-main').textContent, /^1[12]d/);
+    assert.match(cards[2].querySelector('.countdown-main').textContent, /^2[56]d/);
+    // Urgency is in words: this week for the first, nothing for the others; Next only on the first.
+    assert.deepEqual(page.$$('.exam-flag.next').map(f => f.textContent), ['Next']);
+    assert.ok(cards[0].querySelector('.exam-flag.next'));
+    assert.equal(cards[0].querySelector('.exam-flag.urgency').textContent, 'This week');
+    assert.ok(cards[0].classList.contains('urgent-2'));
+    assert.ok(cards[1].querySelector('.exam-flag.urgency').hasAttribute('hidden'));
+    assert.ok(hrefs(cards[1]).some(href => href.startsWith('#/deck/demo-deck-1')), 'the linked deck is a link');
+    noDataCalls(page);
+    // Changing them needs an account.
+    await page.click('[data-key="btn-new-exam"]');
+    assert.ok(page.$('.modal').textContent.includes(NEEDED));
+    noDataCalls(page);
+  });
+
+  test('home shows the example exams as badges on the decks, and the deck page keeps its menu', async () => {
+    const page = await boot();
+    const badges = page.$$('.decks-card .deck-card-exam');
+    assert.equal(badges.length, 3);
+    assert.match(badges[0].textContent, /The Solar System test/);
+    assert.ok(!page.$('.coming-card'), 'signed out, the side column is still the sign-in card');
+    await page.click('.deck-row-name');
+    await page.click(page.button('More'));
+    const items = page.$$('.menu button, .menu a').map(m => m.textContent);
+    assert.ok(items.length > 0 && items.every(t => !/Exam prep/.test(t)), 'the test is 12 days away, so prep is not open yet');
     noDataCalls(page);
   });
 
@@ -432,7 +481,7 @@ describe('signed out: what needs an account', () => {
 
   test('anything the stand-in does not know is refused without leaving the page', async () => {
     const page = await boot();
-    for (const [method, url] of [['GET', '/api/stats/detail'], ['POST', '/api/decks'], ['PUT', '/api/settings'], ['DELETE', '/api/account'], ['GET', '/api/tidal']]) {
+    for (const [method, url] of [['GET', '/api/exams/x/prep'], ['POST', '/api/decks'], ['PUT', '/api/settings'], ['DELETE', '/api/account'], ['GET', '/api/tidal']]) {
       const result = await page.eval(`api.req(${JSON.stringify(method)}, ${JSON.stringify(url)}).then(() => 'answered', e => e.message)`);
       assert.equal(result, NEEDED, `${method} ${url}`);
     }

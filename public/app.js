@@ -14,7 +14,6 @@ let state = {
   study: null,
   tidalUrl: null,           // where Tidal is, from /api/me: the "Manage your account" link
   demo: false,              // signed out: the page runs on the sample decks, answered in the page (see startDemo)
-  demoNeeds: null,          // which page of the account's own the demo was asked for (Stats, Exams)
   signinMessage: null,      // shown above the sign-in buttons
   googleOffered: false,     // /api/auth-options: the Google button shows only when Tidal has it
   waiting: null,            // the account that signed up and waits for approval, or null
@@ -180,6 +179,8 @@ function fmtCountdown(start, end) {
 }
 const examCountdown = ex => fmtCountdown(ex.examAt, examEnd(ex));
 const countdownAttrs = ex => ({ 'data-countdown': String(ex.examAt), 'data-end': String(examEnd(ex)) });
+// The words for how close an entry is, so urgency is never colour alone: nothing for a week or more away.
+const urgencyLabel = c => c.past || !c.urgency || c.urgency === 3 ? '' : c.live ? 'Happening now' : c.urgency === 1 ? 'Under a day' : 'This week';
 function urgencyClass(u) { return u === 1 ? 'urgent-1' : u === 2 ? 'urgent-2' : u === 3 ? 'urgent-3' : ''; }
 // The next exam that hasn't finished yet (one in progress counts). Coursework ticked off as done is skipped.
 function nextUpcomingExam() {
@@ -205,6 +206,8 @@ function updateCountdownsInDom() {
       card.classList.remove('urgent-1','urgent-2','urgent-3','past');
       if (c.past) card.classList.add('past');
       else if (c.urgency) card.classList.add(urgencyClass(c.urgency));
+      const flag = card.querySelector('.exam-flag.urgency');
+      if (flag) { flag.textContent = urgencyLabel(c); flag.hidden = !flag.textContent; }
     }
     const banner = el.closest('.exam-banner');
     if (banner) banner.classList.toggle('urgent', c.urgency === 1);
@@ -535,8 +538,6 @@ async function route() {
   state.activeDeck = null;
   state.view = path === '/exams' ? 'exams' : path === '/stats' ? 'stats' : 'home';
   if (path !== '/exams' && path !== '/stats' && path !== '/') history.replaceState(null, '', '#/');
-  // Stats and Exams are the account's own: the demo says so instead of asking for them.
-  if (state.demo && state.view !== 'home') { state.demoNeeds = state.view === 'stats' ? 'Stats' : 'Exams / Coursework'; state.view = 'needs-account'; }
   if (state.view === 'stats') loadStats();
   render();
   if (state.view === 'exams') refreshExams(true);
@@ -2162,14 +2163,6 @@ function signInNeeded() {
   render();
 }
 
-// Stats and Exams / Coursework in the demo: the header stays, the page says to sign in.
-function viewNeedsAccount() {
-  return h('div', { cls: 'fade-in' }, buildHeader(),
-    h('main', { cls: 'main', id: 'main' },
-      h('div', { cls: 'page-title' }, h('h1', {}, state.demoNeeds)),
-      h('section', { cls: 'demo-slot' }, state.waiting ? waitingCard(state.waiting) : signInCard(AccountPage.SIGN_IN_NEEDED))));
-}
-
 // A reply from /api/me: what to show. An approved account opens the app; a waiting one gets the waiting card and is
 // checked every 30 seconds; anyone else gets the demo with the sign-in card.
 async function enter(me) {
@@ -2218,12 +2211,8 @@ async function boot() {
 }
 
 // The three sections, as links: in the header on a wide screen, in the bottom bar on a phone (the stylesheet shows one).
-// In the demo, Stats and Exams are pages that ask for an account, but the tab still shows which one was asked for.
 function buildTabs(where) {
-  const asked = state.view === 'needs-account' ? state.demoNeeds : null;
-  const current = state.view === 'stats' || asked === 'Stats' ? 'Stats'
-    : state.view === 'exams' || asked === 'Exams / Coursework' ? 'Exams'
-    : 'Decks';
+  const current = state.view === 'stats' ? 'Stats' : state.view === 'exams' ? 'Exams' : 'Decks';
   const tab = (label, href) => h('a', { cls: 'tab', href, 'aria-current': current === label ? 'page' : null }, label);
   const links = [tab('Decks', '#/'), tab('Stats', '#/stats'), tab('Exams', '#/exams')];
   return where === 'bar' ? h('nav', { cls: 'tabbar', 'aria-label': 'Sections' }, ...links) : h('nav', { cls: 'tabs', 'aria-label': 'Main' }, ...links);
@@ -3074,7 +3063,13 @@ function viewExams() {
       style: subject && isDeckColor(subject.color) ? `--tick:${subject.color}` : '',
       onclick: e => { e.stopPropagation(); A.setExamDone(exam.id, !done); } },
       done ? h('span', { html: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L 10 17.5 L 19 7" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>` }) : null) : null;
+    // Flags above the name, in words: "Next" on the soonest entry still to come, and how close it is.
+    const urgent = done ? '' : urgencyLabel(c);
+    const flags = h('div', { cls: 'exam-card-flags' },
+      !done && !c.past && nextUpcomingExam()?.id === exam.id ? h('span', { cls: 'exam-flag next' }, 'Next') : null,
+      done || c.past ? null : h('span', { cls: 'exam-flag urgency', hidden: !urgent }, urgent));
     const left = h('div', { cls: 'exam-card-left' },
+      flags,
       h('div', { cls: 'exam-card-head' }, tick,
         h('h3', { cls: 'exam-card-name' }, h('span', { cls: 'exam-card-title' }, exam.name), work ? h('span', { cls: 'exam-kind' }, 'Coursework') : null)),
       h('div', { cls: 'exam-card-meta' }, ...metaRows),
@@ -4269,7 +4264,7 @@ function render() {
   const modalScroll = app.querySelector('.modal')?.scrollTop ?? null;
 
   app.innerHTML = '';
-  const views = { loading: viewLoading, error: viewError, 'needs-account': viewNeedsAccount, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
+  const views = { loading: viewLoading, error: viewError, home: viewHome, deck: viewDeck, study: viewStudy, results: viewResults, exams: viewExams, stats: viewStats };
   app.appendChild((views[state.view] || viewHome)());
   // The phone's tab bar: everywhere but the study screen and the screens before there is anything to go to.
   if (!['study', 'loading', 'error'].includes(state.view)) app.appendChild(buildTabs('bar'));
@@ -4289,7 +4284,7 @@ function render() {
   }
   if (modalScroll != null) { const m = app.querySelector('.modal'); if (m) m.scrollTop = modalScroll; }
 
-  const titles = { deck: state.activeDeck?.name, exams: 'Exams / Coursework', stats: 'Stats', study: 'Studying', results: 'Session complete', 'needs-account': state.demoNeeds };
+  const titles = { deck: state.activeDeck?.name, exams: 'Exams / Coursework', stats: 'Stats', study: 'Studying', results: 'Session complete' };
   document.title = titles[state.view] ? `${titles[state.view]} · GetFlashed` : 'GetFlashed, a study notebook';
 
   // Live countdown ticker: only when something on screen needs it

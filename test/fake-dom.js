@@ -119,6 +119,8 @@ class Element {
   hasAttribute(k) { return this.attrs.has(k); }
   removeAttribute(k) { this.attrs.delete(k); }
   appendChild(node) { if (node.parentNode) node.parentNode.removeChild(node); node.parentNode = this; this.children.push(node); return node; }
+  replaceChildren(...nodes) { this.children.forEach(c => { c.parentNode = null; }); this.children = []; nodes.forEach(n => this.appendChild(n)); }
+  get clientWidth() { return 800; }
   prepend(node) { if (node.parentNode) node.parentNode.removeChild(node); node.parentNode = this; this.children.unshift(node); }
   removeChild(node) { const i = this.children.indexOf(node); if (i >= 0) this.children.splice(i, 1); node.parentNode = null; return node; }
   remove() { this.parentNode?.removeChild(this); }

@@ -551,7 +551,18 @@ a.menu-item { text-decoration: none; }
 }
 .exam-card.urgent-1 { border-color: var(--again-ring); }
 .exam-card.urgent-2 { border-color: var(--hard-ring); }
-.exam-card.urgent-3 { border-color: var(--accent-soft); }
+/* Urgency is said in words (the flag above the name) and drawn as a bar down the left edge; a week or more away has neither. */
+.exam-card.urgent-1::before, .exam-card.urgent-2::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 0.25rem; }
+.exam-card.urgent-1::before { background: var(--red); }
+.exam-card.urgent-2::before { background: var(--amber); }
+.exam-card-flags { display: flex; flex-wrap: wrap; gap: 0.375rem; }
+.exam-card-flags:empty { display: none; }
+.exam-flag { display: inline-flex; align-items: center; padding: 0.125rem 0.625rem; border-radius: 1.25rem; border: 1px solid var(--border-hover);
+  background: var(--surface-3); color: var(--text-2); font-size: 0.75rem; font-weight: 700; letter-spacing: 0.02em; }
+.exam-flag[hidden] { display: none; }
+.exam-flag.next { background: var(--accent-soft); border-color: var(--accent-soft); color: var(--accent-soft-text); }
+.exam-card.urgent-1 .exam-flag.urgency { background: var(--again-bg); border-color: var(--again-ring); color: var(--again-text); }
+.exam-card.urgent-2 .exam-flag.urgency { background: var(--hard-bg); border-color: var(--hard-ring); color: var(--hard-text); }
 .exam-card.past     { opacity: 0.55; }
 .exam-card.done     { opacity: 0.55; }
 /* The name alone: struck on the heading, the line would run through the Coursework pill too. */
@@ -574,11 +585,12 @@ a.menu-item { text-decoration: none; }
 .exam-tick.done::before { background: var(--tick); }
 .exam-tick:focus-visible { outline: 2px solid var(--tick); outline-offset: -2px; }
 .exam-card-left  { min-width: 0; display: flex; flex-direction: column; gap: 0.5rem; }
-.exam-card-name  { font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.3px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.exam-card-name  { min-width: 0; font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.3px; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
 .exam-card-meta  { display: flex; flex-wrap: wrap; gap: 0.875rem; font-size: 0.7812rem; color: var(--text-2); }
-.exam-card-meta-row { display: flex; gap: 0.375rem; align-items: center; }
+.exam-card-meta-row { display: flex; gap: 0.375rem; align-items: flex-start; min-width: 0; overflow-wrap: anywhere; }
 .exam-card-meta-row svg { opacity: 0.7; flex-shrink: 0; }
-.exam-card-notes { font-size: 0.7812rem; color: var(--text-2); line-height: 1.5; max-width: 40rem; }
+.exam-card-meta-row > span:first-child { flex: none; display: inline-flex; padding-top: 0.125rem; }
+.exam-card-notes { font-size: 0.7812rem; color: var(--text-2); line-height: 1.5; max-width: 40rem; overflow-wrap: anywhere; }
 
 .exam-countdown { display: flex; flex-direction: column; align-items: flex-end; text-align: right; }
 .exam-countdown .countdown-main {
@@ -612,7 +624,7 @@ a.menu-item { text-decoration: none; }
 .form-input[type="datetime-local"] { font-family: var(--mono); font-size: 0.8125rem; }
 
 @media (max-width: 700px) {
-  .exam-card { grid-template-columns: 1fr; gap: 0.75rem; }
+  .exam-card { grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
   .exam-countdown { align-items: flex-start; text-align: left; }
   .exam-form-row { grid-template-columns: 1fr; }
   .exam-card-actions { opacity: 1; }
@@ -869,12 +881,14 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .card-item-text img { max-height: 3.6em; }
 
 /* ── Stats page ───────────────────────────────────────────────────────── */
-/* Chart colours: the categorical slot-1 blue and a four-step blue ramp, stepped for this
-   dark surface and checked with the dataviz palette validator (contrast, band, ramp order). */
+/* Chart colours are the page's own tokens: bars and lines in the accent, the heat ramp as steps of it over the card, gridlines
+   in --divider, tooltips on --surface-2. The charts are SVG painted by these classes, so nothing is read from script and
+   nothing animates. */
 .stats-page {
-  --viz-series: #3987e5;
-  --viz-heat-1: #184f95; --viz-heat-2: #256abf; --viz-heat-3: #3987e5; --viz-heat-4: #86b6ef;
-  --viz-grid: #1f242c; --viz-axis: #2c333d;
+  --viz-series: var(--accent);
+  --viz-heat-1: color-mix(in srgb, var(--accent) 28%, var(--surface)); --viz-heat-2: color-mix(in srgb, var(--accent) 50%, var(--surface));
+  --viz-heat-3: color-mix(in srgb, var(--accent) 75%, var(--surface)); --viz-heat-4: var(--accent);
+  --viz-grid: var(--divider); --viz-axis: var(--border-hover);
 }
 .viz-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); padding: 1.125rem 1.25rem; margin-bottom: 0.875rem; min-width: 0; }
 .viz-title { font-size: 0.9375rem; font-weight: 600; letter-spacing: -0.2px; margin-bottom: 2px; }
@@ -907,7 +921,7 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
 .heat-key { width: 0.6875rem; height: 0.6875rem; border-radius: 2px; display: inline-block; }
 .viz-tip {
   position: fixed; z-index: 500; pointer-events: none; padding: 0.4375rem 0.625rem; border-radius: var(--r-sm);
-  background: var(--surface-3); border: 1px solid var(--border-hover); box-shadow: 0 0.625rem 1.75rem rgba(0,0,0,0.5);
+  background: var(--surface-2); border: 1px solid var(--border-hover); box-shadow: 0 0.625rem 1.75rem rgba(0,0,0,0.5);
   font-size: 0.75rem; display: grid; gap: 2px; max-width: 16.25rem;
 }
 .viz-tip-row { display: flex; gap: 0.5rem; align-items: baseline; }
@@ -1116,6 +1130,17 @@ body:has(.study-view) .study-prompt:not(.in-session) { display: none; }
   .card-check-hit { width: 2.75rem; height: 2.75rem; }
   .card-item > .card-check-hit { margin: -0.75rem 0 -0.75rem -0.75rem; }
   .card-list-summary { padding-block: 0; padding-left: 0.375rem; }
+}
+
+/* ── Stats and Exams on phones: 44px controls ─────────────────────────── */
+@media (max-width: 640px) {
+  .exam-card { padding: 1rem 1.125rem; }
+  .exam-card-meta-row:has(a) { align-items: center; }
+  .exam-card-meta-row a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  .exams-past-toggle { min-height: 2.75rem; }
+  .viz-table summary { display: flex; align-items: center; min-height: 2.75rem; }
+  .data-table tbody th a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  .viz-card { padding: 1rem 1.125rem; }
 }
 
 /* ── Phones: the tabs move to a bar at the bottom ─────────────────────── */

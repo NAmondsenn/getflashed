@@ -68,7 +68,8 @@ describe('the sample decks', () => {
     assert.deepEqual(stats.sparkline, E.sparkline, 'a believable 14 days that end on today’s example count');
     assert.equal(stats.sparkline[13], stats.reviewsToday);
     assert.ok(stats.sparkline.slice(-9).every(n => n > 0), 'the 9-day streak has a review on each of its days');
-    assert.deepEqual(await get(d, '/api/exams'), []);
+    const exams = await get(d, '/api/exams');
+    assert.deepEqual(exams.map(x => x.name), ['The Solar System test', 'World War II essay', 'Artificial Intelligence exam']);
     const settings = await get(d, '/api/settings');
     assert.equal(settings.newPerDay, 20);
     assert.equal('hasKey' in settings, false);
@@ -199,13 +200,80 @@ describe('studying in the demo', () => {
   });
 });
 
+describe('the example exams', () => {
+  const at = (ts, days, h, m = 0) => {
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
+      .formatToParts(ts).map(x => [x.type, +x.value]));
+    return p.hour === h && p.minute === m && Math.round((Scheduler.studyDayStart(ts, TZ) - Scheduler.studyDayStart(NOW, TZ)) / DAY) === days;
+  };
+  const DAY = 24 * 60 * MIN;
+
+  test('are the three, fixed relative to today, each linked to its deck', async () => {
+    const d = make();
+    const [solar, essay, ai] = await get(d, '/api/exams');
+    assert.ok(at(solar.examAt, 12, 9, 30), 'in 12 days at 09:30');
+    assert.deepEqual([solar.kind, solar.location], ['exam', 'Main hall']);
+    assert.ok(at(essay.examAt, 5, 17), 'coursework due in 5 days');
+    assert.equal(essay.kind, 'coursework');
+    assert.ok(at(ai.examAt, 26, 14), 'in 26 days at 14:00');
+    const decks = await get(d, '/api/decks');
+    assert.deepEqual(decks.map(x => x.examId), [solar.id, essay.id, ai.id]);
+    assert.deepEqual(decks.map(x => x.effectiveExamId), [solar.id, essay.id, ai.id]);
+    assert.ok([solar, essay, ai].every(x => x.doneAt === null && /^demo-/.test(x.id)));
+  });
+
+  test('cannot be added, changed, ticked or deleted', async () => {
+    const d = make();
+    for (const [method, url, body] of [['POST', '/api/exams', {}], ['PUT', '/api/exams/demo-exam-1', {}], ['POST', '/api/exams/demo-exam-2/done', { done: true }], ['DELETE', '/api/exams/demo-exam-1']]) {
+      await assert.rejects(d.request(method, url, body), e => e.needsAccount === true, `${method} ${url}`);
+    }
+  });
+});
+
+describe('the example Stats', () => {
+  test('agree with home: streak 9, 612 answers in all, 88% remembered', async () => {
+    const d = make();
+    const st = await get(d, '/api/stats/detail');
+    const home = await get(d, '/api/stats');
+    assert.equal(st.streak.current, home.streak);
+    assert.ok(st.streak.longest >= 9);
+    assert.equal(st.activity.reduce((n, a) => n + a.reviews, 0), home.totalReviews, 'every answer is on some day');
+    assert.equal(st.activity.at(-1).reviews, home.reviewsToday);
+    assert.equal(st.activity.at(-1).day, st.today);
+    assert.equal(Math.round(100 * st.retention30.recalled / st.retention30.reviews), home.accuracy);
+    assert.equal(st.retention.length, 12);
+    assert.equal(st.forecast.length, 30);
+    assert.equal(st.forecast[0].due, home.dueNow);
+    assert.deepEqual(st.decks.map(x => x.name), ['The Solar System', 'World War II', 'Artificial Intelligence']);
+    assert.equal(st.decks.reduce((n, x) => n + x.cards, 0), home.totalCards);
+    assert.equal(st.decks.reduce((n, x) => n + x.reviews30, 0), st.retention30.reviews);
+    assert.deepEqual(st.forgotten, []);
+    assert.ok(st.time.studyDays30 > 9 && st.time.month > 0 && st.desiredRetention > 0.5);
+  });
+
+  test('add the visitor’s own answers on top', async () => {
+    const d = make();
+    const before = await get(d, '/api/stats/detail');
+    const { cards } = await get(d, '/api/decks/demo-deck-1/study');
+    await answer(d, cards[0].id, 1);
+    await answer(d, cards[1].id, 3);
+    const after = await get(d, '/api/stats/detail');
+    assert.equal(after.activity.at(-1).reviews, before.activity.at(-1).reviews + 2);
+    assert.equal(after.time.today, before.time.today + 2 * 8000);
+    const count = x => [...x.buttons.learning, ...x.buttons.review].reduce((a, b) => a + b, 0);
+    assert.equal(count(after), count(before) + 2);
+    assert.equal(after.buttons.learning[0] + after.buttons.review[0], before.buttons.learning[0] + before.buttons.review[0] + 1, 'the Again');
+    assert.ok(after.forgotten.length <= 1);
+  });
+});
+
 describe('what needs an account', () => {
   test('everything else is refused with “Sign in to use this.”, never sent anywhere', async () => {
     const d = make();
     const calls = [
       ['POST', '/api/decks', { name: 'x' }], ['POST', '/api/decks/import', {}], ['PUT', '/api/decks/demo-deck-1', {}], ['DELETE', '/api/decks/demo-deck-1'],
       ['POST', '/api/decks/demo-deck-1/notes', {}], ['POST', '/api/decks/demo-deck-1/generate', {}], ['POST', '/api/cards/delete', { ids: [] }],
-      ['POST', '/api/cards/demo-card-1/explain'], ['GET', '/api/stats/detail'], ['GET', '/api/account/export'], ['POST', '/api/account/restore', {}],
+      ['POST', '/api/cards/demo-card-1/explain'], ['GET', '/api/account/export'], ['POST', '/api/account/restore', {}],
       ['PUT', '/api/settings', {}], ['PUT', '/api/settings/reminders', {}], ['GET', '/api/exams/x/prep'], ['POST', '/api/exams', {}],
       ['GET', '/api/tidal'], ['POST', '/api/logout'], ['GET', '/api/something-new'], ['POST', '/api/media', {}],
     ];

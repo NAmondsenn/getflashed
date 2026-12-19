@@ -77,6 +77,24 @@
     sparkline: [14, 21, 17, 26, 0, 19, 23, 28, 16, 22, 20, 27, 18, 24],
   };
 
+  // What the example Stats page adds to EXAMPLE_STATS, so it agrees with home: how the 612 answers were spread over the
+  // earlier twelve weeks (days back from today, repeating, so they add up exactly), how the last 30 days were graded
+  // (87.8% of the 271 reviews remembered, the 88% home shows), and each deck's share of those reviews.
+  const HISTORY = [3, 7, 0, 5, 9, 4, 0, 6, 8, 7];
+  const WEEK_RATES = [0.82, 0.84, 0.83, 0.86, 0.85, 0.87, 0.86, 0.88, 0.87, 0.9, 0.89, 0.88];
+  const BUTTONS = { learning: [8, 10, 46, 16], review: [33, 24, 170, 44] };
+  const DECK_THIRTY = { 'demo-deck-1': [100, 90, 17], 'demo-deck-2': [90, 78, 15], 'demo-deck-3': [81, 70, 14] };   // reviews, recalled, minutes
+  const FORECAST = [0, 6, 9, 4, 12, 7, 5, 10, 8, 3, 11, 6, 9, 4, 7, 5, 8, 10, 3, 6, 9, 7, 4, 8, 11, 5, 6, 9, 4, 7];
+  const MS_PER_ANSWER = 8000;
+
+  // The example exams and coursework, as days from the visitor's today and an hour (in hours after the 04:00 the study
+  // day starts), each linked to the deck in the same position. Adding or editing one still says "Sign in to use this."
+  const EXAMS = [
+    { id: 'demo-exam-1', name: 'The Solar System test', kind: 'exam', days: 12, at: 5.5, durationMin: 60, location: 'Main hall' },
+    { id: 'demo-exam-2', name: 'World War II essay', kind: 'coursework', days: 5, at: 13, durationMin: null, location: '' },
+    { id: 'demo-exam-3', name: 'Artificial Intelligence exam', kind: 'exam', days: 26, at: 10, durationMin: 120, location: '' },
+  ];
+
   // Only these go to the real server: who is signed in, whether Google is offered, and whether it is up.
   const PUBLIC = new Set(['/api/me', '/api/auth-options', '/api/health']);
   const isPublic = url => PUBLIC.has(url);
@@ -117,6 +135,11 @@
     });
 
     const dayStart = t => Scheduler.studyDayStart(t, tz);
+    const exams = EXAMS.map(e => ({
+      id: e.id, name: e.name, location: e.location, notes: '', kind: e.kind, durationMin: e.durationMin, subjectDeckId: null, doneAt: null,
+      examAt: Scheduler.addStudyDays(dayStart(start), e.days, tz) + e.at * 60 * 60 * 1000, createdAt: start, updatedAt: start,
+    }));
+    const examOfDeck = deck => exams[decks.indexOf(deck)];   // one exam per deck, in the same order
     const deckOf = id => decks.find(d => d.id === id);
     const cardOf = id => cards.find(c => c.id === id);
     // Siblings (cards of one note) are never studied on the same day, as on the server.
@@ -137,7 +160,7 @@
       return {
         id: deck.id, name: deck.name, description: deck.description, createdAt: deck.createdAt,
         lastStudied: Math.max(0, ...mineReviews.map(r => r.ts)) || null,
-        parentId: null, color: deck.color, speechFront: '', speechBack: '', examId: null, effectiveExamId: null,
+        parentId: null, color: deck.color, speechFront: '', speechBack: '', examId: examOfDeck(deck)?.id ?? null, effectiveExamId: examOfDeck(deck)?.id ?? null,
         cardCount: mine.length, suspendedCount: 0,
         newCount: Math.max(0, Math.min(mine.filter(c => newReady(c, t)).length, NEW_PER_DAY - startedToday)), newLimit: NEW_PER_DAY,
         newTotal: mine.filter(c => c.state === 'new').length, learningCount: learning, reviewCount: review, dueCount: learning + review, examPace: null,
@@ -171,6 +194,66 @@
         reviewsToday: E.reviewsToday + today, totalReviews: E.totalReviews + reviews.length, streak: E.streak,
         sparkline: [...E.sparkline.slice(0, 13), E.reviewsToday + today],
         accuracy: Math.round(100 * (E.accuracyRight + week.filter(r => r.rating > 1).length) / (E.accuracyOutOf + week.length)),
+      };
+    }
+
+    // The Stats page: the same example numbers as stats() (streak 9, 612 answers in all, 88% remembered), spread over the
+    // earlier weeks, plus the visitor's own answers. Same shape as the server's /api/stats/detail.
+    function statsDetail(t) {
+      const E = EXAMPLE_STATS;
+      const daysAgo = n => Scheduler.addStudyDays(t, -n, tz);
+      const mine = new Map();   // study day -> the visitor's answers that day
+      for (const r of reviews) mine.set(dayStart(r.ts), (mine.get(dayStart(r.ts)) ?? 0) + 1);
+      const base = new Map(E.sparkline.map((n, i) => [daysAgo(13 - i), n]));
+      let left = E.totalReviews - E.sparkline.reduce((a, b) => a + b, 0);
+      for (let k = 14; left > 0 && k < 84; k++) {
+        const n = Math.min(HISTORY[(k - 14) % HISTORY.length], left);
+        left -= n;
+        base.set(daysAgo(k), n);
+      }
+      const activity = [...base].map(([day, n]) => ({ day, reviews: n + (mine.get(day) ?? 0) }))
+        .filter(a => a.reviews > 0).sort((a, b) => a.day - b.day)
+        .map(a => ({ ...a, minutes: Math.round(a.reviews * MS_PER_ANSWER / 60000) }));
+      const days = activity.map(a => a.day);
+      let longest = 0, run = 0;
+      days.forEach((d, i) => { run = i && Scheduler.studyDaysBetween(days[i - 1], d, tz) === 1 ? run + 1 : 1; longest = Math.max(longest, run); });
+
+      const bounds = Array.from({ length: 13 }, (_, j) => daysAgo(7 * (12 - j) - 1));
+      const right = r => r.rating > 1;
+      const own = reviews.filter(r => r.kind === 'review');
+      const retention = bounds.slice(0, 12).map((start, i) => {
+        const total = Math.round(0.77 * activity.filter(a => a.day >= start && a.day < bounds[i + 1]).reduce((n, a) => n + a.reviews - (mine.get(a.day) ?? 0), 0));
+        const ownWeek = own.filter(r => r.ts >= start && r.ts < bounds[i + 1]);
+        return { start, reviews: total + ownWeek.length, recalled: Math.round(WEEK_RATES[i] * total) + ownWeek.filter(right).length };
+      });
+      const monthAgo = daysAgo(29);
+      const ownRecent = reviews.filter(r => r.ts >= monthAgo && r.kind !== 'practice');
+      const split = (list, rating) => list.filter(r => r.rating === rating).length;
+      const buttons = {
+        learning: BUTTONS.learning.map((n, i) => n + split(ownRecent.filter(r => r.kind !== 'review'), i + 1)),
+        review: BUTTONS.review.map((n, i) => n + split(ownRecent.filter(r => r.kind === 'review'), i + 1)),
+      };
+      const reviewTotal = buttons.review.reduce((a, b) => a + b, 0);
+      const month = activity.filter(a => a.day >= monthAgo);
+      const ms = list => list.reduce((n, a) => n + a.reviews, 0) * MS_PER_ANSWER;
+      const time = { today: ms(activity.filter(a => a.day === dayStart(t))), week: ms(activity.filter(a => a.day >= daysAgo(6))), month: ms(month),
+        total: ms(activity), studyDays30: month.length };
+      const summaries = decks.map(d => summary(d, t));
+      return {
+        today: dayStart(t), activity, streak: { current: E.streak, longest },
+        retention, retention30: { reviews: reviewTotal, recalled: reviewTotal - buttons.review[0] },
+        forecast: FORECAST.map((n, i) => ({ day: daysAgo(-i), due: i ? n : summaries.reduce((a, d) => a + d.dueCount, 0) })),
+        buttons, time,
+        decks: decks.map((d, i) => {
+          const cs = cards.filter(c => c.deckId === d.id);
+          const [reviews30, recalled30, minutes30] = DECK_THIRTY[d.id];
+          return { id: d.id, parentId: null, name: d.name, cards: cs.length, new: summaries[i].newTotal, suspended: 0,
+            young: cs.filter(c => c.state === 'review' && c.interval < 21).length, mature: cs.filter(c => c.state === 'review' && c.interval >= 21).length,
+            dueToday: summaries[i].dueCount, reviews30, recalled30, minutes30 };
+        }),
+        forgotten: cards.filter(c => c.lapses > 0).sort((a, b) => b.lapses - a.lapses || b.lastReview - a.lastReview).slice(0, 10)
+          .map(c => ({ ...copy(c), deckName: deckOf(c.deckId).name })),
+        desiredRetention: Scheduler.CONFIG.defaultRetention,
       };
     }
 
@@ -223,7 +306,8 @@
       if (method === 'GET') {
         if (pathname === '/api/decks') return decks.map(d => summary(d, t));
         if (pathname === '/api/stats') return stats(t);
-        if (pathname === '/api/exams') return [];
+        if (pathname === '/api/exams') return exams.map(e => ({ ...e }));
+        if (pathname === '/api/stats/detail') return statsDetail(t);
         if (pathname === '/api/settings') {
           return { newPerDay: NEW_PER_DAY, desiredRetention: Scheduler.CONFIG.defaultRetention, fsrsParams: null };
         }

@@ -121,6 +121,17 @@ describe('the tick on the exams page', () => {
     assert.ok(struck.includes('.exam-card.done .exam-card-title'), 'the name is struck');
     assert.ok(!struck.some(sel => sel.includes('exam-card-name')), 'the heading (and so the pill) is not');
   });
+
+  test('urgency is a flag in words and a bar, a long name wraps, and the charts use the page’s tokens', () => {
+    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const rule = sel => css.match(new RegExp('(?:^|[};,])\\s*' + sel.replace(/[.[\]()]/g, '\\$&') + '\\s*\\{([^}]*)\\}'))?.[1] ?? '';
+    assert.match(rule('.exam-card.urgent-2::before'), /width: 0\.25rem/);
+    assert.match(rule('.exam-card-name'), /overflow-wrap: anywhere/);
+    assert.ok(!/nowrap|ellipsis/.test(rule('.exam-card-name')), 'the name is never cut');
+    assert.match(rule('.stats-page'), /--viz-series: var\(--accent\)[^]*--viz-grid: var\(--divider\)/);
+    assert.match(rule('.viz-tip'), /background: var\(--surface-2\)/);
+    assert.ok(!/#[0-9a-f]{3,8}\b/i.test(rule('.stats-page')), 'no hex colours of its own in the chart palette');
+  });
 });
 
 describe('the home “Coming up” card', () => {
