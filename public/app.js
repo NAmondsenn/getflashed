@@ -203,11 +203,13 @@ function updateCountdownsInDom() {
     if (sub)  sub.textContent  = c.sub;
     const card = el.closest('.exam-card');
     if (card) {
+      // A done entry carries no urgency, now or a second later.
+      const isDone = card.classList.contains('done');
       card.classList.remove('urgent-1','urgent-2','urgent-3','past');
       if (c.past) card.classList.add('past');
-      else if (c.urgency) card.classList.add(urgencyClass(c.urgency));
+      else if (c.urgency && !isDone) card.classList.add(urgencyClass(c.urgency));
       const flag = card.querySelector('.exam-flag.urgency');
-      if (flag) { flag.textContent = urgencyLabel(c); flag.hidden = !flag.textContent; }
+      if (flag) { flag.textContent = isDone ? '' : urgencyLabel(c); flag.hidden = !flag.textContent; }
     }
     const banner = el.closest('.exam-banner');
     if (banner) banner.classList.toggle('urgent', c.urgency === 1);

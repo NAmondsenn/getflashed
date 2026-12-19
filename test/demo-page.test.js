@@ -429,9 +429,10 @@ describe('signed out: what needs an account', () => {
     assert.match(cards[1].textContent, /The Solar System test/);
     assert.match(cards[1].textContent, /Main hall/);
     assert.match(cards[2].textContent, /Artificial Intelligence exam/);
-    assert.match(cards[0].querySelector('.countdown-main').textContent, /^[45]d/);
-    assert.match(cards[1].querySelector('.countdown-main').textContent, /^1[12]d/);
-    assert.match(cards[2].querySelector('.countdown-main').textContent, /^2[56]d/);
+    // Countdown text depends on the hour the test runs, so check the calendar days from the entries themselves.
+    const calendarDays = page.eval(`state.exams.map(e => Math.round((new Date(e.examAt).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86400000))`);
+    assert.deepEqual(Array.from(calendarDays), [5, 12, 26]);
+    for (const c of cards) assert.match(c.querySelector('.countdown-main').textContent, /^\d+d/);
     // Urgency is in words: this week for the first, nothing for the others; Next only on the first.
     assert.deepEqual(page.$$('.exam-flag.next').map(f => f.textContent), ['Next']);
     assert.ok(cards[0].querySelector('.exam-flag.next'));

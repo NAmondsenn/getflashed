@@ -84,6 +84,23 @@ describe('the tick on the exams page', () => {
     assert.equal(page.eval('state.modal'), null, 'no edit form opened');
   });
 
+  test('a ticked-off entry due within a week has no urgency bar or flag, now or after the countdown ticker runs', async () => {
+    const { page } = await boot({ exams: EXAMS });
+    assert.ok(cardOf(page, 'Lab report').classList.contains('urgent-2'), 'urgent before it is ticked');
+    await page.click(tickOf(page, 'Lab report'));
+    const check = () => {
+      const card = cardOf(page, 'Lab report');
+      assert.ok(card.classList.contains('done'));
+      assert.ok(!card.classList.contains('urgent-1') && !card.classList.contains('urgent-2') && !card.classList.contains('urgent-3'), 'no urgent class');
+      assert.equal(card.querySelector('.exam-flag'), null, 'no flag at all');
+    };
+    check();
+    page.eval('updateCountdownsInDom()');
+    await page.settle(5);
+    check();
+    assert.ok(cardOf(page, 'Networks exam').classList.contains('urgent-2'), 'the live ones keep theirs');
+  });
+
   test('focus stays on the tick after it is pressed, so the new pressed state is announced', async () => {
     const { page } = await boot({ exams: EXAMS });
     const tick = tickOf(page, 'Lab report');

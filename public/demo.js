@@ -135,9 +135,13 @@
     });
 
     const dayStart = t => Scheduler.studyDayStart(t, tz);
+    // "In 12 days" counts calendar days: between midnight and 04:00 the study day is still yesterday's, so start from the
+    // 04:00 of the visitor's own date (six hours on lands on it, whatever the clocks did).
+    const wallHour = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', hour: 'numeric' }).formatToParts(start).find(p => p.type === 'hour').value;
+    const today = dayStart(+wallHour < Scheduler.CONFIG.rolloverHour ? start + 6 * 60 * 60 * 1000 : start);
     const exams = EXAMS.map(e => ({
       id: e.id, name: e.name, location: e.location, notes: '', kind: e.kind, durationMin: e.durationMin, subjectDeckId: null, doneAt: null,
-      examAt: Scheduler.addStudyDays(dayStart(start), e.days, tz) + e.at * 60 * 60 * 1000, createdAt: start, updatedAt: start,
+      examAt: Scheduler.addStudyDays(today, e.days, tz) + e.at * 60 * 60 * 1000, createdAt: start, updatedAt: start,
     }));
     const examOfDeck = deck => exams[decks.indexOf(deck)];   // one exam per deck, in the same order
     const deckOf = id => decks.find(d => d.id === id);

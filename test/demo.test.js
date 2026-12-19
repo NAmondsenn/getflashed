@@ -201,10 +201,12 @@ describe('studying in the demo', () => {
 });
 
 describe('the example exams', () => {
-  const at = (ts, days, h, m = 0) => {
-    const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
-      .formatToParts(ts).map(x => [x.type, +x.value]));
-    return p.hour === h && p.minute === m && Math.round((Scheduler.studyDayStart(ts, TZ) - Scheduler.studyDayStart(NOW, TZ)) / DAY) === days;
+  // Whether ts is `days` calendar days after `from`'s date in London, at h:m.
+  const parts = ts => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
+    .formatToParts(ts).map(x => [x.type, +x.value]));
+  const at = (ts, days, h, m = 0, from = NOW) => {
+    const p = parts(ts), f = parts(from);
+    return p.hour === h && p.minute === m && Math.round((Date.UTC(p.year, p.month - 1, p.day) - Date.UTC(f.year, f.month - 1, f.day)) / DAY) === days;
   };
   const DAY = 24 * 60 * MIN;
 
@@ -220,6 +222,18 @@ describe('the example exams', () => {
     assert.deepEqual(decks.map(x => x.examId), [solar.id, essay.id, ai.id]);
     assert.deepEqual(decks.map(x => x.effectiveExamId), [solar.id, essay.id, ai.id]);
     assert.ok([solar, essay, ai].every(x => x.doneAt === null && /^demo-/.test(x.id)));
+  });
+
+  test('count calendar days even between midnight and 04:00, when the study day is still yesterday’s', async () => {
+    const early = Date.UTC(2026, 11, 17, 1, 30, 0);   // 01:30 in London
+    const [solar, essay, ai] = await get(make({ now: () => early }), '/api/exams');
+    assert.ok(at(solar.examAt, 12, 9, 30, early), 'in 12 days at 09:30');
+    assert.ok(at(essay.examAt, 5, 17, 0, early), 'in 5 days');
+    assert.ok(at(ai.examAt, 26, 14, 0, early), 'in 26 days at 14:00');
+    // Across the clocks going forward (29 Mar 2026): still the same wall-clock times.
+    const march = Date.UTC(2026, 2, 20, 1, 30, 0);
+    const [s2] = await get(make({ now: () => march }), '/api/exams');
+    assert.ok(at(s2.examAt, 12, 9, 30, march), 'DST: in 12 days at 09:30');
   });
 
   test('cannot be added, changed, ticked or deleted', async () => {
