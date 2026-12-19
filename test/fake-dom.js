@@ -152,7 +152,8 @@ class Element {
     for (let n = this; n && !event.stopped; n = n.parentNode) for (const fn of n.listeners?.get(event.type) ?? []) fn(event);
     return !event.defaultPrevented;
   }
-  focus() { this.ownerDocument.activeElement = this; }
+  // As in a browser, an element no longer on the page can't take focus (a late timer focusing a closed dialog's button).
+  focus() { if (this.isConnected) this.ownerDocument.activeElement = this; }
   blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
   click() { this.dispatchEvent({ type: 'click', bubbles: true }); }
   scrollIntoView() {}

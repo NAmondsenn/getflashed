@@ -767,6 +767,15 @@ describe('the deck page: two actions, a More menu, whole-line card rows', () => 
     assert.equal(page.document.activeElement.getAttribute('data-key'), 'btn-deck-menu', 'and after Delete’s sign-in prompt');
   });
 
+  test('a closed dialog’s late focus timer can’t take focus from the More button', async () => {
+    const page = await openDeck();
+    await page.click(page.button('More deck actions'));
+    await page.click(page.button('Edit'));
+    await page.click(page.$('.modal').querySelectorAll('button').find(b => b.textContent.trim() === 'Close'));
+    await new Promise(r => setTimeout(r, 60));   // past the dialogs' own 30 ms focus timers
+    assert.equal(page.document.activeElement.getAttribute('data-key'), 'btn-deck-menu');
+  });
+
   test('the phone rules: More sits at the right on an empty deck, checkboxes and tags have 44px hit areas', () => {
     const phone = css.slice(css.indexOf('/* ── Deck page on phones'), css.indexOf('/* ── Phones: the tabs move'));
     assert.match(phone, /\.deck-actions \{ width: 100%; justify-content: flex-end; \}/);
