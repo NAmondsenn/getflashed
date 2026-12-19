@@ -2302,7 +2302,7 @@ async function loadHomeStudy() {
     const q = await api.get('/api/study');
     const hidden = hiddenIds();
     const first = (q.cards || []).find(c => !hidden.has(c.id) && !hidden.has(c.deckId));
-    return first ? { deckId: first.deckId, front: String(first.front ?? '') } : null;
+    return first ? { deckId: first.deckId, front: String(Notes.faces(first).question ?? '') } : null;   // the question as the study screen asks it: cloze blanked, reversed cards on their other side
   } catch { return null; }
 }
 
@@ -2365,7 +2365,7 @@ function homeHero(s, nums) {
   const done = nums.toGo === 0;
   const panel = done ? null : h('div', { cls: 'hero-panel' },
     h('span', { cls: 'hero-card-back', 'aria-hidden': 'true' }),
-    h('button', { cls: 'hero-card', type: 'button', onclick: start },
+    h('button', { cls: 'hero-card', type: 'button', 'aria-label': front ? `Study all decks, starting with: ${front}` : 'Study all decks', onclick: start },
       deck ? h('span', { cls: 'hero-card-deck' }, h('span', { cls: 'sq', style: subject && isDeckColor(subject.color) ? `background:${subject.color}` : '' }), h('span', { cls: 'hero-card-deck-name' }, deck.name)) : null,
       front ? h('span', { cls: 'hero-card-front' }, front) : null,
       h('span', { cls: 'hero-card-lines', 'aria-hidden': 'true' }, h('i'), h('i'))));

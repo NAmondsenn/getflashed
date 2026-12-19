@@ -265,6 +265,25 @@ describe('signed in', () => {
     assert.deepEqual(page.calls.slice(0, 1), ['GET /api/decks/d1/study']);
   });
 
+  test('the hero card is named for what it does and carries the question', async () => {
+    const page = await signedIn({ decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }),
+      study: { cards: [mkCard()], counts: {}, truncated: false, nextDue: null } });
+    assert.equal(page.$('.hero-card').getAttribute('aria-label'), 'Study all decks, starting with: What is the capital of France?');
+  });
+
+  test('the hero shows the question the study screen shows: a cloze is blanked, a reversed card shows its back', async () => {
+    const cloze = mkCard({ template: 'cloze', ord: 0, front: '{{c1::Mercury}} is the closest planet to the Sun', back: '' });
+    let page = await signedIn({ decks: [mkDeck('d1', 'Space', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }),
+      study: { cards: [cloze], counts: {}, truncated: false, nextDue: null } });
+    const text = page.$('.hero-card-front').textContent;
+    assert.ok(!text.includes('Mercury'), text);
+    assert.match(text, /is the closest planet/);
+    const reverse = mkCard({ template: 'reverse', ord: 1, front: 'Bonjour', back: 'Hello' });
+    page = await signedIn({ decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }),
+      study: { cards: [reverse], counts: {}, truncated: false, nextDue: null } });
+    assert.equal(page.$('.hero-card-front').textContent, 'Hello');
+  });
+
   test('the hero card and Study all decks start the all-decks queue', async () => {
     const page = await signedIn({ decks: [mkDeck('d1', 'French', { newCount: 1, newTotal: 1 })], stats: mkStats({ newToday: 1 }),
       study: { cards: [mkCard()], counts: {}, truncated: false, nextDue: null } });
@@ -281,6 +300,7 @@ describe('signed in', () => {
       assert.ok(page.$('.hero-card'), 'the card is still there to click');
       assert.equal(page.$('.hero-card-front'), null);
       assert.equal(page.$('.hero-card-deck'), null);
+      assert.equal(page.$('.hero-card').getAttribute('aria-label'), 'Study all decks');
       assert.match(norm(page.$('.home-hero')), /2 cards today/);
       assert.ok(page.$('.hero-actions button'));
       noBadText(page);
@@ -372,6 +392,7 @@ describe('the stylesheet', () => {
     const phone = css.slice(css.lastIndexOf('@media (max-width: 640px)'));
     assert.match(phone, /\.home-stats \{ display: none; \}/);
     assert.match(phone, /\.stats-compact \{ display: grid;/);
+    assert.match(phone, /\.deck-row\.sub \.deck-study \{ min-height: 2\.75rem; \}/, 'sub-deck buttons keep the 44px target');
   });
 
   test('uses the tokens, not pasted hex colours, in the home rules', () => {

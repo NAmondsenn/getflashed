@@ -1102,6 +1102,7 @@ button.search-result { width: 100%; text-align: left; background: none; border: 
   .deck-row-desc, .deck-bar { display: none; }
   .deck-study { min-height: 2.75rem; padding: 0 0.875rem; }
   .deck-study-n { display: none; }
+  .deck-row.sub .deck-study { min-height: 2.75rem; }
   /* The Tidal pill floats above the tab bar: leave room under the last row for it. */
   body:has(.tidal:not(:empty)) .main { padding-bottom: calc(8.5rem + env(safe-area-inset-bottom)); }
 }
