@@ -1125,8 +1125,8 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
   });
 });
 
-// His real database, copied to a temporary folder first; skipped where the copy isn't kept. GETFLASHED_REAL_DB says where it is
-// (on CT 109: /home/nathaniel/work/bench/data/getflashed/data.db). Rows are counted and compared as fingerprints, never printed.
+// A real database, copied to a temporary folder first; skipped where no copy is kept. GETFLASHED_REAL_DB says where it is
+// (by default ../bench/data/getflashed/data.db beside this checkout). Rows are counted and compared as fingerprints, never printed.
 const REAL_DB = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', 'bench', 'data', 'getflashed', 'data.db');
 describe('migration 9 on real data', () => {
   const skip = !fs.existsSync(REAL_DB) ? `no copy of the real database at ${REAL_DB}`

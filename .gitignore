@@ -5,3 +5,5 @@ logs/
 *.db
 *.db-wal
 *.db-shm
+.superpowers/
+docs/superpowers/
