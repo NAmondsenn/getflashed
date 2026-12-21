@@ -1127,11 +1127,12 @@ describe('syncing with the real Tidal', { skip: !tidalAvailable && 'the Tidal so
 
 // A real database, copied to a temporary folder first; skipped where no copy is kept. GETFLASHED_REAL_DB says where it is
 // (by default ../bench/data/getflashed/data.db beside this checkout). Rows are counted and compared as fingerprints, never printed.
+// The copy may be from before migration 9 (its exams then get the migration's defaults) or after it (each row keeps its own).
 const REAL_DB = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', 'bench', 'data', 'getflashed', 'data.db');
-describe('migration 9 on real data', () => {
+describe('exams on a copy of the real database', () => {
   const skip = !fs.existsSync(REAL_DB) ? `no copy of the real database at ${REAL_DB}`
     : !tidalAvailable ? 'the Tidal source (../tidal) is not here' : false;
-  test('migration 9 keeps existing exams on a copy of the real database', { skip }, async () => {
+  test('existing exams and coursework are kept, and Tidal adopts each one', { skip }, async () => {
     const dir = tempDir();
     fs.copyFileSync(REAL_DB, path.join(dir, 'data.db'));
     const columns = 'id, user_id, name, location, notes, exam_at, duration_min, created_at, reminded_at';
@@ -1141,6 +1142,15 @@ describe('migration 9 on real data', () => {
     };
     const original = read();
     assert.ok(original.length > 0, 'the copy has exams to adopt');
+    // From migration 9 on, each row's kind, updated_at and subject deck are its own; before it, they are the migration's defaults.
+    const own = (() => {
+      const db = new Database(path.join(dir, 'data.db'), { readonly: true });
+      try {
+        if (db.pragma('user_version', { simple: true }) < 9) return null;
+        return new Map(db.prepare('SELECT id, kind, updated_at, subject_deck_id FROM exams').all().map(r => [r.id, r]));
+      } finally { db.close(); }
+    })();
+    const expected = o => own?.get(o.id) ?? { kind: 'exam', updated_at: o.created_at, subject_deck_id: null };
     const tidal = await startTidal();
     const bridge = await startFakeTidal({ forward: { url: tidal.url, key: tidal.key } });
     let srv;
@@ -1151,14 +1161,19 @@ describe('migration 9 on real data', () => {
       // Every existing exam reaches Tidal with its own id and a valid updatedAt.
       await waitFor(async () => (await tidal.state()).exams.length === original.length, 8000, 'Tidal did not adopt every exam');
       const adopted = (await tidal.state()).exams;
-      assert.equal(original.every(o => adopted.some(a => a.id === o.id && a.updatedAt === o.created_at && a.name === o.name)), true);
+      assert.equal(original.every(o => adopted.some(a => a.id === o.id && a.updatedAt === expected(o).updated_at && a.name === o.name)), true);
       await srv.stop();
       const db = new Database(path.join(dir, 'data.db'), { readonly: true });
       try {
         assert.equal(db.pragma('user_version', { simple: true }) >= 9, true);
         assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
-        const rows = db.prepare('SELECT id, kind, updated_at, created_at, subject_deck_id FROM exams').all();
-        assert.equal(rows.every(r => r.kind === 'exam' && r.updated_at === r.created_at && r.subject_deck_id === null), true);
+        const rows = db.prepare('SELECT id, kind, updated_at, subject_deck_id FROM exams').all();
+        assert.equal(rows.length, original.length);
+        assert.equal(rows.every(r => {
+          const o = original.find(x => x.id === r.id);
+          const e = o && expected(o);
+          return !!e && r.kind === e.kind && r.updated_at === e.updated_at && r.subject_deck_id === e.subject_deck_id;
+        }), true);
         assert.equal(db.prepare('SELECT COUNT(*) AS n FROM exam_tombstones').get().n, 0);
       } finally { db.close(); }
       assert.equal(JSON.stringify(read()) === JSON.stringify(original), true, 'the existing columns are unchanged');

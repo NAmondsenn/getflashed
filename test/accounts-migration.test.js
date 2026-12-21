@@ -248,7 +248,7 @@ test('a new database starts empty at the latest version (12)', async () => {
 
 // A copy of the real database (never the original, never live data): the same checks, by counts and fingerprints only.
 describe('migration 10 on a copy of the real database', () => {
-  const REAL = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', '..', 'bench', 'data', 'getflashed', 'data.db');
+  const REAL = process.env.GETFLASHED_REAL_DB || path.join(ROOT, '..', 'bench', 'data', 'getflashed', 'data.db');
   const present = fs.existsSync(REAL);
   const skip = present ? false : 'no copy of the real database here';
 

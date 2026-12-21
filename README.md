@@ -290,6 +290,8 @@ Tidal's addresses must start with `http://` or `https://`, and lose any `/` at t
 | --- | --- | --- |
 | `ALLOW_PRIVATE_WEBHOOKS` | not set | `true` lets the admin's reminders go to addresses on private networks, such as an ntfy server on the same network. No other account's can, whatever it says. |
 
+Keep `.env` private: it holds `SESSION_SECRET`, `DATA_KEY` and `TIDAL_APP_KEY`.
+
 ## Deployment
 
 These steps make GetFlashed a systemd service on a Linux server or container, as root there, on the same machine as Tidal. They assume it already has a Cloudflare Tunnel or another way in from the internet with HTTPS. The code is copied from a checkout of this repo on another machine; `<server>` below stands for the server's address over SSH.
@@ -428,31 +430,23 @@ Each start brings an older database up to this version by itself, after copying 
 
 1. **Other accounts' data.** Only the admin's account carries over by itself. Anyone else who wants their decks should save a full backup of their account while the old site still runs (Settings, *Download a full backup*; 1.0.0 has none, so export each deck instead, which keeps the cards but not their schedules). After the upgrade they sign in through Tidal, which gives them a new, empty account here, and restore it (see [Importing, exporting and backups](#importing-exporting-and-backups)). Their old rows stay in the database, unused.
 2. **Backups.** Stop the old server (under pm2, `pm2 delete getflashed && pm2 save`), and copy its `.env` and its database aside: `data.db` in `data/`, unless `DATA_DIR` says otherwise, with any `data.db-wal` and `data.db-shm` beside it. Keep them for the way back.
-3. **Settings.** Link GetFlashed and Tidal ([step 6](#6-link-getflashed-and-tidal)). Keep the old `SESSION_SECRET` and `DATA_KEY`: the saved reminder addresses are encrypted with `DATA_KEY`. Add `TIDAL_URL`, `TIDAL_PUBLIC_URL`, `TIDAL_APP_KEY` and `TIDAL_ADMIN_ACCOUNT_ID` ([step 3](#3-the-settings-file)), and delete the settings this version no longer reads (see [Settings no longer read](#settings-no-longer-read)). If the database has more than one account, add `TIDAL_SYNC_USER` for the first start, set to the admin's old username.
+3. **Settings.** Link GetFlashed and Tidal ([step 6](#6-link-getflashed-and-tidal)). Keep the old `SESSION_SECRET` and `DATA_KEY`: the saved reminder addresses are encrypted with `DATA_KEY`. Add `TIDAL_URL`, `TIDAL_PUBLIC_URL`, `TIDAL_APP_KEY` and `TIDAL_ADMIN_ACCOUNT_ID` ([step 3](#3-the-settings-file)), and delete the settings this version no longer reads (see [Settings no longer read](#settings-no-longer-read)). If the database has more than one account, the first start stops and says how to name the admin's old account.
 4. **Node and the service.** Use Node 22.13 or newer (Node 24, as in [step 1](#1-node-24-in-optnode24)). 1.1.0's pm2 file, `ecosystem.config.cjs`, is gone: either follow [Deployment](#deployment), putting the old database at `/var/lib/getflashed/data.db`, owned by `getflashed`, and the old `SESSION_SECRET` and `DATA_KEY` into the new `.env` in step 3 instead of running `scripts/setup.js`; or update the code where it is, run `npm ci --omit=dev`, and keep `node server.js` running in its folder with a service manager of your choice.
 5. **Start.** With the old server still stopped, start this version.
 
-The first start does the rest. A database from 1.0.0 still holds that version's session secret and the key to its saved AI keys: both are deleted first, with the AI keys themselves, and the log says how many keys went (revoke them with their provider). Then the server copies the database to `pre-migration-v<N>-<date>-<ms>.db` in the backups folder (the log says where), brings it up to version 12, and links its account, or the one `TIDAL_SYNC_USER` names, to `TIDAL_ADMIN_ACCOUNT_ID`. Decks, cards, history, exams, pictures, settings and reminders are kept; cards from 1.0.0 become basic notes, and cards studied under the old scheduler get an FSRS memory state from their answers. Every session ends, the old passwords stop working, and any AI keys still saved are emptied, since AI keys live in Tidal now. The admin then signs in through Tidal and finds everything as it was.
+The first start does the rest. A database from 1.0.0 still holds that version's session secret and the key to its saved AI keys: both are deleted first, with the AI keys themselves, and the log says how many keys went (revoke them with their provider). Then the server copies the database to `pre-migration-v<N>-<date>-<ms>.db` in the backups folder (the log says where), brings it up to version 12, and links its account (with several, the one named for that start) to `TIDAL_ADMIN_ACCOUNT_ID`. Decks, cards, history, exams, pictures, settings and reminders are kept; cards from 1.0.0 become basic notes, and cards studied under the old scheduler get an FSRS memory state from their answers. Every session ends, the old passwords stop working, and any AI keys still saved are emptied, since AI keys live in Tidal now. The admin then signs in through Tidal and finds everything as it was.
 
-With several accounts and no `TIDAL_SYNC_USER`, the start stops before linking anyone, saying `GetFlashed has N accounts and can’t tell which one is the admin’s.`, with exit status 1. Set it and start again.
+With several accounts, the start stops before linking anyone, with exit status 1, and its message names the setting that picks the admin's account for one start. Nothing is changed until then.
 
 A database on its own, from either version, upgrades the same way: put it at `data.db` in `DATA_DIR` before the first start.
 
 #### Settings no longer read
 
-| Setting | Why |
-| --- | --- |
-| `ALLOW_SIGNUP` | Accounts come from Tidal, whose admin approves each new one. |
-| `ANTHROPIC_API_URL`, `ANTHROPIC_MODEL`, `OPENAI_API_URL`, `OPENAI_MODEL` | Tidal makes the AI calls, with each account's own Anthropic key. |
-| `TIDAL_SYNC_KEY` | The shared key of builds before this release. GetFlashed talks to Tidal with its own key, `TIDAL_APP_KEY`, and each account's grant. |
-| `ANTHROPIC_SUMMARY_MODEL`, `SUMMARY_KEY` | A summary route of builds before this release, which is gone. |
-| `TIDAL_SYNC_USER` | Read only by the first start of this version, and only when the database has several accounts. Remove it afterwards. |
-
-None of these is warned about; each is simply ignored.
+The settings of the original site and of the builds before this release that this version no longer reads are listed in the [CHANGELOG](CHANGELOG.md), under Removed. None of them is warned about; each is simply ignored.
 
 ### Going back
 
-To go back to the original site, stop GetFlashed, put back the database and `.env` copied in step 2 of the upgrade (deleting any `data.db-wal` and `data.db-shm` that this version left beside `data.db`), put the old code back, and start it the way it ran before. Everything done since the upgrade is lost.
+- **Switching back.** To go back to the original site, stop GetFlashed, put back the database and `.env` copied in step 2 of the upgrade (deleting any `data.db-wal` and `data.db-shm` that this version left beside `data.db`), put the old code back, and start it the way it ran before. Everything done since the upgrade is lost.
 
 ## Testing
 
