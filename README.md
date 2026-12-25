@@ -26,6 +26,7 @@ GetFlashed is a self-hosted flashcard app for the browser. Cards are written as 
 - [API overview](#api-overview)
 - [Security and privacy](#security-and-privacy)
 - [Versioning](#versioning)
+- [Licence](#licence)
 
 ## Features
 
@@ -568,3 +569,7 @@ For Tidal, with GetFlashed's key (`Authorization: Bearer <TIDAL_APP_KEY>`) and t
 GetFlashed follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The current version is **2.0.0**, as `package.json` says. Every release is recorded in [CHANGELOG.md](CHANGELOG.md), and each release's notes are in [`docs/release-notes/`](docs/release-notes/).
 
 Version 2.0.0 is the first release on GitHub. It follows the original GetFlashed site, numbered 1.0.0 and then 1.1.0, neither of which was released here. Signing in through Tidal and asking Tidal for AI change how GetFlashed is set up and used, so this release is a new major version.
+
+## Licence
+
+GetFlashed is released under the [MIT Licence](LICENSE): use it, change it and share it, as long as the copyright notice stays with it. The packages it is built with keep their own licences.
